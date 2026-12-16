@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: semitynjournal
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
+    startCommand: NODE_ENV=production npm run start
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false

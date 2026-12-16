@@ -546,6 +546,25 @@ export function CampaignsView({
 
             {activeCampaign && (
               <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const campPlatform = platforms.find((p) => p.id === activeCampaign.platformId);
+                  if (campPlatform?.mode === 'api' && campPlatform.slug === 'growwer') {
+                    return (
+                      <button
+                        type="button"
+                        disabled={runningApi || activeCampaign.status === 'completed'}
+                        onClick={() =>
+                          runGrowwerApiCampaign(activeCampaign, activeItems, campPlatform)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-40"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {runningApi ? 'Running API...' : 'Run Growwer API'}
+                      </button>
+                    );
+                  }
+                  return null;
+                })()}
                 <button
                   type="button"
                   onClick={pullExtensionUpdates}

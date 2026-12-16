@@ -436,11 +436,12 @@ async function createApp() {
       // Step 2: Push new/update batch via Growwer bulk-create endpoint (up to 50 per call)
       if (toUpload.length > 0) {
         const bulkPayload = {
-          medias: toUpload.map((m) => ({
+          items: toUpload.map((m) => ({
             url: m.url,
-            domain: m.domain,
             price: m.price,
-            link_insertion_price: m.link_insertion_price,
+            ...(Number(m.link_insertion_price) > 0
+              ? { link_insertion_price: m.link_insertion_price }
+              : {}),
             language: m.language,
             country: m.country,
             description: m.description,
@@ -470,24 +471,48 @@ async function createApp() {
               siteId: String(item.siteId),
               domain: String(item.domain),
               status: 'failed',
-              message: `Growwer bulk-create HTTP ${pushResp.status}: ${
+              message: `Growwer API HTTP ${pushResp.status}: ${
                 typeof pushJson === 'object'
-                  ? JSON.stringify(pushJson).slice(0, 180)
-                  : String(pushText).slice(0, 180)
+                  ? JSON.stringify(pushJson).slice(0, 220)
+                  : String(pushText).slice(0, 220)
               }`,
             });
           }
         } else {
-          for (const item of toUpload) {
-            results.push({
-              siteId: String(item.siteId),
-              domain: String(item.domain),
-              status: item.isExisting ? 'updated' : 'added',
-              message: item.isExisting
-                ? `Updated on Growwer at $${item.price}`
-                : `Submitted to Growwer at $${item.price}`,
-            });
-          }
+          const itemResults = Array.isArray(pushJson)
+            ? pushJson
+            : (pushJson as { results?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> })
+                ?.results ||
+              (pushJson as { items?: Array<Record<string, unknown>> })?.items ||
+              [];
+
+          toUpload.forEach((item, idx) => {
+            const resEntry = itemResults[idx] as
+              | { status?: number | string; error?: unknown; warnings?: unknown }
+              | undefined;
+            const entryErr = resEntry?.error;
+            const entryStatus = Number(resEntry?.status);
+            if (entryErr || (Number.isFinite(entryStatus) && entryStatus >= 400)) {
+              const errMsg =
+                typeof entryErr === 'object' ? JSON.stringify(entryErr) : String(entryErr || `HTTP ${entryStatus}`);
+              const isConflict = entryStatus === 409 || /exist|duplicate|already/i.test(errMsg);
+              results.push({
+                siteId: String(item.siteId),
+                domain: String(item.domain),
+                status: isConflict && duplicatePolicy === 'skip_existing' ? 'already_listed' : 'failed',
+                message: `Growwer: ${errMsg.slice(0, 200)}`,
+              });
+            } else {
+              results.push({
+                siteId: String(item.siteId),
+                domain: String(item.domain),
+                status: item.isExisting ? 'updated' : 'added',
+                message: item.isExisting
+                  ? `Updated on Growwer at $${item.price}`
+                  : `Submitted to Growwer at $${item.price}`,
+              });
+            }
+          });
         }
       }
 

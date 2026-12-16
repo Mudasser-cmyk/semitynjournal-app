@@ -1,0 +1,654 @@
+import { Check, Copy, Play, RefreshCw, Send } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { computePlatformPrice, normalizeDomain } from '../data/platformPresets';
+import type {
+  CampaignQueueItem,
+  CampaignRun,
+  OfferingType,
+  PlatformConfig,
+  PlatformKnownSite,
+  PublisherSite,
+  QueueItemStatus,
+  UserIntegrationSecrets,
+} from '../types';
+
+interface CampaignsViewProps {
+  syncToken: string;
+  sites: PublisherSite[];
+  platforms: PlatformConfig[];
+  knownSites: PlatformKnownSite[];
+  campaigns: CampaignRun[];
+  secrets: UserIntegrationSecrets;
+  onCreateCampaign: (params: {
+    name: string;
+    platform: PlatformConfig;
+    offeringType: OfferingType;
+    items: Array<{
+      siteId: string;
+      domain: string;
+      url: string;
+      niche: string;
+      language: string;
+      guestPostPrice: number;
+      linkInsertionPrice: number;
+      currency: string;
+      initialStatus: QueueItemStatus;
+      initialMessage: string;
+    }>;
+  }) => Promise<{ campaign: CampaignRun; items: CampaignQueueItem[] }>;
+  onLoadCampaignItems: (campaignId: string) => Promise<CampaignQueueItem[]>;
+  onApplyItemUpdates: (
+    campaignId: string,
+    updates: Array<{ itemId: string; status: QueueItemStatus; message: string }>
+  ) => Promise<void>;
+  onRecordKnownDomains: (
+    platformId: string,
+    domains: string[],
+    source: 'api_sync' | 'extension_scan' | 'campaign_run'
+  ) => Promise<number>;
+}
+
+export function CampaignsView({
+  syncToken,
+  sites,
+  platforms,
+  knownSites,
+  campaigns,
+  secrets,
+  onCreateCampaign,
+  onLoadCampaignItems,
+  onApplyItemUpdates,
+  onRecordKnownDomains,
+}: CampaignsViewProps) {
+  const [selectedPlatformId, setSelectedPlatformId] = useState<string>(platforms[0]?.id || '');
+  const [offeringType, setOfferingType] = useState<OfferingType>('both');
+  const [campaignName, setCampaignName] = useState('');
+  const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([]);
+  const [creating, setCreating] = useState(false);
+
+  const [activeCampaignId, setActiveCampaignId] = useState<string>(campaigns[0]?.id || '');
+  const [activeItems, setActiveItems] = useState<CampaignQueueItem[]>([]);
+  const [loadingItems, setLoadingItems] = useState(false);
+  const [runningApi, setRunningApi] = useState(false);
+  const [statusNotice, setStatusNotice] = useState('');
+  const [copiedBundle, setCopiedBundle] = useState(false);
+
+  const activePlatform = useMemo(
+    () => platforms.find((p) => p.id === selectedPlatformId) || platforms[0],
+    [platforms, selectedPlatformId]
+  );
+
+  const activeCampaign = useMemo(
+    () => campaigns.find((c) => c.id === activeCampaignId) || campaigns[0],
+    [campaigns, activeCampaignId]
+  );
+
+  const knownSetForSelectedPlatform = useMemo(() => {
+    if (!activePlatform) return new Set<string>();
+    return new Set(
+      knownSites
+        .filter((k) => k.platformId === activePlatform.id)
+        .map((k) => normalizeDomain(k.domain))
+    );
+  }, [knownSites, activePlatform]);
+
+  useEffect(() => {
+    if (!selectedPlatformId && platforms.length > 0) {
+      setSelectedPlatformId(platforms[0].id);
+    }
+  }, [platforms, selectedPlatformId]);
+
+  useEffect(() => {
+    if (!activeCampaignId && campaigns.length > 0) {
+      setActiveCampaignId(campaigns[0].id);
+    }
+  }, [campaigns, activeCampaignId]);
+
+  useEffect(() => {
+    if (!activeCampaign) {
+      setActiveItems([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingItems(true);
+    onLoadCampaignItems(activeCampaign.id)
+      .then((items) => {
+        if (!cancelled) setActiveItems(items);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingItems(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCampaign?.id]);
+
+  // Poll Extension Bridge reports while an active campaign is running
+  useEffect(() => {
+    if (!syncToken || !activeCampaign || activeCampaign.status === 'completed') return;
+    const timer = setInterval(() => {
+      pullExtensionUpdates();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [syncToken, activeCampaign?.id, activeCampaign?.status]);
+
+  async function pullExtensionUpdates() {
+    if (!syncToken) return;
+    try {
+      const resp = await fetch(
+        `/api/extension/status?token=${encodeURIComponent(syncToken)}&ack=1`
+      );
+      if (!resp.ok) return;
+      const data = await resp.json();
+
+      if (Array.isArray(data.scans) && data.scans.length > 0) {
+        for (const scan of data.scans) {
+          if (scan.platformId && Array.isArray(scan.domains)) {
+            await onRecordKnownDomains(scan.platformId, scan.domains, 'extension_scan');
+          }
+        }
+      }
+
+      if (Array.isArray(data.reports) && data.reports.length > 0 && activeCampaign) {
+        const relevant = data.reports.filter(
+          (r: { campaignId: string }) => r.campaignId === activeCampaign.id
+        );
+        if (relevant.length > 0) {
+          await onApplyItemUpdates(
+            activeCampaign.id,
+            relevant.map((r: { itemId: string; status: QueueItemStatus; message: string }) => ({
+              itemId: r.itemId,
+              status: r.status,
+              message: r.message,
+            }))
+          );
+          const refreshed = await onLoadCampaignItems(activeCampaign.id);
+          setActiveItems(refreshed);
+        }
+      }
+    } catch {
+      // Silent background sync retry
+    }
+  }
+
+  function toggleSiteSelection(id: string) {
+    setSelectedSiteIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  function selectAllSites() {
+    if (selectedSiteIds.length === sites.length) {
+      setSelectedSiteIds([]);
+    } else {
+      setSelectedSiteIds(sites.map((s) => s.id));
+    }
+  }
+
+  async function pushToExtensionBridge(camp: CampaignRun, items: CampaignQueueItem[]) {
+    const plat = platforms.find((p) => p.id === camp.platformId);
+    if (!plat) return;
+    const platKnown = knownSites
+      .filter((k) => k.platformId === plat.id)
+      .map((k) => normalizeDomain(k.domain));
+
+    const resp = await fetch('/api/extension/publish-queue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        syncToken,
+        campaign: camp,
+        platform: plat,
+        items,
+        knownDomains: platKnown,
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json();
+      throw new Error(err.error || 'Failed to push queue to extension');
+    }
+    setStatusNotice(
+      `Queue pushed to Extension Bridge for ${plat.name} (${plat.browserProfile}). Open the platform tab and click "Sync Active Queue" in your browser extension.`
+    );
+  }
+
+  async function handleCreateAndLaunch(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activePlatform || selectedSiteIds.length === 0) return;
+
+    setCreating(true);
+    setStatusNotice('');
+    try {
+      const chosen = sites.filter((s) => selectedSiteIds.includes(s.id));
+      const queueItems = chosen.map((s) => {
+        const gp = computePlatformPrice(
+          s.guestPostPrice,
+          activePlatform.priceMarkupPercent,
+          activePlatform.priceFlatMarkup
+        );
+        const li = computePlatformPrice(
+          s.linkInsertionPrice,
+          activePlatform.priceMarkupPercent,
+          activePlatform.priceFlatMarkup
+        );
+        const already = knownSetForSelectedPlatform.has(normalizeDomain(s.domain));
+        const shouldSkip = already && activePlatform.duplicatePolicy === 'skip_existing';
+        return {
+          siteId: s.id,
+          domain: s.domain,
+          url: s.url,
+          niche: s.niche,
+          language: s.language,
+          guestPostPrice: gp,
+          linkInsertionPrice: li,
+          currency: s.currency,
+          initialStatus: (shouldSkip ? 'already_listed' : 'pending') as QueueItemStatus,
+          initialMessage: shouldSkip
+            ? 'Already listed on platform (skipped by duplicate rule)'
+            : already
+              ? 'Already listed — queued for price update / re-add'
+              : 'Queued for upload',
+        };
+      });
+
+      const created = await onCreateCampaign({
+        name:
+          campaignName.trim() ||
+          `${activePlatform.name} · ${new Date().toLocaleDateString()} (${chosen.length} sites)`,
+        platform: activePlatform,
+        offeringType,
+        items: queueItems,
+      });
+
+      setActiveCampaignId(created.campaign.id);
+      setActiveItems(created.items);
+      setCampaignName('');
+      setSelectedSiteIds([]);
+
+      if (activePlatform.mode === 'api' && activePlatform.slug === 'growwer') {
+        await runGrowwerApiCampaign(created.campaign, created.items, activePlatform);
+      } else {
+        await pushToExtensionBridge(created.campaign, created.items);
+      }
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Campaign creation failed');
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function runGrowwerApiCampaign(
+    camp: CampaignRun,
+    items: CampaignQueueItem[],
+    plat: PlatformConfig
+  ) {
+    if (!secrets.growwerApiKey) {
+      setStatusNotice(
+        'Campaign created, but Growwer API Key is missing. Save your key in Extension & Keys to push directly.'
+      );
+      return;
+    }
+
+    const pendingItems = items.filter((i) => i.status === 'pending');
+    if (pendingItems.length === 0) {
+      setStatusNotice('All sites were skipped by your duplicate rule.');
+      return;
+    }
+
+    setRunningApi(true);
+    try {
+      const resp = await fetch('/api/platforms/growwer/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: secrets.growwerApiKey,
+          sites: pendingItems.map((i) => ({
+            id: i.siteId,
+            domain: i.domain,
+            url: i.url,
+            guestPostPrice: i.guestPostPrice,
+            linkInsertionPrice: i.linkInsertionPrice,
+            language: i.language,
+          })),
+          duplicatePolicy: plat.duplicatePolicy,
+          priceMarkupPercent: 0,
+          priceFlatMarkup: 0,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Growwer upload failed');
+
+      if (Array.isArray(data.existingDomains) && data.existingDomains.length > 0) {
+        await onRecordKnownDomains(plat.id, data.existingDomains, 'api_sync');
+      }
+
+      const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
+      for (const r of data.results || []) {
+        const match = pendingItems.find((i) => i.siteId === r.siteId || i.domain === r.domain);
+        if (match) {
+          updates.push({
+            itemId: match.id,
+            status: r.status as QueueItemStatus,
+            message: r.message,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        await onApplyItemUpdates(camp.id, updates);
+        const refreshed = await onLoadCampaignItems(camp.id);
+        setActiveItems(refreshed);
+      }
+      setStatusNotice(`Growwer API run finished (${updates.length} processed).`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Growwer API failed');
+    } finally {
+      setRunningApi(false);
+    }
+  }
+
+  function copyOfflineBundle() {
+    if (!activeCampaign) return;
+    const plat = platforms.find((p) => p.id === activeCampaign.platformId);
+    const platKnown = plat
+      ? knownSites.filter((k) => k.platformId === plat.id).map((k) => normalizeDomain(k.domain))
+      : [];
+    const bundle = JSON.stringify(
+      {
+        campaign: activeCampaign,
+        platform: plat,
+        knownDomains: platKnown,
+        items: activeItems,
+      },
+      null,
+      2
+    );
+    navigator.clipboard.writeText(bundle);
+    setCopiedBundle(true);
+    setTimeout(() => setCopiedBundle(false), 2000);
+  }
+
+  function statusTextClass(st: QueueItemStatus): string {
+    if (st === 'added' || st === 'updated') return 'text-emerald-700 font-semibold';
+    if (st === 'already_listed' || st === 'skipped') return 'text-amber-700 font-semibold';
+    if (st === 'failed') return 'text-red-700 font-semibold';
+    return 'text-blue-700 font-medium';
+  }
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+      {/* Left Column: Launch New Campaign */}
+      <form
+        onSubmit={handleCreateAndLaunch}
+        className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+      >
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Launch Platform Campaign</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Select a marketplace, review pre-checked duplicates, and start 1-by-1 upload.
+          </p>
+        </div>
+
+        <label className="block text-xs font-medium text-slate-700">
+          Target Platform
+          <select
+            value={selectedPlatformId}
+            onChange={(e) => setSelectedPlatformId(e.target.value)}
+            className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm bg-white"
+          >
+            {platforms.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.duplicatePolicy === 'skip_existing' ? 'Skip Existing' : 'Update/Re-Add'})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {activePlatform && (
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 space-y-1">
+            <div>
+              <strong>Browser:</strong> {activePlatform.browserProfile} ·{' '}
+              <strong>Markup:</strong> +{activePlatform.priceMarkupPercent}% / +$
+              {activePlatform.priceFlatMarkup}
+            </div>
+            <div>
+              <strong>Duplicate Rule:</strong>{' '}
+              {activePlatform.duplicatePolicy === 'skip_existing'
+                ? 'Skip sites already on platform'
+                : 'Update price / re-add existing sites'}
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-3">
+          <label className="block text-xs font-medium text-slate-700">
+            Campaign Name
+            <input
+              type="text"
+              value={campaignName}
+              onChange={(e) => setCampaignName(e.target.value)}
+              placeholder="Optional label"
+              className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
+            />
+          </label>
+          <label className="block text-xs font-medium text-slate-700">
+            Offering Type
+            <select
+              value={offeringType}
+              onChange={(e) => setOfferingType(e.target.value as OfferingType)}
+              className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm bg-white"
+            >
+              <option value="both">Guest Post + Link Insertion</option>
+              <option value="guest_post">Guest Post Only</option>
+              <option value="link_insertion">Link Insertion Only</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Site Picker */}
+        <div>
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-medium text-slate-700">
+              Select Sites ({selectedSiteIds.length} / {sites.length})
+            </span>
+            <button
+              type="button"
+              onClick={selectAllSites}
+              className="text-xs font-medium text-blue-700 hover:underline"
+            >
+              {selectedSiteIds.length === sites.length ? 'Clear All' : 'Select All'}
+            </button>
+          </div>
+          <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+            {sites.length === 0 ? (
+              <div className="p-4 text-xs text-slate-500 text-center">
+                Add sites in Master Inventory first.
+              </div>
+            ) : (
+              sites.map((s) => {
+                const already = knownSetForSelectedPlatform.has(normalizeDomain(s.domain));
+                const computedGp = activePlatform
+                  ? computePlatformPrice(
+                      s.guestPostPrice,
+                      activePlatform.priceMarkupPercent,
+                      activePlatform.priceFlatMarkup
+                    )
+                  : s.guestPostPrice;
+                return (
+                  <label
+                    key={s.id}
+                    className="flex items-center justify-between px-3 py-2 text-xs hover:bg-slate-50 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={selectedSiteIds.includes(s.id)}
+                        onChange={() => toggleSiteSelection(s.id)}
+                      />
+                      <div className="truncate">
+                        <span className="font-mono font-medium text-slate-900">{s.domain}</span>
+                        {already && (
+                          <span className="ml-2 text-amber-700 font-medium">· Already Listed</span>
+                        )}
+                      </div>
+                    </div>
+                    <span className="font-mono tabular-nums text-slate-600 shrink-0 ml-2">
+                      {s.currency} {computedGp}
+                    </span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          disabled={creating || runningApi || selectedSiteIds.length === 0 || !activePlatform}
+          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40"
+        >
+          <Play className="w-3.5 h-3.5" />
+          {creating || runningApi
+            ? 'Launching...'
+            : activePlatform?.mode === 'api' && activePlatform.slug === 'growwer'
+              ? 'Run Direct API Upload'
+              : 'Create & Push to Chrome Extension'}
+        </button>
+      </form>
+
+      {/* Right Column: Live Campaign Queue & History */}
+      <div className="xl:col-span-7 space-y-4">
+        {statusNotice && (
+          <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900">
+            {statusNotice}
+          </div>
+        )}
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
+            <div className="flex items-center gap-3 flex-1 min-w-[220px]">
+              <select
+                value={activeCampaign?.id || ''}
+                onChange={(e) => setActiveCampaignId(e.target.value)}
+                aria-label="Select campaign run"
+                className="w-full max-w-xs px-3 py-2 border border-slate-200 rounded-lg text-sm bg-white font-medium"
+              >
+                {campaigns.length === 0 ? (
+                  <option value="">No campaigns yet</option>
+                ) : (
+                  campaigns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.status})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            {activeCampaign && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={pullExtensionUpdates}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Sync Status
+                </button>
+                <button
+                  type="button"
+                  onClick={() => pushToExtensionBridge(activeCampaign, activeItems)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Push to Extension
+                </button>
+                <button
+                  type="button"
+                  onClick={copyOfflineBundle}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100"
+                >
+                  {copiedBundle ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedBundle ? 'Copied JSON' : 'Copy Offline JSON'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {activeCampaign ? (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 py-4 border-b border-slate-100 text-xs">
+                <div>
+                  <div className="text-slate-500">Total</div>
+                  <div className="mt-0.5 text-base font-mono tabular-nums font-semibold text-slate-900">
+                    {activeCampaign.totalCount}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Added</div>
+                  <div className="mt-0.5 text-base font-mono tabular-nums font-semibold text-emerald-700">
+                    {activeCampaign.addedCount}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Updated</div>
+                  <div className="mt-0.5 text-base font-mono tabular-nums font-semibold text-blue-700">
+                    {activeCampaign.updatedCount}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Skipped / Existing</div>
+                  <div className="mt-0.5 text-base font-mono tabular-nums font-semibold text-amber-700">
+                    {activeCampaign.skippedCount}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Failed</div>
+                  <div className="mt-0.5 text-base font-mono tabular-nums font-semibold text-red-700">
+                    {activeCampaign.failedCount}
+                  </div>
+                </div>
+              </div>
+
+              {loadingItems ? (
+                <div className="py-8 text-center text-xs text-slate-500">Loading queue items...</div>
+              ) : (
+                <div className="overflow-x-auto mt-2">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-3">Domain</th>
+                        <th className="py-2 px-3 text-right">GP / LI Price</th>
+                        <th className="py-2 px-3">Status</th>
+                        <th className="py-2 pl-3">Execution Log</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {activeItems.map((item) => (
+                        <tr key={item.id}>
+                          <td className="py-2 pr-3 font-mono font-medium text-slate-900">
+                            {item.domain}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                            {item.currency} {item.guestPostPrice} / {item.linkInsertionPrice}
+                          </td>
+                          <td className={`py-2 px-3 whitespace-nowrap ${statusTextClass(item.status)}`}>
+                            {item.status.replace('_', ' ')}
+                          </td>
+                          <td className="py-2 pl-3 text-slate-500">{item.message}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="py-12 text-center text-sm text-slate-500">
+              Select sites on the left to launch your first automated platform campaign.
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

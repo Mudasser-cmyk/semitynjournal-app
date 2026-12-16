@@ -1,0 +1,395 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function userDocExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function campaignExistsAndOwned(userId, campaignId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/campaigns/$(campaignId))
+        && get(/databases/$(database)/documents/users/$(userId)/campaigns/$(campaignId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'syncToken', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'syncToken', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.syncToken is string && data.syncToken.size() >= 8 && data.syncToken.size() <= 128 && data.syncToken.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSecrets(data, userId) {
+      return data.keys().hasAll(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.growwerApiKey is string && data.growwerApiKey.size() <= 256
+        && data.linkioApiKey is string && data.linkioApiKey.size() <= 256
+        && data.collaboratorApiKey is string && data.collaboratorApiKey.size() <= 256
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSite(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'domain', 'url', 'niche', 'language', 'country',
+          'guestPostPrice', 'linkInsertionPrice', 'currency',
+          'da', 'dr', 'traffic', 'turnaroundDays', 'linkType',
+          'editorialNotes', 'samplePostUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'domain', 'url', 'niche', 'language', 'country',
+          'guestPostPrice', 'linkInsertionPrice', 'currency',
+          'da', 'dr', 'traffic', 'turnaroundDays', 'linkType',
+          'editorialNotes', 'samplePostUrl', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 200
+        && data.url is string && data.url.size() >= 4 && data.url.size() <= 500
+        && data.niche is string && data.niche.size() <= 120
+        && data.language is string && data.language.size() <= 40
+        && data.country is string && data.country.size() <= 60
+        && (data.guestPostPrice is int || data.guestPostPrice is float) && data.guestPostPrice >= 0 && data.guestPostPrice <= 1000000
+        && (data.linkInsertionPrice is int || data.linkInsertionPrice is float) && data.linkInsertionPrice >= 0 && data.linkInsertionPrice <= 1000000
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && (data.da is int || data.da is float) && data.da >= 0 && data.da <= 100
+        && (data.dr is int || data.dr is float) && data.dr >= 0 && data.dr <= 100
+        && (data.traffic is int || data.traffic is float) && data.traffic >= 0
+        && (data.turnaroundDays is int || data.turnaroundDays is float) && data.turnaroundDays >= 0 && data.turnaroundDays <= 365
+        && data.linkType is string && data.linkType.size() <= 30
+        && data.editorialNotes is string && data.editorialNotes.size() <= 1000
+        && data.samplePostUrl is string && data.samplePostUrl.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSelectors(sel) {
+      return sel is map
+        && sel.keys().hasAll([
+          'urlInput', 'gpPriceInput', 'liPriceInput', 'nicheInput',
+          'languageInput', 'notesInput', 'submitButton', 'existingDomainRow'
+        ])
+        && sel.keys().hasOnly([
+          'urlInput', 'gpPriceInput', 'liPriceInput', 'nicheInput',
+          'languageInput', 'notesInput', 'submitButton', 'existingDomainRow'
+        ])
+        && sel.urlInput is string && sel.urlInput.size() <= 300
+        && sel.gpPriceInput is string && sel.gpPriceInput.size() <= 300
+        && sel.liPriceInput is string && sel.liPriceInput.size() <= 300
+        && sel.nicheInput is string && sel.nicheInput.size() <= 300
+        && sel.languageInput is string && sel.languageInput.size() <= 300
+        && sel.notesInput is string && sel.notesInput.size() <= 300
+        && sel.submitButton is string && sel.submitButton.size() <= 300
+        && sel.existingDomainRow is string && sel.existingDomainRow.size() <= 300;
+    }
+
+    function isValidPlatform(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'slug', 'name', 'mode', 'duplicatePolicy',
+          'priceMarkupPercent', 'priceFlatMarkup', 'addSiteUrl', 'mySitesUrl',
+          'browserProfile', 'autoSaveEnabled', 'delaySeconds', 'selectors',
+          'knownExistingDomainsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'slug', 'name', 'mode', 'duplicatePolicy',
+          'priceMarkupPercent', 'priceFlatMarkup', 'addSiteUrl', 'mySitesUrl',
+          'browserProfile', 'autoSaveEnabled', 'delaySeconds', 'selectors',
+          'knownExistingDomainsCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.slug) && data.slug.size() <= 80
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.mode in ['api', 'mcp_readonly_ext', 'csv_extension', 'extension']
+        && data.duplicatePolicy in ['skip_existing', 'update_or_readd']
+        && (data.priceMarkupPercent is int || data.priceMarkupPercent is float) && data.priceMarkupPercent >= -90 && data.priceMarkupPercent <= 1000
+        && (data.priceFlatMarkup is int || data.priceFlatMarkup is float) && data.priceFlatMarkup >= -10000 && data.priceFlatMarkup <= 100000
+        && data.addSiteUrl is string && data.addSiteUrl.size() <= 500
+        && data.mySitesUrl is string && data.mySitesUrl.size() <= 500
+        && data.browserProfile is string && data.browserProfile.size() <= 100
+        && data.autoSaveEnabled is bool
+        && (data.delaySeconds is int || data.delaySeconds is float) && data.delaySeconds >= 1 && data.delaySeconds <= 120
+        && isValidSelectors(data.selectors)
+        && (data.knownExistingDomainsCount is int || data.knownExistingDomainsCount is float) && data.knownExistingDomainsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaign(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'platformId', 'platformName', 'duplicatePolicy',
+          'offeringType', 'browserProfile', 'status', 'totalCount',
+          'addedCount', 'updatedCount', 'skippedCount', 'failedCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'platformId', 'platformName', 'duplicatePolicy',
+          'offeringType', 'browserProfile', 'status', 'totalCount',
+          'addedCount', 'updatedCount', 'skippedCount', 'failedCount',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && isValidId(data.platformId)
+        && data.platformName is string && data.platformName.size() >= 1 && data.platformName.size() <= 100
+        && data.duplicatePolicy in ['skip_existing', 'update_or_readd']
+        && data.offeringType in ['both', 'guest_post', 'link_insertion']
+        && data.browserProfile is string && data.browserProfile.size() <= 100
+        && data.status in ['active', 'paused', 'completed']
+        && (data.totalCount is int || data.totalCount is float) && data.totalCount >= 0
+        && (data.addedCount is int || data.addedCount is float) && data.addedCount >= 0
+        && (data.updatedCount is int || data.updatedCount is float) && data.updatedCount >= 0
+        && (data.skippedCount is int || data.skippedCount is float) && data.skippedCount >= 0
+        && (data.failedCount is int || data.failedCount is float) && data.failedCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaignItem(data, userId, campaignId) {
+      return data.keys().hasAll([
+          'ownerId', 'campaignId', 'siteId', 'domain', 'url', 'niche', 'language',
+          'guestPostPrice', 'linkInsertionPrice', 'currency', 'status', 'message', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'campaignId', 'siteId', 'domain', 'url', 'niche', 'language',
+          'guestPostPrice', 'linkInsertionPrice', 'currency', 'status', 'message', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.campaignId)
+        && data.campaignId == campaignId
+        && isValidId(data.siteId)
+        && data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 200
+        && data.url is string && data.url.size() >= 4 && data.url.size() <= 500
+        && data.niche is string && data.niche.size() <= 120
+        && data.language is string && data.language.size() <= 40
+        && (data.guestPostPrice is int || data.guestPostPrice is float) && data.guestPostPrice >= 0
+        && (data.linkInsertionPrice is int || data.linkInsertionPrice is float) && data.linkInsertionPrice >= 0
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.status in ['pending', 'already_listed', 'added', 'updated', 'skipped', 'failed']
+        && data.message is string && data.message.size() <= 400
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformSite(data, userId) {
+      return data.keys().hasAll(['ownerId', 'platformId', 'domain', 'listedPrice', 'source', 'lastCheckedAt'])
+        && data.keys().hasOnly(['ownerId', 'platformId', 'domain', 'listedPrice', 'source', 'lastCheckedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.platformId)
+        && data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 200
+        && (data.listedPrice is int || data.listedPrice is float) && data.listedPrice >= 0
+        && data.source in ['api_sync', 'mcp_sync', 'extension_scan', 'campaign_run']
+        && data.lastCheckedAt is timestamp;
+    }
+
+    // User profile workspace
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'syncToken', 'updatedAt']);
+      allow delete: if false;
+
+      // Private external API secrets
+      match /private/{docId} {
+        allow get: if isOwner(userId) && docId == 'secrets';
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && docId == 'secrets'
+          && userDocExists(userId)
+          && isValidSecrets(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && docId == 'secrets'
+          && userDocExists(userId)
+          && isValidSecrets(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && docId == 'secrets';
+      }
+
+      // Master Publisher Sites
+      match /sites/{siteId} {
+        allow get: if isOwner(userId) && isValidId(siteId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(siteId)
+          && userDocExists(userId)
+          && isValidSite(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(siteId)
+          && userDocExists(userId)
+          && isValidSite(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'domain', 'url', 'niche', 'language', 'country',
+            'guestPostPrice', 'linkInsertionPrice', 'currency',
+            'da', 'dr', 'traffic', 'turnaroundDays', 'linkType',
+            'editorialNotes', 'samplePostUrl', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(siteId);
+      }
+
+      // Platform Profiles & Duplicate Rules
+      match /platforms/{platformId} {
+        allow get: if isOwner(userId) && isValidId(platformId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(platformId)
+          && userDocExists(userId)
+          && isValidPlatform(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(platformId)
+          && userDocExists(userId)
+          && isValidPlatform(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().slug == existing().slug
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'mode', 'duplicatePolicy', 'priceMarkupPercent', 'priceFlatMarkup',
+              'addSiteUrl', 'mySitesUrl', 'browserProfile', 'autoSaveEnabled',
+              'delaySeconds', 'selectors', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['knownExistingDomainsCount', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(platformId);
+      }
+
+      // Campaigns
+      match /campaigns/{campaignId} {
+        allow get: if isOwner(userId) && isValidId(campaignId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(campaignId)
+          && userDocExists(userId)
+          && isValidCampaign(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(campaignId)
+          && userDocExists(userId)
+          && isValidCampaign(incoming(), userId)
+          && existing().status != 'completed'
+          && incoming().ownerId == existing().ownerId
+          && incoming().platformId == existing().platformId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'addedCount', 'updatedCount', 'skippedCount', 'failedCount', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(campaignId);
+
+        // Campaign Queue Items
+        match /items/{itemId} {
+          allow get: if isOwner(userId) && isValidId(campaignId) && isValidId(itemId);
+          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId)
+            && isValidId(campaignId)
+            && isValidId(itemId)
+            && campaignExistsAndOwned(userId, campaignId)
+            && isValidCampaignItem(incoming(), userId, campaignId)
+            && incoming().updatedAt == request.time;
+          allow update: if isOwner(userId)
+            && isValidId(campaignId)
+            && isValidId(itemId)
+            && campaignExistsAndOwned(userId, campaignId)
+            && isValidCampaignItem(incoming(), userId, campaignId)
+            && !(existing().status in ['added', 'updated', 'skipped'])
+            && incoming().ownerId == existing().ownerId
+            && incoming().campaignId == existing().campaignId
+            && incoming().siteId == existing().siteId
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'message', 'updatedAt']);
+          allow delete: if isOwner(userId) && isValidId(campaignId) && isValidId(itemId);
+        }
+      }
+
+      // Known Existing Domains Per Platform
+      match /platformSites/{recordId} {
+        allow get: if isOwner(userId) && isValidId(recordId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(recordId)
+          && userDocExists(userId)
+          && isValidPlatformSite(incoming(), userId)
+          && incoming().lastCheckedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(recordId)
+          && userDocExists(userId)
+          && isValidPlatformSite(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().platformId == existing().platformId
+          && incoming().domain == existing().domain
+          && incoming().lastCheckedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['listedPrice', 'source', 'lastCheckedAt']);
+        allow delete: if isOwner(userId) && isValidId(recordId);
+      }
+    }
+  }
+}

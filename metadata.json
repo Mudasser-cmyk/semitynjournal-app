@@ -1,0 +1,8 @@
+{
+  "name": "SemitynJournal",
+  "description": "Multi-platform publisher inventory, AI pricing & selector mapper, API sync, and Chrome Extension campaign uploader for link-building marketplaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

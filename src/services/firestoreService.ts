@@ -1,0 +1,662 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import { BUILTIN_PLATFORM_PRESETS, normalizeDomain } from '../data/platformPresets';
+import type {
+  CampaignQueueItem,
+  CampaignRun,
+  PlatformConfig,
+  PlatformKnownSite,
+  PlatformSelectors,
+  PublisherSite,
+  QueueItemStatus,
+  UserIntegrationSecrets,
+  UserProfile,
+} from '../types';
+
+function clampStr(val: unknown, maxLen: number): string {
+  return String(val ?? '').trim().slice(0, maxLen);
+}
+
+function clampNum(val: unknown, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function makeDocId(prefix: string): string {
+  const rand =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+function generateSyncToken(): string {
+  const raw =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now()}${Math.random().toString(36).slice(2)}`;
+  return `sj_${raw.slice(0, 28)}`;
+}
+
+function sanitizeSelectors(sel?: Partial<PlatformSelectors>): PlatformSelectors {
+  return {
+    urlInput: clampStr(sel?.urlInput, 300),
+    gpPriceInput: clampStr(sel?.gpPriceInput, 300),
+    liPriceInput: clampStr(sel?.liPriceInput, 300),
+    nicheInput: clampStr(sel?.nicheInput, 300),
+    languageInput: clampStr(sel?.languageInput, 300),
+    notesInput: clampStr(sel?.notesInput, 300),
+    submitButton: clampStr(sel?.submitButton, 300),
+    existingDomainRow: clampStr(sel?.existingDomainRow, 300),
+  };
+}
+
+export async function ensureUserWorkspace(
+  uid: string,
+  displayName: string
+): Promise<UserProfile> {
+  const userPath = `users/${uid}`;
+  const userRef = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(userRef);
+    if (snap.exists()) {
+      return snap.data() as UserProfile;
+    }
+
+    const profile: UserProfile = {
+      uid,
+      displayName: clampStr(displayName || 'Publisher', 120) || 'Publisher',
+      syncToken: generateSyncToken(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(userRef, profile);
+
+    // Seed built-in platform presets once on first workspace creation
+    const batch = writeBatch(db);
+    for (const preset of BUILTIN_PLATFORM_PRESETS) {
+      const pId = `plat_${preset.slug}`;
+      const pRef = doc(db, 'users', uid, 'platforms', pId);
+      batch.set(pRef, {
+        ownerId: uid,
+        slug: clampStr(preset.slug, 80),
+        name: clampStr(preset.name, 100),
+        mode: preset.mode,
+        duplicatePolicy: preset.duplicatePolicy,
+        priceMarkupPercent: preset.priceMarkupPercent,
+        priceFlatMarkup: preset.priceFlatMarkup,
+        addSiteUrl: clampStr(preset.addSiteUrl, 500),
+        mySitesUrl: clampStr(preset.mySitesUrl, 500),
+        browserProfile: clampStr(preset.browserProfile, 100),
+        autoSaveEnabled: preset.autoSaveEnabled,
+        delaySeconds: preset.delaySeconds,
+        selectors: sanitizeSelectors(preset.selectors),
+        knownExistingDomainsCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+
+    return {
+      uid,
+      displayName: profile.displayName,
+      syncToken: profile.syncToken,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, userPath);
+  }
+}
+
+export async function regenerateSyncToken(uid: string): Promise<string> {
+  const newToken = generateSyncToken();
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      syncToken: newToken,
+      updatedAt: serverTimestamp(),
+    });
+    return newToken;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSecrets> {
+  const path = `users/${uid}/private/secrets`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'private', 'secrets'));
+    if (snap.exists()) {
+      return snap.data() as UserIntegrationSecrets;
+    }
+    return {
+      ownerId: uid,
+      growwerApiKey: '',
+      linkioApiKey: '',
+      collaboratorApiKey: '',
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function savePrivateSecrets(
+  uid: string,
+  secrets: { growwerApiKey: string; linkioApiKey: string; collaboratorApiKey: string }
+): Promise<void> {
+  const path = `users/${uid}/private/secrets`;
+  const ref = doc(db, 'users', uid, 'private', 'secrets');
+  try {
+    await setDoc(ref, {
+      ownerId: uid,
+      growwerApiKey: clampStr(secrets.growwerApiKey, 256),
+      linkioApiKey: clampStr(secrets.linkioApiKey, 256),
+      collaboratorApiKey: clampStr(secrets.collaboratorApiKey, 256),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchSites(uid: string): Promise<PublisherSite[]> {
+  const path = `users/${uid}/sites`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'sites'),
+      where('ownerId', '==', uid),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PublisherSite, 'id'>) }))
+      .sort((a, b) => a.domain.localeCompare(b.domain));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function upsertSite(
+  uid: string,
+  site: Omit<PublisherSite, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string
+): Promise<string> {
+  const id = existingId || makeDocId('site');
+  const path = `users/${uid}/sites/${id}`;
+  const normDomain = clampStr(normalizeDomain(site.domain || site.url), 200);
+  const fullUrl = clampStr(
+    site.url && /^https?:\/\//i.test(site.url) ? site.url : `https://${normDomain}`,
+    500
+  );
+
+  const payload = {
+    ownerId: uid,
+    domain: normDomain.length >= 3 ? normDomain : 'example.com',
+    url: fullUrl.length >= 4 ? fullUrl : `https://${normDomain}`,
+    niche: clampStr(site.niche || 'General', 120),
+    language: clampStr(site.language || 'English', 40),
+    country: clampStr(site.country || 'Global', 60),
+    guestPostPrice: clampNum(site.guestPostPrice, 0, 1000000),
+    linkInsertionPrice: clampNum(site.linkInsertionPrice, 0, 1000000),
+    currency: clampStr(site.currency || 'USD', 10) || 'USD',
+    da: clampNum(site.da, 0, 100),
+    dr: clampNum(site.dr, 0, 100),
+    traffic: clampNum(site.traffic, 0, 1000000000),
+    turnaroundDays: clampNum(site.turnaroundDays, 1, 365),
+    linkType: clampStr(site.linkType || 'Dofollow', 30),
+    editorialNotes: clampStr(site.editorialNotes, 1000),
+    samplePostUrl: clampStr(site.samplePostUrl, 500),
+  };
+
+  try {
+    if (existingId) {
+      await updateDoc(doc(db, 'users', uid, 'sites', id), {
+        domain: payload.domain,
+        url: payload.url,
+        niche: payload.niche,
+        language: payload.language,
+        country: payload.country,
+        guestPostPrice: payload.guestPostPrice,
+        linkInsertionPrice: payload.linkInsertionPrice,
+        currency: payload.currency,
+        da: payload.da,
+        dr: payload.dr,
+        traffic: payload.traffic,
+        turnaroundDays: payload.turnaroundDays,
+        linkType: payload.linkType,
+        editorialNotes: payload.editorialNotes,
+        samplePostUrl: payload.samplePostUrl,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'users', uid, 'sites', id), {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function bulkImportSites(
+  uid: string,
+  drafts: Array<Partial<PublisherSite>>
+): Promise<number> {
+  const path = `users/${uid}/sites`;
+  try {
+    let added = 0;
+    const chunkSize = 100;
+    for (let i = 0; i < drafts.length; i += chunkSize) {
+      const slice = drafts.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const s of slice) {
+        const normDomain = clampStr(normalizeDomain(s.domain || s.url || ''), 200);
+        if (normDomain.length < 3) continue;
+        const id = makeDocId('site');
+        const fullUrl = clampStr(
+          s.url && /^https?:\/\//i.test(s.url) ? s.url : `https://${normDomain}`,
+          500
+        );
+        batch.set(doc(db, 'users', uid, 'sites', id), {
+          ownerId: uid,
+          domain: normDomain,
+          url: fullUrl,
+          niche: clampStr(s.niche || 'General', 120),
+          language: clampStr(s.language || 'English', 40),
+          country: clampStr(s.country || 'Global', 60),
+          guestPostPrice: clampNum(s.guestPostPrice, 0, 1000000),
+          linkInsertionPrice: clampNum(s.linkInsertionPrice, 0, 1000000),
+          currency: clampStr(s.currency || 'USD', 10) || 'USD',
+          da: clampNum(s.da, 0, 100),
+          dr: clampNum(s.dr, 0, 100),
+          traffic: clampNum(s.traffic, 0, 1000000000),
+          turnaroundDays: clampNum(s.turnaroundDays ?? 3, 1, 365),
+          linkType: clampStr(s.linkType || 'Dofollow', 30),
+          editorialNotes: clampStr(s.editorialNotes, 1000),
+          samplePostUrl: clampStr(s.samplePostUrl, 500),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        added++;
+      }
+      await batch.commit();
+    }
+    return added;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeSite(uid: string, siteId: string): Promise<void> {
+  const path = `users/${uid}/sites/${siteId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'sites', siteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchPlatforms(uid: string): Promise<PlatformConfig[]> {
+  const path = `users/${uid}/platforms`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'platforms'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformConfig, 'id'>) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function savePlatform(
+  uid: string,
+  platform: Omit<
+    PlatformConfig,
+    'id' | 'ownerId' | 'knownExistingDomainsCount' | 'createdAt' | 'updatedAt'
+  >,
+  existingId?: string
+): Promise<string> {
+  const cleanSlug =
+    clampStr(platform.slug || platform.name, 80)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || makeDocId('custom');
+  const id = existingId || `plat_${cleanSlug}_${Math.random().toString(36).slice(2, 6)}`;
+  const path = `users/${uid}/platforms/${id}`;
+
+  try {
+    if (existingId) {
+      await updateDoc(doc(db, 'users', uid, 'platforms', id), {
+        name: clampStr(platform.name, 100) || 'Custom Platform',
+        mode: platform.mode,
+        duplicatePolicy: platform.duplicatePolicy,
+        priceMarkupPercent: clampNum(platform.priceMarkupPercent, -90, 1000),
+        priceFlatMarkup: clampNum(platform.priceFlatMarkup, -10000, 100000),
+        addSiteUrl: clampStr(platform.addSiteUrl, 500),
+        mySitesUrl: clampStr(platform.mySitesUrl, 500),
+        browserProfile: clampStr(platform.browserProfile || 'Chrome Profile 1', 100),
+        autoSaveEnabled: Boolean(platform.autoSaveEnabled),
+        delaySeconds: clampNum(platform.delaySeconds, 1, 120),
+        selectors: sanitizeSelectors(platform.selectors),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'users', uid, 'platforms', id), {
+        ownerId: uid,
+        slug: cleanSlug,
+        name: clampStr(platform.name, 100) || 'Custom Platform',
+        mode: platform.mode,
+        duplicatePolicy: platform.duplicatePolicy,
+        priceMarkupPercent: clampNum(platform.priceMarkupPercent, -90, 1000),
+        priceFlatMarkup: clampNum(platform.priceFlatMarkup, -10000, 100000),
+        addSiteUrl: clampStr(platform.addSiteUrl, 500),
+        mySitesUrl: clampStr(platform.mySitesUrl, 500),
+        browserProfile: clampStr(platform.browserProfile || 'Chrome Profile 1', 100),
+        autoSaveEnabled: Boolean(platform.autoSaveEnabled),
+        delaySeconds: clampNum(platform.delaySeconds, 1, 120),
+        selectors: sanitizeSelectors(platform.selectors),
+        knownExistingDomainsCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function removePlatform(uid: string, platformId: string): Promise<void> {
+  const path = `users/${uid}/platforms/${platformId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'platforms', platformId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchKnownPlatformSites(
+  uid: string,
+  platformId?: string
+): Promise<PlatformKnownSite[]> {
+  const path = `users/${uid}/platformSites`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'platformSites'),
+      where('ownerId', '==', uid),
+      limit(500)
+    );
+    const snap = await getDocs(q);
+    const rows = snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<PlatformKnownSite, 'id'>),
+    }));
+    return platformId ? rows.filter((r) => r.platformId === platformId) : rows;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function recordKnownPlatformDomains(
+  uid: string,
+  platformId: string,
+  domains: string[],
+  source: PlatformKnownSite['source']
+): Promise<number> {
+  const path = `users/${uid}/platformSites`;
+  const cleanDomains = Array.from(
+    new Set(domains.map((d) => normalizeDomain(d)).filter((d) => d.length >= 3))
+  ).slice(0, 200);
+
+  if (cleanDomains.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const domain of cleanDomains) {
+      const safeDomId = domain.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+      const docId = `${platformId}_${safeDomId}`.slice(0, 128);
+      batch.set(doc(db, 'users', uid, 'platformSites', docId), {
+        ownerId: uid,
+        platformId,
+        domain: clampStr(domain, 200),
+        listedPrice: 0,
+        source,
+        lastCheckedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+
+    const allForPlatform = await fetchKnownPlatformSites(uid, platformId);
+    await updateDoc(doc(db, 'users', uid, 'platforms', platformId), {
+      knownExistingDomainsCount: allForPlatform.length,
+      updatedAt: serverTimestamp(),
+    });
+    return allForPlatform.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchCampaigns(uid: string): Promise<CampaignRun[]> {
+  const path = `users/${uid}/campaigns`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'campaigns'),
+      where('ownerId', '==', uid),
+      limit(40)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<CampaignRun, 'id'>) }))
+      .sort((a, b) => {
+        const ta = (a.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        return tb - ta;
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchCampaignItems(
+  uid: string,
+  campaignId: string
+): Promise<CampaignQueueItem[]> {
+  const path = `users/${uid}/campaigns/${campaignId}/items`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'campaigns', campaignId, 'items'),
+      where('ownerId', '==', uid),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<CampaignQueueItem, 'id'>),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createCampaignWithItems(
+  uid: string,
+  params: {
+    name: string;
+    platform: PlatformConfig;
+    offeringType: CampaignRun['offeringType'];
+    items: Array<{
+      siteId: string;
+      domain: string;
+      url: string;
+      niche: string;
+      language: string;
+      guestPostPrice: number;
+      linkInsertionPrice: number;
+      currency: string;
+      initialStatus: QueueItemStatus;
+      initialMessage: string;
+    }>;
+  }
+): Promise<{ campaign: CampaignRun; items: CampaignQueueItem[] }> {
+  const campaignId = makeDocId('camp');
+  const campPath = `users/${uid}/campaigns/${campaignId}`;
+
+  const skippedCount = params.items.filter(
+    (i) => i.initialStatus === 'already_listed' || i.initialStatus === 'skipped'
+  ).length;
+
+  const campaignDoc = {
+    ownerId: uid,
+    name: clampStr(params.name, 140) || `${params.platform.name} Upload`,
+    platformId: params.platform.id,
+    platformName: clampStr(params.platform.name, 100),
+    duplicatePolicy: params.platform.duplicatePolicy,
+    offeringType: params.offeringType,
+    browserProfile: clampStr(params.platform.browserProfile || 'Chrome Profile 1', 100),
+    status: 'active' as const,
+    totalCount: params.items.length,
+    addedCount: 0,
+    updatedCount: 0,
+    skippedCount,
+    failedCount: 0,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'campaigns', campaignId), campaignDoc);
+
+    const createdItems: CampaignQueueItem[] = [];
+    const batch = writeBatch(db);
+    for (const item of params.items.slice(0, 200)) {
+      const itemId = makeDocId('item');
+      const payload = {
+        ownerId: uid,
+        campaignId,
+        siteId: item.siteId,
+        domain: clampStr(item.domain, 200),
+        url: clampStr(item.url, 500),
+        niche: clampStr(item.niche, 120),
+        language: clampStr(item.language, 40),
+        guestPostPrice: clampNum(item.guestPostPrice, 0, 1000000),
+        linkInsertionPrice: clampNum(item.linkInsertionPrice, 0, 1000000),
+        currency: clampStr(item.currency || 'USD', 10),
+        status: item.initialStatus,
+        message: clampStr(item.initialMessage, 400),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(doc(db, 'users', uid, 'campaigns', campaignId, 'items', itemId), payload);
+      createdItems.push({ id: itemId, ...payload });
+    }
+    await batch.commit();
+
+    return {
+      campaign: { id: campaignId, ...campaignDoc },
+      items: createdItems,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, campPath);
+  }
+}
+
+export async function updateCampaignItemAndTotals(
+  uid: string,
+  campaignId: string,
+  updates: Array<{ itemId: string; status: QueueItemStatus; message: string }>
+): Promise<void> {
+  const path = `users/${uid}/campaigns/${campaignId}`;
+  try {
+    const currentItems = await fetchCampaignItems(uid, campaignId);
+    const campSnap = await getDoc(doc(db, 'users', uid, 'campaigns', campaignId));
+    if (!campSnap.exists()) return;
+    const campData = campSnap.data() as CampaignRun;
+    if (campData.status === 'completed') return;
+
+    const terminalLock = new Set<QueueItemStatus>(['added', 'updated', 'skipped']);
+    const batch = writeBatch(db);
+    const statusById = new Map<string, QueueItemStatus>();
+
+    for (const it of currentItems) {
+      statusById.set(it.id, it.status);
+    }
+
+    for (const u of updates) {
+      const prev = statusById.get(u.itemId);
+      if (prev && !terminalLock.has(prev)) {
+        batch.update(doc(db, 'users', uid, 'campaigns', campaignId, 'items', u.itemId), {
+          status: u.status,
+          message: clampStr(u.message, 400),
+          updatedAt: serverTimestamp(),
+        });
+        statusById.set(u.itemId, u.status);
+      }
+    }
+
+    let addedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+    let pendingCount = 0;
+
+    for (const st of statusById.values()) {
+      if (st === 'added') addedCount++;
+      else if (st === 'updated') updatedCount++;
+      else if (st === 'skipped' || st === 'already_listed') skippedCount++;
+      else if (st === 'failed') failedCount++;
+      else pendingCount++;
+    }
+
+    const nextCampaignStatus = pendingCount === 0 ? 'completed' : 'active';
+    batch.update(doc(db, 'users', uid, 'campaigns', campaignId), {
+      status: nextCampaignStatus,
+      addedCount,
+      updatedCount,
+      skippedCount,
+      failedCount,
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function markCampaignStatus(
+  uid: string,
+  campaignId: string,
+  status: CampaignRun['status']
+): Promise<void> {
+  const path = `users/${uid}/campaigns/${campaignId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'campaigns', campaignId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}

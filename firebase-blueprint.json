@@ -1,0 +1,461 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Publisher workspace profile and extension sync configuration.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "syncToken": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "syncToken", "createdAt", "updatedAt"]
+    },
+    "UserIntegrationSecrets": {
+      "title": "UserIntegrationSecrets",
+      "description": "Private user-owned platform API keys for server-side proxy calls.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "growwerApiKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "linkioApiKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "collaboratorApiKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "growwerApiKey", "linkioApiKey", "collaboratorApiKey", "updatedAt"]
+    },
+    "PublisherSite": {
+      "title": "PublisherSite",
+      "description": "Master publisher website inventory record with pricing and SEO metrics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "niche": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "guestPostPrice": {
+          "type": "number"
+        },
+        "linkInsertionPrice": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "da": {
+          "type": "number"
+        },
+        "dr": {
+          "type": "number"
+        },
+        "traffic": {
+          "type": "number"
+        },
+        "turnaroundDays": {
+          "type": "number"
+        },
+        "linkType": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "editorialNotes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "samplePostUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "domain",
+        "url",
+        "niche",
+        "language",
+        "country",
+        "guestPostPrice",
+        "linkInsertionPrice",
+        "currency",
+        "da",
+        "dr",
+        "traffic",
+        "turnaroundDays",
+        "linkType",
+        "editorialNotes",
+        "samplePostUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Link-building platform profile, duplicate policy, pricing markup, and extension form selectors.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["api", "mcp_readonly_ext", "csv_extension", "extension"]
+        },
+        "duplicatePolicy": {
+          "type": "string",
+          "enum": ["skip_existing", "update_or_readd"]
+        },
+        "priceMarkupPercent": {
+          "type": "number"
+        },
+        "priceFlatMarkup": {
+          "type": "number"
+        },
+        "addSiteUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "mySitesUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "browserProfile": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "autoSaveEnabled": {
+          "type": "boolean"
+        },
+        "delaySeconds": {
+          "type": "number"
+        },
+        "selectors": {
+          "type": "object"
+        },
+        "knownExistingDomainsCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "slug",
+        "name",
+        "mode",
+        "duplicatePolicy",
+        "priceMarkupPercent",
+        "priceFlatMarkup",
+        "addSiteUrl",
+        "mySitesUrl",
+        "browserProfile",
+        "autoSaveEnabled",
+        "delaySeconds",
+        "selectors",
+        "knownExistingDomainsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CampaignRun": {
+      "title": "CampaignRun",
+      "description": "Batch upload campaign targeting a specific platform and browser profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "platformId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "platformName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "duplicatePolicy": {
+          "type": "string",
+          "enum": ["skip_existing", "update_or_readd"]
+        },
+        "offeringType": {
+          "type": "string",
+          "enum": ["both", "guest_post", "link_insertion"]
+        },
+        "browserProfile": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "paused", "completed"]
+        },
+        "totalCount": {
+          "type": "number"
+        },
+        "addedCount": {
+          "type": "number"
+        },
+        "updatedCount": {
+          "type": "number"
+        },
+        "skippedCount": {
+          "type": "number"
+        },
+        "failedCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "platformId",
+        "platformName",
+        "duplicatePolicy",
+        "offeringType",
+        "browserProfile",
+        "status",
+        "totalCount",
+        "addedCount",
+        "updatedCount",
+        "skippedCount",
+        "failedCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CampaignQueueItem": {
+      "title": "CampaignQueueItem",
+      "description": "Single domain submission item inside a campaign queue.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "campaignId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "siteId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "niche": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "guestPostPrice": {
+          "type": "number"
+        },
+        "linkInsertionPrice": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "already_listed", "added", "updated", "skipped", "failed"]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "campaignId",
+        "siteId",
+        "domain",
+        "url",
+        "niche",
+        "language",
+        "guestPostPrice",
+        "linkInsertionPrice",
+        "currency",
+        "status",
+        "message",
+        "updatedAt"
+      ]
+    },
+    "PlatformKnownSite": {
+      "title": "PlatformKnownSite",
+      "description": "Known already-listed domain detected via API, MCP, or Chrome Extension scan.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "platformId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "listedPrice": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["api_sync", "mcp_sync", "extension_scan", "campaign_run"]
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "platformId", "domain", "listedPrice", "source", "lastCheckedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated publisher workspace profile and extension sync token."
+    },
+    "/users/{userId}/private/secrets": {
+      "schema": { "$ref": "#/entities/UserIntegrationSecrets" },
+      "description": "Private user-owned API keys for Growwer, Linkio, and Collaborator."
+    },
+    "/users/{userId}/sites/{siteId}": {
+      "schema": { "$ref": "#/entities/PublisherSite" },
+      "description": "Publisher master inventory sites with prices and SEO metrics."
+    },
+    "/users/{userId}/platforms/{platformId}": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Built-in and custom link-building platform profiles and duplicate rules."
+    },
+    "/users/{userId}/campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/CampaignRun" },
+      "description": "Platform upload campaigns and summary counters."
+    },
+    "/users/{userId}/campaigns/{campaignId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/CampaignQueueItem" },
+      "description": "Per-site queue execution statuses inside a campaign."
+    },
+    "/users/{userId}/platformSites/{recordId}": {
+      "schema": { "$ref": "#/entities/PlatformKnownSite" },
+      "description": "Registry of domains already known to exist on each platform."
+    }
+  }
+}

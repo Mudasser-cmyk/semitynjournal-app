@@ -129,7 +129,7 @@ function extractDomainsFromUnknown(payload: unknown, depth = 0): string[] {
 async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '5mb' }));
 
   // Scoped CORS exclusively for browser extension bridge endpoints (authenticated via syncToken)
   app.use('/api/extension', (req, res, next) => {
@@ -564,39 +564,56 @@ async function createApp() {
         }
       }
 
-      // Step 2A: Create new medias via Growwer bulk-create (up to 50 per call)
-      if (toCreate.length > 0) {
-        const pushResp = await fetch(`${baseApi}/seller/medias/bulk-create`, {
-          method: 'POST',
-          headers: {
-            ...headers,
-            'Idempotency-Key': `sj-${crypto.randomUUID()}`,
-          },
-          body: JSON.stringify({ items: toCreate.map((m) => m.createPayload) }),
-        });
-
-        const pushText = await pushResp.text();
-        let pushJson: unknown = null;
-        try {
-          pushJson = JSON.parse(pushText);
-        } catch {
-          pushJson = pushText;
+      async function postGrowwerBatchWithRetry(endpoint: string, payloadItems: unknown[], keyPrefix: string) {
+        const idempKey = `${keyPrefix}-${crypto.randomUUID()}`;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const resp = await fetch(`${baseApi}${endpoint}`, {
+            method: 'POST',
+            headers: { ...headers, 'Idempotency-Key': idempKey },
+            body: JSON.stringify({ items: payloadItems }),
+          });
+          if (resp.status === 429 && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 2500));
+            continue;
+          }
+          const txt = await resp.text();
+          let json: unknown = null;
+          try {
+            json = JSON.parse(txt);
+          } catch {
+            json = txt;
+          }
+          return { ok: resp.ok, status: resp.status, text: txt, json };
         }
+        return { ok: false, status: 429, text: 'Rate limited', json: { message: 'Rate limited' } };
+      }
 
-        if (!pushResp.ok) {
-          for (const item of toCreate) {
+      // Step 2A: Create new medias via Growwer bulk-create (max 50 per call)
+      for (let offset = 0; offset < toCreate.length; offset += 50) {
+        const chunk = toCreate.slice(offset, offset + 50);
+        if (offset > 0) await new Promise((r) => setTimeout(r, 1200));
+
+        const batchRes = await postGrowwerBatchWithRetry(
+          '/seller/medias/bulk-create',
+          chunk.map((m) => m.createPayload),
+          'sj'
+        );
+
+        if (!batchRes.ok) {
+          const errSummary =
+            typeof batchRes.json === 'object'
+              ? JSON.stringify(batchRes.json).slice(0, 260)
+              : String(batchRes.text).slice(0, 260);
+          for (const item of chunk) {
             results.push({
               siteId: item.siteId,
               domain: item.domain,
               status: 'failed',
-              message: `Growwer API HTTP ${pushResp.status}: ${
-                typeof pushJson === 'object'
-                  ? JSON.stringify(pushJson).slice(0, 240)
-                  : String(pushText).slice(0, 240)
-              }`,
+              message: `Growwer API HTTP ${batchRes.status}: ${errSummary}`,
             });
           }
         } else {
+          const pushJson = batchRes.json;
           const itemResults = Array.isArray(pushJson)
             ? pushJson
             : (pushJson as { results?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> })
@@ -604,14 +621,20 @@ async function createApp() {
               (pushJson as { items?: Array<Record<string, unknown>> })?.items ||
               [];
 
-          toCreate.forEach((item, idx) => {
+          chunk.forEach((item, idx) => {
             const resEntry = itemResults[idx] as
-              | { status?: number | string; error?: { code?: string; message?: string; details?: unknown } | null }
+              | {
+                  status?: number | string;
+                  error?: { code?: string; message?: string; details?: { fields?: Record<string, unknown> } } | null;
+                }
               | undefined;
             const entryErr = resEntry?.error;
             const entryStatus = Number(resEntry?.status);
             if (entryErr || (Number.isFinite(entryStatus) && entryStatus >= 400)) {
-              const errMsg = entryErr?.message || JSON.stringify(entryErr) || `HTTP ${entryStatus}`;
+              const fieldsDetail = entryErr?.details?.fields
+                ? ` (${JSON.stringify(entryErr.details.fields)})`
+                : '';
+              const errMsg = `${entryErr?.message || JSON.stringify(entryErr) || `HTTP ${entryStatus}`}${fieldsDetail}`;
               const isConflict =
                 entryStatus === 409 ||
                 entryErr?.code === 'media_already_registered' ||
@@ -620,7 +643,7 @@ async function createApp() {
                 siteId: item.siteId,
                 domain: item.domain,
                 status: isConflict && duplicatePolicy === 'skip_existing' ? 'already_listed' : 'failed',
-                message: `Growwer: ${errMsg.slice(0, 220)}`,
+                message: `Growwer: ${errMsg.slice(0, 260)}`,
               });
             } else {
               results.push({
@@ -634,37 +657,32 @@ async function createApp() {
         }
       }
 
-      // Step 2B: Update existing medias via Growwer bulk-update
-      if (toUpdate.length > 0) {
-        const updResp = await fetch(`${baseApi}/seller/medias/bulk-update`, {
-          method: 'POST',
-          headers: {
-            ...headers,
-            'Idempotency-Key': `sj-upd-${crypto.randomUUID()}`,
-          },
-          body: JSON.stringify({ items: toUpdate.map((m) => m.updatePayload) }),
-        });
+      // Step 2B: Update existing medias via Growwer bulk-update (max 50 per call)
+      for (let offset = 0; offset < toUpdate.length; offset += 50) {
+        const chunk = toUpdate.slice(offset, offset + 50);
+        if (offset > 0) await new Promise((r) => setTimeout(r, 1200));
 
-        const updText = await updResp.text();
-        let updJson: unknown = null;
-        try {
-          updJson = JSON.parse(updText);
-        } catch {
-          updJson = updText;
-        }
+        const batchRes = await postGrowwerBatchWithRetry(
+          '/seller/medias/bulk-update',
+          chunk.map((m) => m.updatePayload),
+          'sj-upd'
+        );
 
-        if (!updResp.ok) {
-          for (const item of toUpdate) {
+        if (!batchRes.ok) {
+          const errSummary =
+            typeof batchRes.json === 'object'
+              ? JSON.stringify(batchRes.json).slice(0, 240)
+              : String(batchRes.text).slice(0, 240);
+          for (const item of chunk) {
             results.push({
               siteId: item.siteId,
               domain: item.domain,
               status: 'failed',
-              message: `Growwer update HTTP ${updResp.status}: ${
-                typeof updJson === 'object' ? JSON.stringify(updJson).slice(0, 220) : String(updText).slice(0, 220)
-              }`,
+              message: `Growwer update HTTP ${batchRes.status}: ${errSummary}`,
             });
           }
         } else {
+          const updJson = batchRes.json;
           const itemResults = Array.isArray(updJson)
             ? updJson
             : (updJson as { results?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> })
@@ -672,7 +690,7 @@ async function createApp() {
               (updJson as { items?: Array<Record<string, unknown>> })?.items ||
               [];
 
-          toUpdate.forEach((item, idx) => {
+          chunk.forEach((item, idx) => {
             const resEntry = itemResults[idx] as
               | { status?: number | string; error?: { message?: string } | null }
               | undefined;

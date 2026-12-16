@@ -332,9 +332,9 @@ export function CampaignsView({
       return;
     }
 
-    const pendingItems = items.filter((i) => i.status === 'pending');
+    const pendingItems = items.filter((i) => i.status === 'pending' || i.status === 'failed');
     if (pendingItems.length === 0) {
-      setStatusNotice('All sites were skipped by your duplicate rule.');
+      setStatusNotice('All sites in this campaign are already completed or skipped.');
       return;
     }
 

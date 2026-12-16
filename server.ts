@@ -343,7 +343,7 @@ async function createApp() {
     });
   });
 
-  // 7. Growwer Real API Sync & Upload Proxy
+  // 7. Growwer Real API Sync & Upload Proxy (Official tool.growwer.com/api/v1)
   app.post('/api/platforms/growwer/sync', async (req, res) => {
     try {
       const { apiKey, sites, duplicatePolicy, priceMarkupPercent, priceFlatMarkup } = req.body || {};
@@ -362,12 +362,13 @@ async function createApp() {
         Accept: 'application/json',
         'Content-Type': 'application/json',
       };
+      const baseApi = 'https://tool.growwer.com/api/v1';
 
-      // Step 1: Fetch existing seller medias from Growwer
-      const existingResp = await fetch('https://growwer.com/api/v1/seller/medias', {
-        method: 'GET',
-        headers,
-      });
+      // Step 1: Fetch existing seller medias and official vocabulary (countries, languages, topics)
+      const [existingResp, vocabResp] = await Promise.all([
+        fetch(`${baseApi}/seller/medias`, { method: 'GET', headers }),
+        fetch(`${baseApi}/vocabulary`, { method: 'GET', headers }),
+      ]);
 
       const existingText = await existingResp.text();
       let existingJson: unknown = null;
@@ -385,16 +386,99 @@ async function createApp() {
         return;
       }
 
-      const existingDomains = extractDomainsFromUnknown(existingJson);
+      let vocab: {
+        countries?: Array<{ code: string; name: string }>;
+        languages?: Array<{ code: string; name: string }>;
+        topics?: Array<{ id: number; name: string }>;
+      } = {};
+      if (vocabResp.ok) {
+        try {
+          vocab = (await vocabResp.json()) as typeof vocab;
+        } catch {
+          vocab = {};
+        }
+      }
+
+      const existingItems = Array.isArray((existingJson as { items?: unknown[] })?.items)
+        ? ((existingJson as { items: Array<{ id?: string; rootUrl?: string; url?: string; domain?: string }> }).items)
+        : [];
+      const mediaIdByDomain = new Map<string, string>();
+      for (const m of existingItems) {
+        const d = normalizeDomain(String(m.rootUrl || m.url || m.domain || ''));
+        if (d && m.id) mediaIdByDomain.set(d, String(m.id));
+      }
+      const existingDomains = Array.from(
+        new Set([...extractDomainsFromUnknown(existingJson), ...mediaIdByDomain.keys()])
+      );
+
+      function mapCountryCode(input: unknown): string {
+        const raw = String(input || '').trim();
+        const lower = raw.toLowerCase();
+        if (!lower || lower === 'global' || lower === 'worldwide' || lower === 'international') return 'US';
+        if (lower === 'uk' || lower === 'united kingdom' || lower === 'great britain') return 'GB';
+        if (lower === 'usa' || lower === 'united states') return 'US';
+        const list = vocab.countries || [];
+        const match = list.find(
+          (c) => c.code.toLowerCase() === lower || c.name.toLowerCase() === lower
+        );
+        if (match) return match.code;
+        if (/^[a-z]{2}$/i.test(raw)) return raw.toUpperCase();
+        return 'US';
+      }
+
+      function mapLanguageCode(input: unknown): string {
+        const raw = String(input || '').trim();
+        const lower = raw.toLowerCase();
+        if (!lower || lower.startsWith('eng')) return 'en';
+        if (lower.startsWith('span') || lower === 'español') return 'es';
+        const list = vocab.languages || [];
+        const match = list.find(
+          (l) => l.code.toLowerCase() === lower || l.name.toLowerCase() === lower
+        );
+        if (match) return match.code;
+        if (/^[a-z]{2}$/i.test(raw)) return lower;
+        return 'en';
+      }
+
+      function mapTopicIds(nicheInput: unknown): number[] {
+        const raw = String(nicheInput || '').toLowerCase();
+        const topics = vocab.topics || [];
+        const matched = new Set<number>();
+        const tokens = raw
+          .split(/[,/|&]+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length >= 3);
+        for (const t of topics) {
+          const tName = t.name.toLowerCase();
+          if (tokens.some((tok) => tName.includes(tok))) {
+            matched.add(t.id);
+          }
+        }
+        if (matched.size > 0) return Array.from(matched).slice(0, 10);
+        // Sensible general defaults: News/Society (11), Technology/IT (20), Economy/Business (28)
+        return [11, 20, 28];
+      }
+
       const markupPct = Number(priceMarkupPercent) || 0;
       const flatAdd = Number(priceFlatMarkup) || 0;
 
-      const toUpload: Array<Record<string, unknown>> = [];
+      interface PreparedMedia {
+        siteId: string;
+        domain: string;
+        existingId?: string;
+        priceMajor: number;
+        createPayload: Record<string, unknown>;
+        updatePayload?: Record<string, unknown>;
+      }
+
+      const toCreate: PreparedMedia[] = [];
+      const toUpdate: PreparedMedia[] = [];
       const results: Array<{ siteId: string; domain: string; status: string; message: string }> = [];
 
       for (const s of sites) {
         const domain = normalizeDomain(String(s.domain || s.url || ''));
-        const isExisting = existingDomains.includes(domain);
+        const existingId = mediaIdByDomain.get(domain);
+        const isExisting = Boolean(existingId) || existingDomains.includes(domain);
 
         if (isExisting && duplicatePolicy === 'skip_existing') {
           results.push({
@@ -406,47 +490,89 @@ async function createApp() {
           continue;
         }
 
-        const basePrice = Number(s.guestPostPrice) || 0;
-        const computedPrice = Math.max(1, Math.round(basePrice * (1 + markupPct / 100) + flatAdd));
+        const baseGp = Number(s.guestPostPrice) || 0;
+        const computedGpMajor = Math.max(1, Math.round(baseGp * (1 + markupPct / 100) + flatAdd));
+        const baseLi = Number(s.linkInsertionPrice) || 0;
+        const computedLiMajor =
+          baseLi > 0 ? Math.max(1, Math.round(baseLi * (1 + markupPct / 100) + flatAdd)) : 0;
 
-        toUpload.push({
-          siteId: String(s.id),
-          domain,
-          url: s.url || `https://${domain}`,
-          price: computedPrice,
-          link_insertion_price: Math.max(
-            0,
-            Math.round((Number(s.linkInsertionPrice) || 0) * (1 + markupPct / 100) + flatAdd)
-          ),
-          language: s.language || 'English',
-          country: s.country || 'Global',
-          description: s.editorialNotes || `${domain} guest post publication`,
-          isExisting,
-        });
-      }
+        const rawLinkType = String(s.linkType || 'dofollow').toLowerCase();
+        const linkType = rawLinkType.includes('nofollow') ? 'nofollow' : 'dofollow';
+        const typology = /news|press|daily|times|post|journal|tribune/i.test(
+          `${s.niche || ''} ${domain}`
+        )
+          ? 'press'
+          : 'blog';
 
-      // Step 2: Push new/update batch via Growwer bulk-create endpoint (up to 50 per call)
-      if (toUpload.length > 0) {
-        const bulkPayload = {
-          items: toUpload.map((m) => ({
-            url: m.url,
-            price: m.price,
-            ...(Number(m.link_insertion_price) > 0
-              ? { link_insertion_price: m.link_insertion_price }
-              : {}),
-            language: m.language,
-            country: m.country,
-            description: m.description,
-          })),
+        const postOffer = {
+          pricingOptions: [
+            {
+              linkType,
+              feeWhenSellerWritesPost: { amount: computedGpMajor * 100, currency: 'EUR' },
+              feeWhenSellerDoesNotWritePost: { amount: computedGpMajor * 100, currency: 'EUR' },
+            },
+          ],
+          maximumLinks: 2,
+          advertisingLabellingPolicy: 'never',
         };
 
-        const pushResp = await fetch('https://growwer.com/api/v1/seller/medias/bulk-create', {
+        const linkAdditionOffer =
+          computedLiMajor > 0
+            ? {
+                pricingOptions: [
+                  {
+                    linkType,
+                    fee: { amount: computedLiMajor * 100, currency: 'EUR' },
+                  },
+                ],
+              }
+            : null;
+
+        const rawRoot = String(s.url || `https://${domain}`).trim();
+        const rootUrl = /^https?:\/\//i.test(rawRoot) ? rawRoot : `https://${domain}`;
+
+        const prepared: PreparedMedia = {
+          siteId: String(s.id),
+          domain,
+          existingId,
+          priceMajor: computedGpMajor,
+          createPayload: {
+            rootUrl,
+            typology,
+            country: mapCountryCode(s.country),
+            language: mapLanguageCode(s.language),
+            topics: mapTopicIds(s.niche),
+            postOffer,
+            ...(linkAdditionOffer ? { linkAdditionOffer } : {}),
+            acceptMediaPublishingTerms: true,
+            declareMediaOwnership: true,
+          },
+          updatePayload: existingId
+            ? {
+                id: existingId,
+                typology,
+                postOffer,
+                ...(linkAdditionOffer ? { linkAdditionOffer } : { linkAdditionOffer: null }),
+              }
+            : undefined,
+        };
+
+        if (isExisting && duplicatePolicy === 'update_or_readd' && existingId) {
+          toUpdate.push(prepared);
+        } else {
+          toCreate.push(prepared);
+        }
+      }
+
+      // Step 2A: Create new medias via Growwer bulk-create (up to 50 per call)
+      if (toCreate.length > 0) {
+        const pushResp = await fetch(`${baseApi}/seller/medias/bulk-create`, {
           method: 'POST',
           headers: {
             ...headers,
             'Idempotency-Key': `sj-${crypto.randomUUID()}`,
           },
-          body: JSON.stringify(bulkPayload),
+          body: JSON.stringify({ items: toCreate.map((m) => m.createPayload) }),
         });
 
         const pushText = await pushResp.text();
@@ -458,15 +584,15 @@ async function createApp() {
         }
 
         if (!pushResp.ok) {
-          for (const item of toUpload) {
+          for (const item of toCreate) {
             results.push({
-              siteId: String(item.siteId),
-              domain: String(item.domain),
+              siteId: item.siteId,
+              domain: item.domain,
               status: 'failed',
               message: `Growwer API HTTP ${pushResp.status}: ${
                 typeof pushJson === 'object'
-                  ? JSON.stringify(pushJson).slice(0, 220)
-                  : String(pushText).slice(0, 220)
+                  ? JSON.stringify(pushJson).slice(0, 240)
+                  : String(pushText).slice(0, 240)
               }`,
             });
           }
@@ -478,30 +604,93 @@ async function createApp() {
               (pushJson as { items?: Array<Record<string, unknown>> })?.items ||
               [];
 
-          toUpload.forEach((item, idx) => {
+          toCreate.forEach((item, idx) => {
             const resEntry = itemResults[idx] as
-              | { status?: number | string; error?: unknown; warnings?: unknown }
+              | { status?: number | string; error?: { code?: string; message?: string; details?: unknown } | null }
               | undefined;
             const entryErr = resEntry?.error;
             const entryStatus = Number(resEntry?.status);
             if (entryErr || (Number.isFinite(entryStatus) && entryStatus >= 400)) {
-              const errMsg =
-                typeof entryErr === 'object' ? JSON.stringify(entryErr) : String(entryErr || `HTTP ${entryStatus}`);
-              const isConflict = entryStatus === 409 || /exist|duplicate|already/i.test(errMsg);
+              const errMsg = entryErr?.message || JSON.stringify(entryErr) || `HTTP ${entryStatus}`;
+              const isConflict =
+                entryStatus === 409 ||
+                entryErr?.code === 'media_already_registered' ||
+                /exist|duplicate|already/i.test(errMsg);
               results.push({
-                siteId: String(item.siteId),
-                domain: String(item.domain),
+                siteId: item.siteId,
+                domain: item.domain,
                 status: isConflict && duplicatePolicy === 'skip_existing' ? 'already_listed' : 'failed',
-                message: `Growwer: ${errMsg.slice(0, 200)}`,
+                message: `Growwer: ${errMsg.slice(0, 220)}`,
               });
             } else {
               results.push({
-                siteId: String(item.siteId),
-                domain: String(item.domain),
-                status: item.isExisting ? 'updated' : 'added',
-                message: item.isExisting
-                  ? `Updated on Growwer at $${item.price}`
-                  : `Submitted to Growwer at $${item.price}`,
+                siteId: item.siteId,
+                domain: item.domain,
+                status: 'added',
+                message: `Submitted to Growwer API (EUR ${item.priceMajor}, pending review)`,
+              });
+            }
+          });
+        }
+      }
+
+      // Step 2B: Update existing medias via Growwer bulk-update
+      if (toUpdate.length > 0) {
+        const updResp = await fetch(`${baseApi}/seller/medias/bulk-update`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Idempotency-Key': `sj-upd-${crypto.randomUUID()}`,
+          },
+          body: JSON.stringify({ items: toUpdate.map((m) => m.updatePayload) }),
+        });
+
+        const updText = await updResp.text();
+        let updJson: unknown = null;
+        try {
+          updJson = JSON.parse(updText);
+        } catch {
+          updJson = updText;
+        }
+
+        if (!updResp.ok) {
+          for (const item of toUpdate) {
+            results.push({
+              siteId: item.siteId,
+              domain: item.domain,
+              status: 'failed',
+              message: `Growwer update HTTP ${updResp.status}: ${
+                typeof updJson === 'object' ? JSON.stringify(updJson).slice(0, 220) : String(updText).slice(0, 220)
+              }`,
+            });
+          }
+        } else {
+          const itemResults = Array.isArray(updJson)
+            ? updJson
+            : (updJson as { results?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> })
+                ?.results ||
+              (updJson as { items?: Array<Record<string, unknown>> })?.items ||
+              [];
+
+          toUpdate.forEach((item, idx) => {
+            const resEntry = itemResults[idx] as
+              | { status?: number | string; error?: { message?: string } | null }
+              | undefined;
+            const entryErr = resEntry?.error;
+            const entryStatus = Number(resEntry?.status);
+            if (entryErr || (Number.isFinite(entryStatus) && entryStatus >= 400)) {
+              results.push({
+                siteId: item.siteId,
+                domain: item.domain,
+                status: 'failed',
+                message: `Growwer update: ${(entryErr?.message || `HTTP ${entryStatus}`).slice(0, 220)}`,
+              });
+            } else {
+              results.push({
+                siteId: item.siteId,
+                domain: item.domain,
+                status: 'updated',
+                message: `Updated on Growwer API to EUR ${item.priceMajor}`,
               });
             }
           });

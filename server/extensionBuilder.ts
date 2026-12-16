@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.1.0',
+    version: '2.2.0',
     description:
       'Auto-fills and submits publisher websites & prices 1-by-1 across link-building marketplaces using your logged-in browser session.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -87,8 +87,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
       </div>
 
       <div class="action-bar">
-        <button id="fillOneBtn" class="btn btn-secondary">Fill Next 1 Site</button>
-        <button id="startLoopBtn" class="btn btn-accent">Start 1-by-1 Auto</button>
+        <button id="fillOneBtn" class="btn btn-secondary">Fill Next 1</button>
+        <button id="startLoopBtn" class="btn btn-accent">Start Auto</button>
+        <button id="markDoneBtn" class="btn btn-secondary" title="Mark top pending site as Added after manual review">Mark Added</button>
         <button id="stopLoopBtn" class="btn btn-danger" disabled>Stop</button>
       </div>
 
@@ -583,6 +584,13 @@ async function processNextSite() {
     });
 
     if (!result || !result.ok) {
+      if (result?.needsManualReview) {
+        next.message = result.error || 'Complete highlighted dropdowns & click Save';
+        await persistQueue();
+        renderQueue();
+        log('Review needed for ' + dom + ': ' + (result.error || 'Finish highlighted fields & click Mark Added'));
+        return false;
+      }
       await reportItemStatus(next, 'failed', result?.error || 'Could not locate form fields on tab');
       log('Failed ' + dom + ': ' + (result?.error || 'Form fields not found'));
       return true;
@@ -637,6 +645,15 @@ document.getElementById('syncBtn').addEventListener('click', syncQueue);
 document.getElementById('scanBtn').addEventListener('click', scanCurrentTab);
 document.getElementById('fillOneBtn').addEventListener('click', processNextSite);
 document.getElementById('startLoopBtn').addEventListener('click', startLoop);
+document.getElementById('markDoneBtn').addEventListener('click', async () => {
+  const next = state.items.find(i => i.status === 'pending' || i.status === 'failed');
+  if (!next) {
+    log('No pending site to mark.');
+    return;
+  }
+  await reportItemStatus(next, 'added', 'Confirmed manually via ' + state.config.browserProfile);
+  log('Marked ' + next.domain + ' as Added.');
+});
 document.getElementById('stopLoopBtn').addEventListener('click', () => {
   state.stopRequested = true;
   log('Stopping after current site...');
@@ -890,38 +907,186 @@ loadLocalState();
     }
 
     if (msg.type === 'FILL_SITE') {
-      const site = msg.site || {};
-      const sel = msg.selectors || {};
+      (async () => {
+        const site = msg.site || {};
+        const sel = msg.selectors || {};
 
-      const urlField = findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site', 'portal'], 'input');
-      const gpField = findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'sponsored post', 'price', 'precio', 'cost'], 'input');
-      const liField = findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
-      const nicheField = findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select');
-      const langField = findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select');
-      const notesField = findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description', 'rule'], 'textarea, input');
-
-      if (!urlField && !gpField) {
-        sendResponse({ ok: false, error: 'Open the platform Add Site form first (no URL/Price fields visible).' });
-        return true;
-      }
-
-      if (urlField) setNativeValue(urlField, site.url || ('https://' + site.domain));
-      if (gpField) setNativeValue(gpField, site.guestPostPrice);
-      if (liField) setNativeValue(liField, site.linkInsertionPrice);
-      if (nicheField && site.niche) setNativeValue(nicheField, site.niche);
-      if (langField && site.language) setNativeValue(langField, site.language);
-      if (notesField && site.editorialNotes) setNativeValue(notesField, site.editorialNotes);
-
-      let clickedSubmit = false;
-      if (msg.autoSave) {
-        const submitBtn = findSubmitButton(sel.submitButton);
-        if (submitBtn) {
-          setTimeout(() => submitBtn.click(), 350);
-          clickedSubmit = true;
+        function selectSmartOption(selectEl, preferredValues, fallbackFirstValid) {
+          if (!selectEl || selectEl.tagName.toLowerCase() !== 'select') return false;
+          const opts = Array.from(selectEl.options || []).filter(o => !o.disabled && String(o.value || '').trim() !== '');
+          if (opts.length === 0) return false;
+          for (const pref of preferredValues) {
+            const p = String(pref || '').toLowerCase().trim();
+            if (!p) continue;
+            const exact = opts.find(o => o.text.toLowerCase().trim() === p || o.value.toLowerCase().trim() === p);
+            if (exact) {
+              selectEl.value = exact.value;
+              selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+              selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
+              return true;
+            }
+            const partial = opts.find(o => o.text.toLowerCase().includes(p) || p.includes(o.text.toLowerCase()));
+            if (partial) {
+              selectEl.value = partial.value;
+              selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+              selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
+              return true;
+            }
+          }
+          if (fallbackFirstValid) {
+            const nonPlaceholder = opts.find(o => !/select|choose|elegir|selecc|--/i.test(o.text));
+            if (nonPlaceholder) {
+              selectEl.value = nonPlaceholder.value;
+              selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+              selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
+              return true;
+            }
+          }
+          return false;
         }
-      }
 
-      sendResponse({ ok: true, clickedSubmit });
+        function triggerConditionalTogglesAndDropdowns() {
+          // 1. Handle visible <select> elements cleanly based on label context
+          const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
+          for (const sEl of selects) {
+            const lbl = findLabelText(sEl);
+            if (/typolog|media type|type/i.test(lbl)) {
+              selectSmartOption(sEl, ['blog', 'newspaper', 'magazine', 'digital', 'web'], true);
+            } else if (/language|idioma|lang/i.test(lbl)) {
+              selectSmartOption(sEl, [site.language || 'English', 'english', 'en'], true);
+            } else if (/country|país|pais|region/i.test(lbl)) {
+              selectSmartOption(sEl, [site.country || 'United States', 'global', 'international', 'united states', 'us'], true);
+            } else if (/categor|niche|topic|thematic|temática/i.test(lbl)) {
+              selectSmartOption(sEl, [site.niche || 'General', 'general', 'news', 'business', 'technology'], true);
+            } else if (/dofollow|follow|sponsored|accept|guest|link/i.test(lbl) && !/casino|cbd|adult|gambl|crypto|bet/i.test(lbl)) {
+              const prefer = (site.linkType || 'Dofollow').toLowerCase();
+              selectSmartOption(sEl, [prefer, 'dofollow', 'do follow', 'yes', 'sí', 'true', '1'], false);
+            }
+          }
+
+          // 2. Click Yes / Dofollow radios, checkboxes, or toggle labels so conditional Price inputs appear
+          const wantDofollow = String(site.linkType || 'Dofollow').toLowerCase() !== 'nofollow';
+          const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(isVisible);
+          for (const inp of inputs) {
+            const groupEl = inp.closest('fieldset, .form-group, .mb-3, .mb-4, div');
+            const groupTxt = (groupEl ? groupEl.textContent : findLabelText(inp)).toLowerCase();
+            const selfTxt = findLabelText(inp);
+            const isSensitive = /casino|gambl|bet|cbd|cannabis|adult|porn|crypto|forex|dating|pharma|erotic/i.test(groupTxt);
+            if (isSensitive) continue;
+
+            const isLinkOrSponsored = /dofollow|do follow|do-follow|follow link|sponsored|accept|guest post|link insertion|sell|publication/i.test(groupTxt);
+            if (!isLinkOrSponsored) continue;
+
+            if (inp.type === 'radio') {
+              const wantsYes = wantDofollow ? /\\byes\\b|\\bsí\\b|\\bsi\\b|dofollow|do follow|accept/i.test(selfTxt) : /nofollow|\\bno\\b/i.test(selfTxt);
+              if (wantsYes && !inp.checked) {
+                inp.click();
+              }
+            } else if (inp.type === 'checkbox') {
+              const isTermsOrConfirm = /dofollow|sponsored|accept|publish/i.test(selfTxt);
+              if (isTermsOrConfirm && wantDofollow && !inp.checked) {
+                inp.click();
+              }
+            }
+          }
+
+          // 3. Also check button-style Yes/Dofollow toggles (e.g. headless toggle buttons)
+          const toggleBtns = Array.from(document.querySelectorAll('button[role="switch"], button[role="radio"], [role="radio"], label.btn')).filter(isVisible);
+          for (const btn of toggleBtns) {
+            const box = btn.closest('fieldset, .form-group, .mb-3, div');
+            const boxTxt = (box ? box.textContent : '').toLowerCase();
+            if (/casino|gambl|bet|cbd|adult|crypto/i.test(boxTxt)) continue;
+            if (/dofollow|do follow|sponsored|follow link/i.test(boxTxt)) {
+              const btnTxt = (btn.textContent || '').toLowerCase().trim();
+              const isOffSwitch = btn.getAttribute('role') === 'switch' && btn.getAttribute('aria-checked') === 'false';
+              const isYesOption = /^yes$|^sí$|^dofollow$/i.test(btnTxt) && btn.getAttribute('aria-checked') !== 'true';
+              if (isOffSwitch || isYesOption) {
+                btn.click();
+              }
+            }
+          }
+        }
+
+        const urlField = findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site', 'portal'], 'input');
+        if (urlField) setNativeValue(urlField, site.url || ('https://' + site.domain));
+
+        // Pass 1: select dropdowns & toggle Dofollow/Yes so conditional Price fields appear
+        triggerConditionalTogglesAndDropdowns();
+
+        // Wait for conditional fields (e.g. Price after Dofollow = Yes) to mount
+        await new Promise(r => setTimeout(r, 500));
+
+        // Re-run dropdown helper once in case secondary dropdowns appeared
+        triggerConditionalTogglesAndDropdowns();
+
+        const gpField = findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'sponsored post', 'price', 'precio', 'cost', 'tarifa'], 'input');
+        const liField = findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
+        const nicheField = findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select');
+        const langField = findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select');
+        const notesField = findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description', 'rule', 'observ'], 'textarea, input');
+
+        if (!urlField && !gpField) {
+          sendResponse({ ok: false, error: 'Open the platform Add Site form first (no URL/Price fields visible).' });
+          return;
+        }
+
+        if (gpField) setNativeValue(gpField, site.guestPostPrice);
+        if (liField) setNativeValue(liField, site.linkInsertionPrice);
+        if (nicheField && site.niche) setNativeValue(nicheField, site.niche);
+        if (langField && site.language) setNativeValue(langField, site.language);
+        if (notesField && site.editorialNotes) setNativeValue(notesField, site.editorialNotes);
+
+        // Check for missing critical fields or unfilled required inputs/selects before submitting
+        const missing = [];
+        if (!urlField || !String(urlField.value || '').trim()) missing.push('URL');
+        if (!gpField && !liField) missing.push('Price (reveal Dofollow/Price field first)');
+        else if (gpField && !String(gpField.value || '').trim()) missing.push('Price');
+
+        const emptyRequiredSelects = Array.from(document.querySelectorAll('select[required]')).filter(el => isVisible(el) && !String(el.value || '').trim());
+        if (emptyRequiredSelects.length > 0) {
+          emptyRequiredSelects.forEach(el => {
+            el.style.outline = '2px solid #d97706';
+            el.style.outlineOffset = '2px';
+          });
+          missing.push(emptyRequiredSelects.length + ' required dropdown(s)');
+        }
+
+        if (missing.length > 0) {
+          const targetScroll = gpField || emptyRequiredSelects[0] || urlField;
+          if (targetScroll) targetScroll.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          sendResponse({
+            ok: false,
+            needsManualReview: true,
+            error: 'Needs manual selection: ' + missing.join(', ') + '. Pick remaining options on page & click Save, then click Mark Added.'
+          });
+          return;
+        }
+
+        let clickedSubmit = false;
+        if (msg.autoSave) {
+          const submitBtn = findSubmitButton(sel.submitButton);
+          if (submitBtn) {
+            submitBtn.click();
+            clickedSubmit = true;
+            await new Promise(r => setTimeout(r, 750));
+
+            const visibleErrors = Array.from(
+              document.querySelectorAll('[aria-invalid="true"], .is-invalid, .invalid-feedback, .field-error, .text-red-500, .text-danger')
+            ).filter(el => isVisible(el) && (el.textContent || el.tagName === 'INPUT' || el.tagName === 'SELECT'));
+            if (visibleErrors.length > 0) {
+              visibleErrors[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+              sendResponse({
+                ok: false,
+                needsManualReview: true,
+                error: 'Form still has required fields/dropdowns highlighted. Complete them & click Save, then click Mark Added.'
+              });
+              return;
+            }
+          }
+        }
+
+        sendResponse({ ok: true, clickedSubmit });
+      })();
       return true;
     }
   });

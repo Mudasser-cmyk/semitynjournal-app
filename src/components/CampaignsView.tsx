@@ -192,12 +192,26 @@ export function CampaignsView({
       .filter((k) => k.platformId === plat.id)
       .map((k) => normalizeDomain(k.domain));
 
+    const enrichedItems = items.map((it) => {
+      const full = sites.find((s) => s.id === it.siteId || s.domain === it.domain);
+      return {
+        ...it,
+        country: full?.country || 'Global',
+        linkType: full?.linkType || 'Dofollow',
+        turnaroundDays: full?.turnaroundDays || 3,
+        editorialNotes: full?.editorialNotes || '',
+        da: full?.da || 0,
+        dr: full?.dr || 0,
+        traffic: full?.traffic || 0,
+      };
+    });
+
     const bridgePayload = {
       appUrl: window.location.origin,
       syncToken,
       campaign: camp,
       platform: plat,
-      items,
+      items: enrichedItems,
       knownDomains: platKnown,
       pushedAt: Date.now(),
     };
@@ -221,7 +235,7 @@ export function CampaignsView({
           syncToken,
           campaign: camp,
           platform: plat,
-          items,
+          items: enrichedItems,
           knownDomains: platKnown,
         }),
       });
@@ -331,14 +345,20 @@ export function CampaignsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           apiKey: secrets.growwerApiKey,
-          sites: pendingItems.map((i) => ({
-            id: i.siteId,
-            domain: i.domain,
-            url: i.url,
-            guestPostPrice: i.guestPostPrice,
-            linkInsertionPrice: i.linkInsertionPrice,
-            language: i.language,
-          })),
+          sites: pendingItems.map((i) => {
+            const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
+            return {
+              id: i.siteId,
+              domain: i.domain,
+              url: i.url,
+              niche: full?.niche || i.niche,
+              country: full?.country || 'Global',
+              linkType: full?.linkType || 'Dofollow',
+              guestPostPrice: i.guestPostPrice,
+              linkInsertionPrice: i.linkInsertionPrice,
+              language: full?.language || i.language,
+            };
+          }),
           duplicatePolicy: plat.duplicatePolicy,
           priceMarkupPercent: 0,
           priceFlatMarkup: 0,

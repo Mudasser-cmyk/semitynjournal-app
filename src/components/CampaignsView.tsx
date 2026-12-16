@@ -192,23 +192,48 @@ export function CampaignsView({
       .filter((k) => k.platformId === plat.id)
       .map((k) => normalizeDomain(k.domain));
 
-    const resp = await fetch('/api/extension/publish-queue', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        syncToken,
-        campaign: camp,
-        platform: plat,
-        items,
-        knownDomains: platKnown,
-      }),
-    });
-    if (!resp.ok) {
-      const err = await resp.json();
-      throw new Error(err.error || 'Failed to push queue to extension');
+    const bridgePayload = {
+      appUrl: window.location.origin,
+      syncToken,
+      campaign: camp,
+      platform: plat,
+      items,
+      knownDomains: platKnown,
+      pushedAt: Date.now(),
+    };
+
+    try {
+      localStorage.setItem('semitynjournal_bridge_queue', JSON.stringify(bridgePayload));
+      window.postMessage(
+        { source: 'SEMITYNJOURNAL_WEB', type: 'PUSH_QUEUE', payload: bridgePayload },
+        '*'
+      );
+    } catch {
+      // Ignore storage quota errors in restricted frames
     }
+
+    let serverOk = false;
+    try {
+      const resp = await fetch('/api/extension/publish-queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          syncToken,
+          campaign: camp,
+          platform: plat,
+          items,
+          knownDomains: platKnown,
+        }),
+      });
+      serverOk = resp.ok;
+    } catch {
+      serverOk = false;
+    }
+
     setStatusNotice(
-      `Queue pushed to Extension Bridge for ${plat.name} (${plat.browserProfile}). Open the platform tab and click "Sync Active Queue" in your browser extension.`
+      serverOk
+        ? `Queue pushed to Chrome Extension (${items.length} sites for ${plat.name}). Switch to your ${plat.name} tab and click the SemitynJournal extension icon.`
+        : `Queue saved directly to your Chrome browser (${items.length} sites for ${plat.name}). Switch to your ${plat.name} tab and open the SemitynJournal extension.`
     );
   }
 
@@ -265,7 +290,11 @@ export function CampaignsView({
       setCampaignName('');
       setSelectedSiteIds([]);
 
-      if (activePlatform.mode === 'api' && activePlatform.slug === 'growwer') {
+      if (
+        activePlatform.mode === 'api' &&
+        activePlatform.slug === 'growwer' &&
+        secrets.growwerApiKey
+      ) {
         await runGrowwerApiCampaign(created.campaign, created.items, activePlatform);
       } else {
         await pushToExtensionBridge(created.campaign, created.items);
@@ -509,7 +538,9 @@ export function CampaignsView({
           <Play className="w-3.5 h-3.5" />
           {creating || runningApi
             ? 'Launching...'
-            : activePlatform?.mode === 'api' && activePlatform.slug === 'growwer'
+            : activePlatform?.mode === 'api' &&
+                activePlatform.slug === 'growwer' &&
+                secrets.growwerApiKey
               ? 'Run Direct API Upload'
               : 'Create & Push to Chrome Extension'}
         </button>

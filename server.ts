@@ -133,18 +133,10 @@ async function createApp() {
 
   // Scoped CORS exclusively for browser extension bridge endpoints (authenticated via syncToken)
   app.use('/api/extension', (req, res, next) => {
-    const origin = req.headers.origin || '';
-    if (
-      origin.startsWith('chrome-extension://') ||
-      origin.startsWith('moz-extension://') ||
-      origin.startsWith('edge-extension://') ||
-      origin === '' ||
-      origin.includes(req.hostname)
-    ) {
-      res.setHeader('Access-Control-Allow-Origin', origin || '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-sync-token');
-    }
+    const origin = req.headers.origin || '*';
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-sync-token');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;

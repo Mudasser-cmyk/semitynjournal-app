@@ -83,13 +83,19 @@ export function ExtensionHubView({
               Install this exact ZIP in any Chrome profile, Edge, Brave, Opera, or AdsPower/Dolphin Anty browser. Each browser keeps its own logged-in accounts and syncs 1-by-1 queues from SemitynJournal.
             </p>
           </div>
-          <a
-            href={downloadUrl}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap shrink-0"
-          >
-            <Download className="w-4 h-4" />
-            Download Extension (.zip)
-          </a>
+          {syncToken ? (
+            <a
+              href={downloadUrl}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap shrink-0"
+            >
+              <Download className="w-4 h-4" />
+              Download Extension (.zip)
+            </a>
+          ) : (
+            <span className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-400 bg-slate-100 rounded-lg whitespace-nowrap shrink-0">
+              Loading token...
+            </span>
+          )}
         </div>
 
         <div className="space-y-2">

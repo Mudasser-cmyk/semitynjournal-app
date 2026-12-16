@@ -425,13 +425,19 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <a
-              href={extensionZipHref}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Download Extension
-            </a>
+            {syncToken ? (
+              <a
+                href={extensionZipHref}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Extension
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-400 bg-slate-100 rounded-lg whitespace-nowrap">
+                Loading Extension...
+              </span>
+            )}
           </div>
         </header>
 

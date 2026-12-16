@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.0.0',
+    version: '2.1.0',
     description:
       'Auto-fills and submits publisher websites & prices 1-by-1 across link-building marketplaces using your logged-in browser session.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -304,9 +304,68 @@ function normalizeDomain(url) {
     .split('?')[0];
 }
 
+async function applyBridgePayload(data) {
+  if (!data || !data.campaign) return false;
+  if (data.appUrl && data.syncToken) {
+    state.config.appUrl = String(data.appUrl).replace(/\\/+$/, '');
+    state.config.syncToken = String(data.syncToken).trim();
+    document.getElementById('appUrlInput').value = state.config.appUrl;
+    document.getElementById('syncTokenInput').value = state.config.syncToken;
+    await chrome.storage.local.set({ sjConfig: state.config });
+  }
+  state.campaign = data.campaign;
+  state.platform = data.platform;
+  state.items = Array.isArray(data.items) ? data.items : [];
+  state.knownDomains = (data.knownDomains || []).map(normalizeDomain);
+  if (state.platform) {
+    document.getElementById('autoSaveCheck').checked = state.platform.autoSaveEnabled !== false;
+    document.getElementById('delayInput').value = state.platform.delaySeconds || 4;
+  }
+  await persistQueue();
+  renderQueue();
+  return true;
+}
+
+async function pullFromOpenAppTab() {
+  try {
+    const allTabs = await chrome.tabs.query({});
+    for (const t of allTabs) {
+      if (!t.id || !t.url || !t.url.startsWith('http')) continue;
+      try {
+        const res = await chrome.tabs.sendMessage(t.id, { type: 'READ_WEB_QUEUE' });
+        if (res && res.ok && res.payload && res.payload.campaign) {
+          const existingPushedAt = Number(state.campaign?._pushedAt || 0);
+          const incomingPushedAt = Number(res.payload.pushedAt || Date.now());
+          if (!state.campaign || incomingPushedAt >= existingPushedAt || res.payload.campaign.id !== state.campaign.id) {
+            res.payload.campaign._pushedAt = incomingPushedAt;
+            await applyBridgePayload(res.payload);
+            return true;
+          }
+        }
+      } catch {
+        // Tab does not have SemitynJournal bridge data
+      }
+    }
+  } catch {
+    // Ignore tab query failure
+  }
+  return false;
+}
+
 async function loadLocalState() {
   const stored = await chrome.storage.local.get(['sjConfig', 'sjCampaign', 'sjPlatform', 'sjItems', 'sjKnown']);
-  if (stored.sjConfig) state.config = { ...DEFAULT_CONFIG, ...stored.sjConfig };
+  if (stored.sjConfig) {
+    const merged = { ...DEFAULT_CONFIG, ...stored.sjConfig };
+    if (
+      DEFAULT_CONFIG.syncToken &&
+      !DEFAULT_CONFIG.syncToken.startsWith('sj_demo_token') &&
+      (!stored.sjConfig.syncToken || stored.sjConfig.syncToken.startsWith('sj_demo_token'))
+    ) {
+      merged.syncToken = DEFAULT_CONFIG.syncToken;
+      merged.appUrl = DEFAULT_CONFIG.appUrl;
+    }
+    state.config = merged;
+  }
   if (stored.sjCampaign) state.campaign = stored.sjCampaign;
   if (stored.sjPlatform) state.platform = stored.sjPlatform;
   if (Array.isArray(stored.sjItems)) state.items = stored.sjItems;
@@ -321,6 +380,14 @@ async function loadLocalState() {
     document.getElementById('delayInput').value = state.platform.delaySeconds || 4;
   }
   renderQueue();
+
+  // Auto-sync immediately when popup opens: check open SemitynJournal tab first, then server bridge
+  const pulledFromTab = await pullFromOpenAppTab();
+  if (pulledFromTab) {
+    document.getElementById('connStatus').textContent = 'Synced';
+    log('Loaded ' + state.items.length + ' site(s) for ' + state.campaign.platformName + '.');
+  }
+  await syncQueue({ silentIfLocalExists: true });
 }
 
 function renderQueue() {
@@ -372,11 +439,20 @@ async function persistQueue() {
   });
 }
 
-async function syncQueue() {
+async function syncQueue(opts = {}) {
+  // Always check open SemitynJournal tabs first on manual click too
+  if (!opts.silentIfLocalExists) {
+    const tabLoaded = await pullFromOpenAppTab();
+    if (tabLoaded) {
+      document.getElementById('connStatus').textContent = 'Synced';
+      log('Loaded ' + state.items.length + ' site(s) from open SemitynJournal tab.');
+    }
+  }
+
   const baseUrl = (state.config.appUrl || '').replace(/\\/+$/, '');
   const token = (state.config.syncToken || '').trim();
   if (!baseUrl || !token) {
-    log('Enter App URL and Sync Token in Sync & Browser tab.');
+    if (!state.campaign) log('Enter App URL and Sync Token in Sync & Browser tab.');
     return;
   }
   document.getElementById('connStatus').textContent = 'Syncing...';
@@ -385,25 +461,30 @@ async function syncQueue() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Sync failed');
     if (!data.campaign) {
-      log('Connected, but no active campaign is pushed yet. Click "Push to Extension" in SemitynJournal.');
-      document.getElementById('connStatus').textContent = 'Connected';
+      if (state.campaign && state.items.length > 0) {
+        document.getElementById('connStatus').textContent = 'Synced';
+        if (!opts.silentIfLocalExists) {
+          log('Queue ready (' + state.items.length + ' site(s) synced from app tab).');
+        }
+      } else {
+        document.getElementById('connStatus').textContent = 'Connected';
+        log('Connected, but no active campaign is pushed yet. Click "Push to Extension" in SemitynJournal.');
+      }
       return;
     }
-    state.campaign = data.campaign;
-    state.platform = data.platform;
-    state.items = data.items || [];
-    state.knownDomains = (data.knownDomains || []).map(normalizeDomain);
-    if (state.platform) {
-      document.getElementById('autoSaveCheck').checked = state.platform.autoSaveEnabled !== false;
-      document.getElementById('delayInput').value = state.platform.delaySeconds || 4;
-    }
-    await persistQueue();
-    renderQueue();
+    await applyBridgePayload(data);
     document.getElementById('connStatus').textContent = 'Synced';
-    log('Loaded ' + state.items.length + ' sites for ' + state.campaign.platformName);
+    log('Loaded ' + state.items.length + ' site(s) for ' + state.campaign.platformName);
   } catch (err) {
-    document.getElementById('connStatus').textContent = 'Offline';
-    log('Sync error: ' + err.message);
+    if (state.campaign && state.items.length > 0) {
+      document.getElementById('connStatus').textContent = 'Local Ready';
+      if (!opts.silentIfLocalExists) {
+        log('Using browser-synced queue (' + state.items.length + ' site(s)).');
+      }
+    } else {
+      document.getElementById('connStatus').textContent = 'Offline';
+      log('Sync error: ' + err.message);
+    }
   }
 }
 
@@ -602,6 +683,56 @@ loadLocalState();
   if (window.__semitynJournalLoaded) return;
   window.__semitynJournalLoaded = true;
 
+  async function saveBridgeQueueToExtensionStorage(payload) {
+    if (!payload || !payload.campaign || !Array.isArray(payload.items)) return;
+    try {
+      const stored = await chrome.storage.local.get(['sjConfig']);
+      const nextConfig = {
+        ...(stored.sjConfig || {}),
+        ...(payload.appUrl ? { appUrl: String(payload.appUrl).replace(/\\/+$/, '') } : {}),
+        ...(payload.syncToken ? { syncToken: String(payload.syncToken).trim() } : {})
+      };
+      const camp = { ...payload.campaign, _pushedAt: payload.pushedAt || Date.now() };
+      await chrome.storage.local.set({
+        sjConfig: nextConfig,
+        sjCampaign: camp,
+        sjPlatform: payload.platform || null,
+        sjItems: payload.items,
+        sjKnown: Array.isArray(payload.knownDomains) ? payload.knownDomains : []
+      });
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data) return;
+    if (event.data.source === 'SEMITYNJOURNAL_WEB' && event.data.type === 'PUSH_QUEUE') {
+      saveBridgeQueueToExtensionStorage(event.data.payload).then(() => {
+        window.postMessage(
+          {
+            source: 'SEMITYNJOURNAL_EXT',
+            type: 'PUSH_QUEUE_ACK',
+            count: event.data.payload?.items?.length || 0
+          },
+          '*'
+        );
+      });
+    }
+  });
+
+  try {
+    const rawQueue = window.localStorage.getItem('semitynjournal_bridge_queue');
+    if (rawQueue) {
+      const parsed = JSON.parse(rawQueue);
+      if (parsed && parsed.campaign && Array.isArray(parsed.items)) {
+        saveBridgeQueueToExtensionStorage(parsed);
+      }
+    }
+  } catch {
+    // Ignore localStorage access restrictions
+  }
+
   function setNativeValue(el, value) {
     if (!el) return false;
     el.focus();
@@ -643,16 +774,23 @@ loadLocalState();
     const id = el.getAttribute('id');
     let txt = '';
     if (id) {
-      const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
-      if (lbl) txt += ' ' + lbl.textContent;
+      try {
+        const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        if (lbl) txt += ' ' + lbl.textContent;
+      } catch {
+        // Ignore invalid selector id
+      }
     }
     const parentLabel = el.closest('label');
     if (parentLabel) txt += ' ' + parentLabel.textContent;
-    const parentBox = el.closest('div, fieldset, td, section');
-    if (parentBox && txt.trim().length === 0) {
-      const nearLabel = parentBox.querySelector('label, .label, .form-label');
+
+    let cursor = el.parentElement;
+    for (let depth = 0; depth < 3 && cursor && txt.trim().length === 0; depth++) {
+      const nearLabel = cursor.querySelector('label, .label, .form-label, legend, h1, h2, h3, h4, strong');
       if (nearLabel) txt += ' ' + nearLabel.textContent;
+      cursor = cursor.parentElement;
     }
+
     return [
       el.getAttribute('name') || '',
       el.getAttribute('id') || '',
@@ -711,6 +849,21 @@ loadLocalState();
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'READ_WEB_QUEUE') {
+      try {
+        const raw = window.localStorage.getItem('semitynjournal_bridge_queue');
+        if (raw) {
+          const payload = JSON.parse(raw);
+          sendResponse({ ok: Boolean(payload?.campaign), payload });
+          return true;
+        }
+      } catch {
+        // Ignore storage error
+      }
+      sendResponse({ ok: false });
+      return true;
+    }
+
     if (msg.type === 'SCAN_DOMAINS') {
       sendResponse({ ok: true, domains: extractDomains(msg.rowSelector) });
       return true;
@@ -719,10 +872,10 @@ loadLocalState();
     if (msg.type === 'HIGHLIGHT_FIELDS') {
       const sel = msg.selectors || {};
       const fields = [
-        findField(sel.urlInput, ['website', 'domain', 'url', 'site'], 'input'),
+        findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input'),
         findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input'),
         findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion'], 'input'),
-        findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor'], 'input, select'),
+        findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select'),
         findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select'),
         findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input'),
         findSubmitButton(sel.submitButton)
@@ -740,10 +893,10 @@ loadLocalState();
       const site = msg.site || {};
       const sel = msg.selectors || {};
 
-      const urlField = findField(sel.urlInput, ['website', 'domain', 'url', 'site', 'portal'], 'input');
+      const urlField = findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site', 'portal'], 'input');
       const gpField = findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'sponsored post', 'price', 'precio', 'cost'], 'input');
       const liField = findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
-      const nicheField = findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor'], 'input, select');
+      const nicheField = findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select');
       const langField = findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select');
       const notesField = findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description', 'rule'], 'textarea, input');
 

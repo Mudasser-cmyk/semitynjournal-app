@@ -74,7 +74,13 @@ export async function ensureUserWorkspace(
   try {
     const snap = await getDoc(userRef);
     if (snap.exists()) {
-      return snap.data() as UserProfile;
+      const existing = snap.data() as UserProfile;
+      if (!existing.syncToken || !existing.syncToken.startsWith('sj_')) {
+        const token = generateSyncToken();
+        await updateDoc(userRef, { syncToken: token, updatedAt: serverTimestamp() });
+        return { ...existing, syncToken: token };
+      }
+      return existing;
     }
 
     const profile: UserProfile = {

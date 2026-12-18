@@ -72,6 +72,7 @@ interface ApiQuotasViewProps {
   onSaveSecrets: (next: {
     growwerApiKey: string;
     linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -130,6 +131,10 @@ export function ApiQuotasView({
   // Marketplace & Platform APIs
   const [collabKey, setCollabKey] = useState(secrets.collaboratorApiKey || '');
   const [linkioKey, setLinkioKey] = useState(secrets.linkioApiKey || '');
+  const [linkioMode, setLinkioMode] = useState<'full_api' | 'mcp'>(
+    secrets.linkioAccessMode ||
+      (secrets.linkioApiKey?.trim().startsWith('acc_') ? 'full_api' : 'mcp')
+  );
   const [growwerKey, setGrowwerKey] = useState(secrets.growwerApiKey || '');
   const [linkwatcherKey, setLinkwatcherKey] = useState(secrets.linkwatcherApiKey || '');
   const [customApis, setCustomApis] = useState<CustomLookupApiConfig[]>(
@@ -138,7 +143,7 @@ export function ApiQuotasView({
   const [addingCustom, setAddingCustom] = useState(false);
   const [customName, setCustomName] = useState('');
   const [customUrl, setCustomUrl] = useState('');
-  const [customProtocol, setCustomProtocol] = useState<'mcp' | 'rest_get'>('mcp');
+  const [customProtocol, setCustomProtocol] = useState<'full_api' | 'mcp' | 'rest_get'>('full_api');
   const [customAuthScheme, setCustomAuthScheme] = useState<'bearer' | 'x_api_key'>('bearer');
   const [customApiKey, setCustomApiKey] = useState('');
   const [savingPlatforms, setSavingPlatforms] = useState(false);
@@ -158,6 +163,10 @@ export function ApiQuotasView({
     setGeminiKeys(secrets.geminiApiKeys || []);
     setCollabKey(secrets.collaboratorApiKey || '');
     setLinkioKey(secrets.linkioApiKey || '');
+    setLinkioMode(
+      secrets.linkioAccessMode ||
+        (secrets.linkioApiKey?.trim().startsWith('acc_') ? 'full_api' : 'mcp')
+    );
     setGrowwerKey(secrets.growwerApiKey || '');
     setLinkwatcherKey(secrets.linkwatcherApiKey || '');
     setCustomApis(secrets.customLookupApis || []);
@@ -201,6 +210,7 @@ export function ApiQuotasView({
       await onSaveSecrets({
         growwerApiKey: growwerKey,
         linkioApiKey: linkioKey,
+        linkioAccessMode: linkioMode,
         collaboratorApiKey: collabKey,
         linkwatcherApiKey: linkwatcherKey,
         customLookupApis: customApis,
@@ -363,6 +373,7 @@ export function ApiQuotasView({
       await onSaveSecrets({
         collaboratorApiKey: collabKey.trim(),
         linkioApiKey: linkioKey.trim(),
+        linkioAccessMode: linkioMode,
         growwerApiKey: growwerKey.trim(),
         linkwatcherApiKey: linkwatcherKey.trim(),
         customLookupApis: customApis,
@@ -976,16 +987,33 @@ export function ApiQuotasView({
             )}
           </div>
 
-          <label className="block text-xs font-medium text-slate-700 space-y-1.5">
-            <span>Linkio MCP / API Key</span>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-slate-700">
+                Linkio API / MCP Key
+              </label>
+              <select
+                value={linkioMode}
+                onChange={(e) => setLinkioMode(e.target.value as 'full_api' | 'mcp')}
+                aria-label="Linkio access mode"
+                className="px-2 py-0.5 border border-slate-200 rounded text-[11px] bg-white text-slate-700"
+              >
+                <option value="full_api">Full Access API (acc_...)</option>
+                <option value="mcp">MCP Access (pub_...)</option>
+              </select>
+            </div>
             <input
               type="password"
               value={linkioKey}
-              onChange={(e) => setLinkioKey(e.target.value)}
-              placeholder="acc_... or pub_..."
+              onChange={(e) => {
+                const v = e.target.value;
+                setLinkioKey(v);
+                if (v.trim().startsWith('acc_')) setLinkioMode('full_api');
+              }}
+              placeholder={linkioMode === 'full_api' ? 'acc_...' : 'pub_...'}
               className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
             />
-          </label>
+          </div>
 
           <label className="block text-xs font-medium text-slate-700 space-y-1.5">
             <span>Growwer API v1 Key</span>
@@ -1029,9 +1057,12 @@ export function ApiQuotasView({
               />
               <select
                 value={customProtocol}
-                onChange={(e) => setCustomProtocol(e.target.value as 'mcp' | 'rest_get')}
+                onChange={(e) =>
+                  setCustomProtocol(e.target.value as 'full_api' | 'mcp' | 'rest_get')
+                }
                 className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs"
               >
+                <option value="full_api">Full Access API (REST)</option>
                 <option value="mcp">MCP JSON-RPC</option>
                 <option value="rest_get">REST JSON GET</option>
               </select>

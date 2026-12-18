@@ -37,6 +37,7 @@ interface InventoryViewProps {
   ) => Promise<void>;
   onBulkImport: (drafts: Array<Partial<PublisherSite>>) => Promise<number>;
   onDeleteSite: (siteId: string) => Promise<void>;
+  onRemoveDuplicateSites?: (siteIds: string[]) => Promise<number>;
 }
 
 const EMPTY_SITE: Omit<PublisherSite, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
@@ -78,8 +79,11 @@ export function InventoryView({
   onSaveSite,
   onBulkImport,
   onDeleteSite,
+  onRemoveDuplicateSites,
 }: InventoryViewProps) {
   const [search, setSearch] = useState('');
+  const [cleaningDuplicates, setCleaningDuplicates] = useState(false);
+  const [dupNotice, setDupNotice] = useState('');
   const [nicheFilter, setNicheFilter] = useState('all');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
@@ -290,6 +294,48 @@ export function InventoryView({
     }
   }
 
+  const duplicateReport = useMemo(() => {
+    const groups = new Map<string, PublisherSite[]>();
+    for (const s of sites) {
+      const norm = normalizeDomain(s.domain || s.url || '');
+      if (!norm) continue;
+      const list = groups.get(norm) || [];
+      list.push(s);
+      groups.set(norm, list);
+    }
+    const duplicateDomains: string[] = [];
+    const duplicateIdsToDelete: string[] = [];
+    const scoreSite = (s: PublisherSite) =>
+      (Number(s.guestPostPrice) > 0 ? 100 : 0) +
+      (Number(s.linkInsertionPrice) > 0 ? 40 : 0) +
+      (Number(s.dr) || 0) +
+      (Number(s.da) || 0) +
+      (s.editorialNotes?.trim() ? 20 : 0) +
+      (s.niche && s.niche !== 'General' ? 10 : 0);
+
+    for (const [dom, list] of groups.entries()) {
+      if (list.length <= 1) continue;
+      duplicateDomains.push(dom);
+      const sorted = [...list].sort((a, b) => scoreSite(b) - scoreSite(a));
+      for (let i = 1; i < sorted.length; i++) {
+        duplicateIdsToDelete.push(sorted[i].id);
+      }
+    }
+    return { duplicateDomains, duplicateIdsToDelete };
+  }, [sites]);
+
+  async function handleRemoveInventoryDuplicates() {
+    if (!onRemoveDuplicateSites || duplicateReport.duplicateIdsToDelete.length === 0) return;
+    setCleaningDuplicates(true);
+    setDupNotice('');
+    try {
+      const removed = await onRemoveDuplicateSites(duplicateReport.duplicateIdsToDelete);
+      setDupNotice(`Removed ${removed} duplicate website(s) from Master Inventory.`);
+    } finally {
+      setCleaningDuplicates(false);
+    }
+  }
+
   const niches = useMemo(() => {
     const set = new Set(sites.map((s) => s.niche).filter(Boolean));
     return ['all', ...Array.from(set).sort()];
@@ -353,13 +399,16 @@ export function InventoryView({
     setSaving(true);
     try {
       const cleanDom = normalizeDomain(form.domain || form.url);
+      const matchedExisting = !editingId
+        ? sites.find((s) => normalizeDomain(s.domain || s.url) === cleanDom)
+        : undefined;
       await onSaveSite(
         {
           ...form,
           domain: cleanDom,
           url: form.url.trim() || `https://${cleanDom}`,
         },
-        editingId
+        editingId || matchedExisting?.id
       );
       setEditorOpen(false);
     } finally {
@@ -827,6 +876,48 @@ export function InventoryView({
         {liveSheetError && <div className="text-xs text-red-600">{liveSheetError}</div>}
         {liveSheetNotice && <div className="text-xs text-emerald-700 font-medium">{liveSheetNotice}</div>}
       </div>
+
+      {/* Duplicate Inventory Detector & Cleaner Banner */}
+      {duplicateReport.duplicateIdsToDelete.length > 0 && (
+        <div className="px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <div>
+            <strong>
+              {duplicateReport.duplicateIdsToDelete.length} duplicate entry/entries found
+            </strong>{' '}
+            across {duplicateReport.duplicateDomains.length} domain(s) (e.g.{' '}
+            <span className="font-mono">
+              {duplicateReport.duplicateDomains.slice(0, 4).join(', ')}
+            </span>
+            {duplicateReport.duplicateDomains.length > 4 ? '...' : ''}). Keeping the best priced record per domain.
+          </div>
+          {onRemoveDuplicateSites && (
+            <button
+              type="button"
+              onClick={() => void handleRemoveInventoryDuplicates()}
+              disabled={cleaningDuplicates}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-amber-600 rounded-lg hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {cleaningDuplicates
+                ? 'Removing...'
+                : `Remove ${duplicateReport.duplicateIdsToDelete.length} Duplicate(s)`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {dupNotice && (
+        <div className="px-4 py-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 flex items-center justify-between">
+          <span>{dupNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDupNotice('')}
+            className="text-emerald-700 hover:text-emerald-950"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Data Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">

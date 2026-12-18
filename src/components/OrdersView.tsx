@@ -182,7 +182,7 @@ export function OrdersView({
   // Inline Quick Add Custom API / MCP Platform
   const [showAddApiPlatform, setShowAddApiPlatform] = useState(false);
   const [newPlatName, setNewPlatName] = useState('');
-  const [newPlatProtocol, setNewPlatProtocol] = useState<'mcp' | 'rest_get'>('mcp');
+  const [newPlatProtocol, setNewPlatProtocol] = useState<'full_api' | 'mcp' | 'rest_get'>('full_api');
   const [newPlatAuth, setNewPlatAuth] = useState<'bearer' | 'x_api_key'>('bearer');
   const [newPlatEndpoint, setNewPlatEndpoint] = useState('');
   const [newPlatOrderUrl, setNewPlatOrderUrl] = useState('');
@@ -286,7 +286,7 @@ export function OrdersView({
         authScheme: newPlatAuth,
         enabled: true,
       };
-      const nextList = [...(secrets.customLookupApis || []), newCfg].slice(0, 15);
+      const nextList = [...(secrets.customLookupApis || []), newCfg].slice(0, 40);
       await onSaveSecrets({
         growwerApiKey: secrets.growwerApiKey || '',
         linkioApiKey: secrets.linkioApiKey || '',
@@ -337,6 +337,7 @@ export function OrdersView({
           secrets: {
             collaboratorApiKey: secrets.collaboratorApiKey || '',
             linkioApiKey: secrets.linkioApiKey || '',
+            linkioAccessMode: secrets.linkioAccessMode,
             growwerApiKey: secrets.growwerApiKey || '',
             linkwatcherApiKey: secrets.linkwatcherApiKey || '',
             customLookupApis: secrets.customLookupApis || [],
@@ -397,6 +398,7 @@ export function OrdersView({
           secrets: {
             collaboratorApiKey: secrets.collaboratorApiKey || '',
             linkioApiKey: secrets.linkioApiKey || '',
+            linkioAccessMode: secrets.linkioAccessMode,
             growwerApiKey: secrets.growwerApiKey || '',
             linkwatcherApiKey: secrets.linkwatcherApiKey || '',
             customLookupApis: secrets.customLookupApis || [],

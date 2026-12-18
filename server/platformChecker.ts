@@ -1190,11 +1190,100 @@ async function searchCustomRestEndpoint(
   }
 }
 
+async function searchLinkioFullApiAndMcp(
+  apiKey: string,
+  accessMode: 'full_api' | 'mcp' | undefined,
+  searchTerms: string[],
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  }
+): Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }> {
+  const cleanKey = apiKey.trim();
+  const useFullApi = accessMode === 'full_api' || (accessMode !== 'mcp' && cleanKey.startsWith('acc_'));
+
+  const mcpPromise = queryMcpCatalogEndpoint({
+    platformId: 'linkio',
+    platformName: 'Linkio',
+    endpointUrl: 'https://mcp.linkio.com/mcp',
+    apiKey: cleanKey,
+    authScheme: 'bearer',
+    searchTerms,
+    filters,
+  });
+
+  if (!useFullApi) {
+    return mcpPromise;
+  }
+
+  const restHeaders = {
+    Authorization: `Bearer ${cleanKey}`,
+    'X-API-Key': cleanKey,
+    Accept: 'application/json',
+  };
+
+  const restEndpoints = [
+    'https://www.linkio.com/api/websites',
+    'https://www.linkio.com/api/publisher-offerings',
+    'https://www.linkio.com/api/publisher/offerings',
+  ];
+
+  const restOffers: PlatformOfferMatch[] = [];
+  let restConnected = false;
+
+  for (const endpoint of restEndpoints) {
+    try {
+      const u = new URL(endpoint);
+      if (searchTerms.length === 1 && searchTerms[0]) {
+        u.searchParams.set('domain', searchTerms[0]);
+      }
+      const resp = await fetch(u.toString(), { method: 'GET', headers: restHeaders });
+      if (!resp.ok) continue;
+      restConnected = true;
+      const json = parseJsonOrSse(await resp.text());
+      restOffers.push(
+        ...extractGenericOffers(json, 'linkio', 'Linkio', searchTerms, filters)
+      );
+    } catch {
+      // Try next Linkio REST endpoint
+    }
+  }
+
+  const mcpRes = await mcpPromise;
+  const merged = new Map<string, PlatformOfferMatch>();
+  for (const o of [...mcpRes.offers, ...restOffers]) {
+    const existing = merged.get(o.domain);
+    if (!existing || o.guestPostPrice > existing.guestPostPrice) {
+      merged.set(o.domain, o);
+    }
+  }
+  const finalOffers = Array.from(merged.values());
+  const ok = mcpRes.diagnostic.ok || restConnected;
+
+  return {
+    offers: finalOffers,
+    diagnostic: {
+      platformId: 'linkio',
+      platformName: 'Linkio',
+      ok,
+      matchCount: finalOffers.length,
+      message: restConnected
+        ? `Linkio Full API + MCP · ${finalOffers.length} site(s)`
+        : mcpRes.diagnostic.message,
+    },
+  };
+}
+
 export async function runMultiPlatformCheck(params: {
   filters: PlatformSearchFilters;
   secrets: {
     collaboratorApiKey?: string;
     linkioApiKey?: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     growwerApiKey?: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -1255,15 +1344,12 @@ export async function runMultiPlatformCheck(params: {
   }
   if (secrets.linkioApiKey?.trim() && isSelected('linkio')) {
     tasks.push(
-      queryMcpCatalogEndpoint({
-        platformId: 'linkio',
-        platformName: 'Linkio',
-        endpointUrl: 'https://mcp.linkio.com/mcp',
-        apiKey: secrets.linkioApiKey,
-        authScheme: 'bearer',
+      searchLinkioFullApiAndMcp(
+        secrets.linkioApiKey,
+        secrets.linkioAccessMode,
         searchTerms,
-        filters: cleanFilters,
-      })
+        cleanFilters
+      )
     );
   }
   if (secrets.growwerApiKey?.trim() && isSelected('growwer')) {
@@ -1273,8 +1359,10 @@ export async function runMultiPlatformCheck(params: {
     tasks.push(searchLinkwatcherCatalog(secrets.linkwatcherApiKey, searchTerms, cleanFilters));
   }
   for (const cfg of secrets.customLookupApis || []) {
-    if (!cfg.enabled || !cfg.endpointUrl?.trim() || !isSelected(cfg.id)) continue;
-    if (cfg.protocol === 'rest_get') {
+    if (!cfg.enabled || !cfg.endpointUrl?.trim()) continue;
+    const matchedSelection = isSelected(cfg.id) || (cfg.platformId ? isSelected(cfg.platformId) : false);
+    if (!matchedSelection) continue;
+    if (cfg.protocol === 'rest_get' || cfg.protocol === 'full_api') {
       tasks.push(searchCustomRestEndpoint(cfg, searchTerms, cleanFilters));
     } else {
       tasks.push(

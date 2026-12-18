@@ -17,7 +17,11 @@ import {
   placeMultiPlatformOrders,
   type UserPlatformSummary,
 } from './server/orderPlacer.ts';
-import { runMultiPlatformCheck, testCollaboratorToken } from './server/platformChecker.ts';
+import {
+  isSafePublicHttpUrl,
+  runMultiPlatformCheck,
+  testCollaboratorToken,
+} from './server/platformChecker.ts';
 import type { OrderBrief, OrderCartItem } from './src/types';
 
 dotenv.config();
@@ -1019,23 +1023,109 @@ async function createApp() {
     }
   });
 
-  // 8. Linkio Read-Only MCP Sync (Check already-listed sites before Extension run)
-  app.post('/api/platforms/linkio/sync', async (req, res) => {
+  function parseJsonOrSsePayload(text: string): unknown {
+    const trimmed = text.trim();
+    if (!trimmed) return null;
     try {
-      const { apiKey } = req.body || {};
-      if (typeof apiKey !== 'string' || apiKey.trim().length < 8) {
-        res.status(400).json({ error: 'Linkio Publisher API key (pub_...) is required.' });
+      return JSON.parse(trimmed);
+    } catch {
+      const dataLines = trimmed
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim())
+        .filter((payload) => payload && payload !== '[DONE]');
+      for (let i = dataLines.length - 1; i >= 0; i--) {
+        try {
+          return JSON.parse(dataLines[i]);
+        } catch {
+          // Ignore non-JSON chunk
+        }
+      }
+      return trimmed;
+    }
+  }
+
+  function extractDomainsAndPrices(payload: unknown): {
+    domains: string[];
+    priceByDomain: Record<string, number>;
+  } {
+    const domains = new Set<string>(extractDomainsFromUnknown(payload));
+    const priceByDomain: Record<string, number> = {};
+
+    const walk = (node: unknown, depth = 0) => {
+      if (depth > 5 || node == null) return;
+      if (Array.isArray(node)) {
+        for (const el of node) walk(el, depth + 1);
         return;
       }
+      if (typeof node === 'object') {
+        const obj = node as Record<string, unknown>;
+        const rawDom =
+          obj.domain ??
+          obj.domain_name ??
+          obj.rootUrl ??
+          obj.root_url ??
+          obj.website ??
+          obj.site ??
+          obj.url ??
+          obj.name;
+        if (typeof rawDom === 'string') {
+          const dom = normalizeDomain(rawDom);
+          if (dom && dom.includes('.') && !dom.endsWith('linkio.com') && !dom.endsWith('growwer.com')) {
+            domains.add(dom);
+            const rawPrice =
+              obj.guestPostPrice ??
+              obj.guest_post_price ??
+              obj.article_price ??
+              obj.post_price ??
+              obj.price ??
+              obj.cost;
+            let pNum = 0;
+            if (typeof rawPrice === 'number' && Number.isFinite(rawPrice)) {
+              pNum = rawPrice;
+            } else if (typeof rawPrice === 'string') {
+              const n = Number(rawPrice.replace(/[^0-9.-]/g, ''));
+              if (Number.isFinite(n)) pNum = n;
+            } else if (rawPrice && typeof rawPrice === 'object') {
+              const amt = Number((rawPrice as { amount?: unknown }).amount || 0);
+              if (Number.isFinite(amt) && amt > 0) pNum = amt > 1000 ? amt / 100 : amt;
+            }
+            if (pNum > 0 && (!priceByDomain[dom] || pNum > priceByDomain[dom])) {
+              priceByDomain[dom] = Math.round(pNum * 100) / 100;
+            }
+          }
+        }
+        for (const val of Object.values(obj)) {
+          if (val && typeof val === 'object') walk(val, depth + 1);
+        }
+      }
+    };
+    walk(payload);
 
-      const cleanKey = apiKey.trim();
+    return { domains: Array.from(domains), priceByDomain };
+  }
+
+  async function syncLinkioAccount(apiKey: string, accessMode?: 'full_api' | 'mcp') {
+    const cleanKey = apiKey.trim();
+    const useFullApi =
+      accessMode === 'full_api' || (accessMode !== 'mcp' && cleanKey.startsWith('acc_'));
+
+    const allDomains = new Set<string>();
+    const priceByDomain: Record<string, number> = {};
+    let availableTools: string[] = [];
+    let toolUsed = '';
+    let accountSummary = '';
+    let mcpOk = false;
+    let restOk = false;
+    let lastError = '';
+
+    // 1) Query Link.io MCP (works with both pub_ and acc_ keys)
+    try {
       const mcpHeaders = {
         Authorization: `Bearer ${cleanKey}`,
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
       };
-
-      // Discover available MCP tools on https://mcp.linkio.com/mcp
       const listResp = await fetch('https://mcp.linkio.com/mcp', {
         method: 'POST',
         headers: mcpHeaders,
@@ -1046,57 +1136,363 @@ async function createApp() {
           params: {},
         }),
       });
-
       const listText = await listResp.text();
-      if (!listResp.ok) {
-        res.status(listResp.status).json({
-          error: `Linkio MCP returned HTTP ${listResp.status}`,
-          details: listText.slice(0, 300),
+      if (listResp.ok) {
+        mcpOk = true;
+        const toolsData = parseJsonOrSsePayload(listText) as {
+          result?: { tools?: Array<{ name: string }> };
+        } | null;
+        const toolsList = toolsData?.result?.tools || [];
+        availableTools = toolsList.map((t) => t.name);
+
+        const siteTool =
+          toolsList.find((t) => /list_sites|get_sites|websites|publisher.*site|offering/i.test(t.name))
+            ?.name ||
+          toolsList.find((t) => /site|offering|media|domain|catalog/i.test(t.name))?.name ||
+          'list_sites';
+        toolUsed = siteTool;
+
+        const callResp = await fetch('https://mcp.linkio.com/mcp', {
+          method: 'POST',
+          headers: mcpHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: siteTool, arguments: {} },
+          }),
+        });
+        const callText = await callResp.text();
+        if (callResp.ok) {
+          const callJson = parseJsonOrSsePayload(callText);
+          const extracted = extractDomainsAndPrices(callJson);
+          for (const d of extracted.domains) allDomains.add(d);
+          Object.assign(priceByDomain, extracted.priceByDomain);
+        }
+      } else {
+        lastError = `Linkio MCP HTTP ${listResp.status}: ${listText.slice(0, 160)}`;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Linkio MCP request failed';
+    }
+
+    // 2) When Full Access API mode (acc_...), also query Link.io Full REST API endpoints
+    if (useFullApi) {
+      const restHeaders = {
+        Authorization: `Bearer ${cleanKey}`,
+        'X-API-Key': cleanKey,
+        Accept: 'application/json',
+      };
+      const restUrls = [
+        'https://www.linkio.com/api/account/usage/receipt',
+        'https://www.linkio.com/api/publisher',
+        'https://www.linkio.com/api/publisher-offerings',
+        'https://www.linkio.com/api/publisher/offerings',
+        'https://www.linkio.com/api/publisher/sites',
+        'https://www.linkio.com/api/websites',
+        'https://www.linkio.com/api/orders',
+      ];
+      for (const url of restUrls) {
+        try {
+          const resp = await fetch(url, { method: 'GET', headers: restHeaders });
+          if (!resp.ok) continue;
+          restOk = true;
+          const payload = parseJsonOrSsePayload(await resp.text());
+          if (url.endsWith('/receipt') && payload && typeof payload === 'object') {
+            const p = payload as Record<string, unknown>;
+            const plan = typeof p.plan === 'string' ? p.plan : typeof p.tier === 'string' ? p.tier : '';
+            const credits = p.credits ?? p.balance ?? p.remaining;
+            const bits = [plan ? `Plan: ${plan}` : '', credits != null ? `Credits: ${credits}` : ''].filter(
+              Boolean
+            );
+            if (bits.length > 0) accountSummary = bits.join(' · ');
+          }
+          const extracted = extractDomainsAndPrices(payload);
+          for (const d of extracted.domains) allDomains.add(d);
+          for (const [dom, pr] of Object.entries(extracted.priceByDomain)) {
+            if (!priceByDomain[dom] || pr > priceByDomain[dom]) priceByDomain[dom] = pr;
+          }
+        } catch {
+          // Try next REST endpoint
+        }
+      }
+    }
+
+    return {
+      ok: mcpOk || restOk,
+      modeUsed: useFullApi ? ('full_api' as const) : ('mcp' as const),
+      mcpOk,
+      restOk,
+      toolUsed,
+      accountSummary,
+      availableTools,
+      existingDomains: Array.from(allDomains),
+      priceByDomain,
+      error: mcpOk || restOk ? undefined : lastError || 'Linkio key rejected by both REST API and MCP',
+    };
+  }
+
+  // 8. Linkio Full Access API & MCP Sync (Check already-listed sites before Extension run)
+  app.post('/api/platforms/linkio/sync', async (req, res) => {
+    try {
+      const { apiKey, accessMode } = req.body || {};
+      if (typeof apiKey !== 'string' || apiKey.trim().length < 8) {
+        res.status(400).json({ error: 'Linkio API key (acc_... or pub_...) is required.' });
+        return;
+      }
+
+      const mode = accessMode === 'full_api' || accessMode === 'mcp' ? accessMode : undefined;
+      const syncResult = await syncLinkioAccount(apiKey, mode);
+
+      if (!syncResult.ok) {
+        res.status(400).json({
+          error: syncResult.error || 'Could not connect to Linkio with this API key.',
         });
         return;
       }
 
-      let toolsData: unknown = null;
-      try {
-        toolsData = JSON.parse(listText);
-      } catch {
-        toolsData = listText;
+      res.json(syncResult);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Linkio sync failed';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // 8b. Unified Platform API / MCP Test & Existing Sites Sync (Works for ALL platforms & rules)
+  app.post('/api/platforms/test-and-sync', async (req, res) => {
+    try {
+      const { slug, name, accessMode, apiKey, endpointUrl, authScheme } = req.body || {};
+      const cleanSlug = String(slug || '').trim().toLowerCase();
+      const cleanName = String(name || cleanSlug || 'Platform').trim();
+      const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      const cleanUrl = typeof endpointUrl === 'string' ? endpointUrl.trim() : '';
+      const cleanMode =
+        accessMode === 'full_api' || accessMode === 'mcp' || accessMode === 'rest_get'
+          ? accessMode
+          : 'full_api';
+
+      if (cleanSlug === 'linkio' || cleanName.toLowerCase().includes('linkio')) {
+        if (cleanKey.length < 8) {
+          res.status(400).json({ ok: false, error: 'Enter your Linkio API key (acc_... or pub_...).' });
+          return;
+        }
+        const linkioMode = cleanMode === 'mcp' ? 'mcp' : 'full_api';
+        const result = await syncLinkioAccount(cleanKey, linkioMode);
+        if (!result.ok) {
+          res.status(400).json({ ok: false, error: result.error });
+          return;
+        }
+        res.json({
+          ok: true,
+          platform: cleanName,
+          modeUsed: result.modeUsed,
+          existingDomains: result.existingDomains,
+          priceByDomain: result.priceByDomain,
+          availableTools: result.availableTools,
+          message: `${result.modeUsed === 'full_api' ? 'Full Access API + MCP' : 'MCP'} connected · ${
+            result.existingDomains.length
+          } site(s) synced${result.accountSummary ? ` (${result.accountSummary})` : ''}`,
+        });
+        return;
       }
 
-      const toolsList =
-        (toolsData as { result?: { tools?: Array<{ name: string }> } })?.result?.tools || [];
-      const siteTool =
-        toolsList.find((t) => /site|offering|media|domain/i.test(t.name))?.name || 'list_sites';
-
-      const callResp = await fetch('https://mcp.linkio.com/mcp', {
-        method: 'POST',
-        headers: mcpHeaders,
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 2,
-          method: 'tools/call',
-          params: { name: siteTool, arguments: {} },
-        }),
-      });
-
-      const callText = await callResp.text();
-      let callJson: unknown = callText;
-      try {
-        callJson = JSON.parse(callText);
-      } catch {
-        // Keep raw text for domain extraction
+      if (cleanSlug === 'growwer' || cleanName.toLowerCase().includes('growwer')) {
+        if (cleanKey.length < 8) {
+          res.status(400).json({ ok: false, error: 'Enter your Growwer API key (gw_sk_...).' });
+          return;
+        }
+        const headers = { Authorization: `Bearer ${cleanKey}`, Accept: 'application/json' };
+        const resp = await fetch('https://tool.growwer.com/api/v1/seller/medias', { headers });
+        const txt = await resp.text();
+        if (!resp.ok) {
+          res.status(resp.status).json({
+            ok: false,
+            error: `Growwer API returned HTTP ${resp.status}`,
+          });
+          return;
+        }
+        const json = parseJsonOrSsePayload(txt);
+        const extracted = extractDomainsAndPrices(json);
+        res.json({
+          ok: true,
+          platform: 'Growwer',
+          modeUsed: 'full_api',
+          existingDomains: extracted.domains,
+          priceByDomain: extracted.priceByDomain,
+          message: `Growwer API connected · ${extracted.domains.length} existing media site(s) found`,
+        });
+        return;
       }
 
-      const existingDomains = extractDomainsFromUnknown(callJson);
+      if (cleanSlug === 'collaborator' || cleanName.toLowerCase().includes('collaborator')) {
+        if (cleanKey.length < 8) {
+          res.status(400).json({ ok: false, error: 'Enter your Collaborator.pro API key.' });
+          return;
+        }
+        const capRes = await testCollaboratorToken(cleanKey);
+        if (!capRes.ok) {
+          res.status(400).json({ ok: false, error: capRes.message });
+          return;
+        }
+        res.json({
+          ok: true,
+          platform: 'Collaborator.pro',
+          modeUsed: 'full_api',
+          existingDomains: [],
+          priceByDomain: {},
+          availableTools: capRes.tools || [],
+          message: capRes.message,
+        });
+        return;
+      }
+
+      if (cleanSlug === 'linkwatcher' || cleanName.toLowerCase().includes('linkwatcher')) {
+        if (cleanKey.length < 8) {
+          res.status(400).json({ ok: false, error: 'Enter your Linkwatcher API / MCP key.' });
+          return;
+        }
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${cleanKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        };
+        if (cleanMode === 'mcp') {
+          const mcpResp = await fetch('https://app.linkwatcher.io/mcp', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          });
+          if (!mcpResp.ok) {
+            res.status(mcpResp.status).json({ ok: false, error: `Linkwatcher MCP HTTP ${mcpResp.status}` });
+            return;
+          }
+          const parsed = parseJsonOrSsePayload(await mcpResp.text()) as {
+            result?: { tools?: Array<{ name: string }> };
+          } | null;
+          const tools = (parsed?.result?.tools || []).map((t) => t.name);
+          res.json({
+            ok: true,
+            platform: 'Linkwatcher',
+            modeUsed: 'mcp',
+            existingDomains: [],
+            priceByDomain: {},
+            availableTools: tools,
+            message: `Linkwatcher MCP connected (${tools.length} tool(s))`,
+          });
+          return;
+        }
+        const lwResp = await fetch('https://app.linkwatcher.io/api/v1/catalog', {
+          method: 'GET',
+          headers,
+        });
+        if (!lwResp.ok) {
+          res.status(lwResp.status).json({ ok: false, error: `Linkwatcher API HTTP ${lwResp.status}` });
+          return;
+        }
+        const extracted = extractDomainsAndPrices(parseJsonOrSsePayload(await lwResp.text()));
+        res.json({
+          ok: true,
+          platform: 'Linkwatcher',
+          modeUsed: 'full_api',
+          existingDomains: extracted.domains,
+          priceByDomain: extracted.priceByDomain,
+          message: `Linkwatcher Full API connected · ${extracted.domains.length} domain(s)`,
+        });
+        return;
+      }
+
+      // Custom / user-added platform API or MCP endpoint
+      if (!cleanUrl || !isSafePublicHttpUrl(cleanUrl)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Enter a valid public https:// Endpoint URL for this platform.',
+        });
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      };
+      if (cleanKey) {
+        if (authScheme === 'x_api_key') headers['X-Api-Key'] = cleanKey;
+        else headers['Authorization'] = `Bearer ${cleanKey}`;
+      }
+
+      if (cleanMode === 'mcp') {
+        const listResp = await fetch(cleanUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        });
+        const listText = await listResp.text();
+        if (!listResp.ok) {
+          res.status(listResp.status).json({
+            ok: false,
+            error: `MCP endpoint returned HTTP ${listResp.status}: ${listText.slice(0, 140)}`,
+          });
+          return;
+        }
+        const toolsData = parseJsonOrSsePayload(listText) as {
+          result?: { tools?: Array<{ name: string }> };
+        } | null;
+        const tools = (toolsData?.result?.tools || []).map((t) => t.name);
+        const listTool = tools.find((t) => /list_sites|get_sites|websites|catalog|media|offering/i.test(t));
+
+        let domains: string[] = [];
+        let priceByDomain: Record<string, number> = {};
+        if (listTool) {
+          const callResp = await fetch(cleanUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'tools/call',
+              params: { name: listTool, arguments: {} },
+            }),
+          });
+          if (callResp.ok) {
+            const ext = extractDomainsAndPrices(parseJsonOrSsePayload(await callResp.text()));
+            domains = ext.domains;
+            priceByDomain = ext.priceByDomain;
+          }
+        }
+        res.json({
+          ok: true,
+          platform: cleanName,
+          modeUsed: 'mcp',
+          availableTools: tools,
+          existingDomains: domains,
+          priceByDomain,
+          message: `MCP connected (${tools.length} tools)${
+            domains.length > 0 ? ` · ${domains.length} site(s) found` : ''
+          }`,
+        });
+        return;
+      }
+
+      const restResp = await fetch(cleanUrl, { method: 'GET', headers });
+      const restText = await restResp.text();
+      if (!restResp.ok) {
+        res.status(restResp.status).json({
+          ok: false,
+          error: `${cleanName} API returned HTTP ${restResp.status}: ${restText.slice(0, 140)}`,
+        });
+        return;
+      }
+      const ext = extractDomainsAndPrices(parseJsonOrSsePayload(restText));
       res.json({
         ok: true,
-        toolUsed: siteTool,
-        availableTools: toolsList.map((t) => t.name),
-        existingDomains,
+        platform: cleanName,
+        modeUsed: cleanMode,
+        existingDomains: ext.domains,
+        priceByDomain: ext.priceByDomain,
+        message: `${cleanName} API connected · ${ext.domains.length} site(s) found`,
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Linkio MCP connection failed';
-      res.status(502).json({ error: msg });
+      const msg = error instanceof Error ? error.message : 'Platform API sync failed';
+      res.status(502).json({ ok: false, error: msg });
     }
   });
 

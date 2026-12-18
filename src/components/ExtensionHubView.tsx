@@ -13,6 +13,7 @@ interface ExtensionHubViewProps {
   onSaveSecrets: (secrets: {
     growwerApiKey: string;
     linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: UserIntegrationSecrets['customLookupApis'];
@@ -32,6 +33,10 @@ export function ExtensionHubView({
 }: ExtensionHubViewProps) {
   const [growwerKey, setGrowwerKey] = useState(secrets.growwerApiKey || '');
   const [linkioKey, setLinkioKey] = useState(secrets.linkioApiKey || '');
+  const [linkioMode, setLinkioMode] = useState<'full_api' | 'mcp'>(
+    secrets.linkioAccessMode ||
+      (secrets.linkioApiKey?.trim().startsWith('acc_') ? 'full_api' : 'mcp')
+  );
   const [collabKey, setCollabKey] = useState(secrets.collaboratorApiKey || '');
   const [savingKeys, setSavingKeys] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
@@ -41,6 +46,10 @@ export function ExtensionHubView({
   useEffect(() => {
     setGrowwerKey(secrets.growwerApiKey || '');
     setLinkioKey(secrets.linkioApiKey || '');
+    setLinkioMode(
+      secrets.linkioAccessMode ||
+        (secrets.linkioApiKey?.trim().startsWith('acc_') ? 'full_api' : 'mcp')
+    );
     setCollabKey(secrets.collaboratorApiKey || '');
   }, [secrets]);
 
@@ -67,6 +76,7 @@ export function ExtensionHubView({
       await onSaveSecrets({
         growwerApiKey: growwerKey,
         linkioApiKey: linkioKey,
+        linkioAccessMode: linkioMode,
         collaboratorApiKey: collabKey,
         linkwatcherApiKey: secrets.linkwatcherApiKey || '',
         customLookupApis: secrets.customLookupApis || [],
@@ -192,19 +202,34 @@ export function ExtensionHubView({
           </span>
         </label>
 
-        <label className="block text-xs font-medium text-slate-700">
-          Linkio Publisher API / MCP Key
+        <div className="block text-xs font-medium text-slate-700 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span>Linkio API / MCP Key</span>
+            <select
+              value={linkioMode}
+              onChange={(e) => setLinkioMode(e.target.value as 'full_api' | 'mcp')}
+              aria-label="Linkio Access Mode"
+              className="px-2 py-0.5 border border-slate-200 rounded text-[11px] bg-white text-slate-700"
+            >
+              <option value="full_api">Full Access API (acc_...)</option>
+              <option value="mcp">MCP Access (pub_...)</option>
+            </select>
+          </div>
           <input
             type="password"
             value={linkioKey}
-            onChange={(e) => setLinkioKey(e.target.value)}
-            placeholder="pub_..."
+            onChange={(e) => {
+              const v = e.target.value;
+              setLinkioKey(v);
+              if (v.trim().startsWith('acc_')) setLinkioMode('full_api');
+            }}
+            placeholder={linkioMode === 'full_api' ? 'acc_...' : 'pub_...'}
             className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
           />
           <span className="mt-1 block text-[11px] text-slate-500">
-            Syncs your existing Linkio sites (read-only) so the extension skips duplicates automatically.
+            Supports Full Access API keys (acc_...) for REST + MCP read/write or pub_... for MCP read-only sync.
           </span>
-        </label>
+        </div>
 
         <label className="block text-xs font-medium text-slate-700">
           Collaborator.pro API Key

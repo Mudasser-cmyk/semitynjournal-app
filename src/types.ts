@@ -43,13 +43,14 @@ export interface PlatformSelectors {
 
 export interface CustomLookupApiConfig {
   id: string;
+  platformId?: string;
   name: string;
   endpointUrl: string;
   orderEndpointUrl?: string;
   detailsEndpointUrl?: string;
   websiteUrl?: string;
   apiKey: string;
-  protocol: 'mcp' | 'rest_get';
+  protocol: 'full_api' | 'mcp' | 'rest_get';
   authScheme: 'bearer' | 'x_api_key';
   enabled: boolean;
 }
@@ -76,6 +77,7 @@ export interface UserIntegrationSecrets {
   ownerId: string;
   growwerApiKey: string;
   linkioApiKey: string;
+  linkioAccessMode?: 'full_api' | 'mcp';
   collaboratorApiKey: string;
   linkwatcherApiKey?: string;
   customLookupApis?: CustomLookupApiConfig[];

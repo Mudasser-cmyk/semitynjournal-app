@@ -104,7 +104,7 @@ export function CheckPlatformView({
   const [customOrderUrl, setCustomOrderUrl] = useState('');
   const [customDetailsUrl, setCustomDetailsUrl] = useState('');
   const [customWebsiteUrl, setCustomWebsiteUrl] = useState('');
-  const [customProtocol, setCustomProtocol] = useState<'mcp' | 'rest_get'>('mcp');
+  const [customProtocol, setCustomProtocol] = useState<'full_api' | 'mcp' | 'rest_get'>('full_api');
   const [customAuthScheme, setCustomAuthScheme] = useState<'bearer' | 'x_api_key'>('bearer');
   const [customApiKey, setCustomApiKey] = useState('');
 
@@ -194,7 +194,7 @@ export function CheckPlatformView({
       authScheme: customAuthScheme,
       enabled: true,
     };
-    setCustomApis((prev) => [...prev, next].slice(0, 15));
+    setCustomApis((prev) => [...prev, next].slice(0, 40));
     setCustomName('');
     setCustomUrl('');
     setCustomOrderUrl('');
@@ -264,6 +264,7 @@ export function CheckPlatformView({
           secrets: {
             collaboratorApiKey: collabKey.trim(),
             linkioApiKey: linkioKey.trim(),
+            linkioAccessMode: secrets.linkioAccessMode,
             growwerApiKey: growwerKey.trim(),
             linkwatcherApiKey: linkwatcherKey.trim(),
             customLookupApis: customApis,
@@ -829,9 +830,12 @@ export function CheckPlatformView({
                 />
                 <select
                   value={customProtocol}
-                  onChange={(e) => setCustomProtocol(e.target.value as 'mcp' | 'rest_get')}
+                  onChange={(e) =>
+                    setCustomProtocol(e.target.value as 'full_api' | 'mcp' | 'rest_get')
+                  }
                   className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs"
                 >
+                  <option value="full_api">Full Access API (REST)</option>
                   <option value="mcp">MCP JSON-RPC</option>
                   <option value="rest_get">REST JSON GET</option>
                 </select>
@@ -852,7 +856,7 @@ export function CheckPlatformView({
                   placeholder="Portal / Checkout URL (optional)"
                   className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
                 />
-                {customProtocol === 'rest_get' && (
+                {(customProtocol === 'rest_get' || customProtocol === 'full_api') && (
                   <>
                     <input
                       type="url"

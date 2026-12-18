@@ -1019,6 +1019,127 @@ function resolveBuiltinSlug(platformId: string, platformMeta?: UserPlatformSumma
   return null;
 }
 
+async function placeLinkioFullApiOrders(
+  apiKey: string,
+  accessMode: 'full_api' | 'mcp' | undefined,
+  items: OrderCartItem[],
+  brief: OrderBrief
+): Promise<PlatformOrderItemResult[]> {
+  const cleanKey = apiKey.trim();
+  const useFullApi = accessMode === 'full_api' || (accessMode !== 'mcp' && cleanKey.startsWith('acc_'));
+
+  const mcpResults = await placeMcpOrders({
+    endpointUrl: 'https://mcp.linkio.com/mcp',
+    apiKey: cleanKey,
+    authScheme: 'bearer',
+    items,
+    brief,
+  });
+
+  if (!useFullApi) {
+    return mcpResults;
+  }
+
+  const needsRestFallback = mcpResults.filter(
+    (r) => r.status === 'manual_checkout' || r.status === 'failed'
+  );
+  if (needsRestFallback.length === 0) {
+    return mcpResults;
+  }
+
+  const restHeaders = {
+    Authorization: `Bearer ${cleanKey}`,
+    'X-API-Key': cleanKey,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+
+  const resultMap = new Map<string, PlatformOrderItemResult>();
+  for (const r of mcpResults) resultMap.set(r.cartItemId, r);
+
+  for (const item of items) {
+    const prev = resultMap.get(item.id);
+    if (prev && prev.status !== 'manual_checkout' && prev.status !== 'failed') continue;
+
+    const restCandidates = [
+      'https://www.linkio.com/api/orders',
+      'https://www.linkio.com/api/workflows',
+    ];
+    let placed: PlatformOrderItemResult | null = null;
+
+    for (const url of restCandidates) {
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: restHeaders,
+          body: JSON.stringify({
+            domain: item.domain,
+            website_id: item.remoteSiteId || undefined,
+            offering_id: item.remoteSiteId || undefined,
+            type: item.orderType,
+            order_type: item.orderType,
+            price: item.price,
+            currency: item.currency,
+            target_url: brief.targetUrl.trim(),
+            anchor_text: brief.anchorText.trim(),
+            title: brief.articleTitle.trim() || undefined,
+            content:
+              brief.writingMode === 'supply_article' && brief.articleHtml.trim()
+                ? brief.articleHtml.trim()
+                : undefined,
+            linking_from: brief.linkingFromUrl.trim() || undefined,
+            notes: brief.notes.trim() || undefined,
+            confirm: brief.completeCheckout,
+          }),
+        });
+        const text = await resp.text();
+        const json = parseJsonSafe(text) as Record<string, unknown> | null;
+        if (!resp.ok) continue;
+
+        const extId =
+          json?.order_id ||
+          json?.orderId ||
+          json?.workflow_id ||
+          json?.id ||
+          (json?.data && typeof json.data === 'object'
+            ? (json.data as Record<string, unknown>).id
+            : undefined);
+
+        placed = {
+          cartItemId: item.id,
+          domain: item.domain,
+          platformId: item.platformId,
+          platformName: item.platformName,
+          orderType: item.orderType,
+          price: item.price,
+          currency: item.currency,
+          status: brief.completeCheckout ? 'submitted' : 'in_cart',
+          externalOrderId: extId != null ? String(extId) : undefined,
+          message:
+            (typeof json?.message === 'string' && json.message) ||
+            `Submitted via Link.io Full Access API${extId ? ` (#${extId})` : ''}`,
+          checkoutUrl: item.listingUrl || 'https://app.linkio.com',
+        };
+        break;
+      } catch {
+        // Try next Link.io REST order endpoint
+      }
+    }
+
+    if (placed) {
+      resultMap.set(item.id, placed);
+    } else if (prev) {
+      resultMap.set(item.id, {
+        ...prev,
+        message: `${prev.message} (Tried Link.io MCP + Full REST API)`,
+        checkoutUrl: item.listingUrl || 'https://app.linkio.com',
+      });
+    }
+  }
+
+  return items.map((it) => resultMap.get(it.id)!);
+}
+
 export async function placeMultiPlatformOrders(params: {
   brief: OrderBrief & { orderTypeSummary?: string };
   items: OrderCartItem[];
@@ -1026,6 +1147,7 @@ export async function placeMultiPlatformOrders(params: {
   secrets: {
     collaboratorApiKey?: string;
     linkioApiKey?: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     growwerApiKey?: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -1048,7 +1170,8 @@ export async function placeMultiPlatformOrders(params: {
     const custom = (secrets.customLookupApis || []).find(
       (c) =>
         c.id === platformId ||
-        (platMeta && c.name.toLowerCase() === platMeta.name.toLowerCase())
+        c.platformId === platformId ||
+        (platMeta && (c.platformId === platMeta.id || c.name.toLowerCase() === platMeta.name.toLowerCase()))
     );
     const builtin = resolveBuiltinSlug(platformId, platMeta);
 
@@ -1060,13 +1183,12 @@ export async function placeMultiPlatformOrders(params: {
       tasks.push(placeGrowwerOrders(secrets.growwerApiKey || '', groupItems, brief));
     } else if (builtin === 'linkio' && secrets.linkioApiKey?.trim()) {
       tasks.push(
-        placeMcpOrders({
-          endpointUrl: 'https://mcp.linkio.com/mcp',
-          apiKey: secrets.linkioApiKey || '',
-          authScheme: 'bearer',
-          items: groupItems,
-          brief,
-        })
+        placeLinkioFullApiOrders(
+          secrets.linkioApiKey || '',
+          secrets.linkioAccessMode,
+          groupItems,
+          brief
+        )
       );
     } else if (builtin === 'linkwatcher' && secrets.linkwatcherApiKey?.trim()) {
       tasks.push(
@@ -1088,7 +1210,7 @@ export async function placeMultiPlatformOrders(params: {
           brief,
         })
       );
-    } else if (custom && custom.protocol === 'rest_get') {
+    } else if (custom && (custom.protocol === 'rest_get' || custom.protocol === 'full_api')) {
       tasks.push(
         placeCustomRestOrders({
           cfg: custom,
@@ -1732,6 +1854,93 @@ async function fetchCustomRestDetails(params: {
   }
 }
 
+async function fetchLinkioFullApiDetails(params: {
+  apiKey: string;
+  accessMode?: 'full_api' | 'mcp';
+  filterDomain?: string;
+  filterOrderId?: string;
+}): Promise<PlatformLiveDetailsResult> {
+  const cleanKey = params.apiKey.trim();
+  const useFullApi =
+    params.accessMode === 'full_api' ||
+    (params.accessMode !== 'mcp' && cleanKey.startsWith('acc_'));
+
+  const mcpRes = await fetchMcpDetails({
+    platformId: 'linkio',
+    platformName: useFullApi ? 'Linkio Full Access API + MCP' : 'Linkio MCP',
+    endpointUrl: 'https://mcp.linkio.com/mcp',
+    apiKey: cleanKey,
+    authScheme: 'bearer',
+    portalUrl: 'https://app.linkio.com',
+    filterDomain: params.filterDomain,
+    filterOrderId: params.filterOrderId,
+  });
+
+  if (!useFullApi) return mcpRes;
+
+  const restHeaders = {
+    Authorization: `Bearer ${cleanKey}`,
+    'X-API-Key': cleanKey,
+    Accept: 'application/json',
+  };
+
+  let restOk = false;
+  let accountInfo = mcpRes.accountInfo || '';
+  let balanceText = mcpRes.balanceText || '';
+  const extraOrders: PlatformOrderDetailItem[] = [];
+
+  try {
+    const [receiptRes, ordersRes, workflowsRes] = await Promise.all([
+      fetch('https://www.linkio.com/api/account/usage/receipt', { headers: restHeaders }).catch(() => null),
+      fetch('https://www.linkio.com/api/orders', { headers: restHeaders }).catch(() => null),
+      fetch('https://www.linkio.com/api/workflows', { headers: restHeaders }).catch(() => null),
+    ]);
+
+    if (receiptRes && receiptRes.ok) {
+      restOk = true;
+      const rJson = parseJsonSafe(await receiptRes.text()) as Record<string, unknown> | null;
+      if (rJson && typeof rJson === 'object') {
+        const plan = typeof rJson.plan === 'string' ? rJson.plan : typeof rJson.tier === 'string' ? rJson.tier : '';
+        const credits = rJson.credits ?? rJson.balance ?? rJson.remaining;
+        if (plan) accountInfo = `Plan: ${plan}`;
+        if (credits != null) balanceText = String(credits);
+      }
+    }
+    if (ordersRes && ordersRes.ok) {
+      restOk = true;
+      const oJson = parseJsonSafe(await ordersRes.text());
+      extraOrders.push(...extractGenericOrders(oJson, params.filterDomain, params.filterOrderId));
+    }
+    if (workflowsRes && workflowsRes.ok) {
+      restOk = true;
+      const wJson = parseJsonSafe(await workflowsRes.text());
+      extraOrders.push(...extractGenericOrders(wJson, params.filterDomain, params.filterOrderId));
+    }
+  } catch {
+    // Non-fatal REST inspection fallback
+  }
+
+  const dedup = new Map<string, PlatformOrderDetailItem>();
+  for (const o of [...mcpRes.orders, ...extraOrders]) {
+    const key = `${o.id}_${o.domain}`;
+    if (!dedup.has(key)) dedup.set(key, o);
+  }
+  const mergedOrders = Array.from(dedup.values()).slice(0, 50);
+
+  return {
+    ...mcpRes,
+    platformName: 'Linkio (Full Access API + MCP)',
+    ok: mcpRes.ok || restOk,
+    sourceType: restOk ? 'api' : 'mcp',
+    summary: restOk
+      ? `Full Access API + MCP Connected · ${mergedOrders.length} order(s)/workflow(s)`
+      : mcpRes.summary,
+    accountInfo: accountInfo || undefined,
+    balanceText: balanceText || undefined,
+    orders: mergedOrders,
+  };
+}
+
 export async function checkPlatformAndOrderDetails(params: {
   platformId?: string;
   filterDomain?: string;
@@ -1740,6 +1949,7 @@ export async function checkPlatformAndOrderDetails(params: {
   secrets: {
     collaboratorApiKey?: string;
     linkioApiKey?: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     growwerApiKey?: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -1765,13 +1975,9 @@ export async function checkPlatformAndOrderDetails(params: {
   if (secrets.linkioApiKey?.trim() && shouldCheck(['linkio', 'plat_linkio'])) {
     checkedKeys.add('linkio');
     tasks.push(
-      fetchMcpDetails({
-        platformId: 'linkio',
-        platformName: 'Linkio MCP',
-        endpointUrl: 'https://mcp.linkio.com/mcp',
+      fetchLinkioFullApiDetails({
         apiKey: secrets.linkioApiKey,
-        authScheme: 'bearer',
-        portalUrl: 'https://app.linkio.com',
+        accessMode: secrets.linkioAccessMode,
         filterDomain,
         filterOrderId,
       })
@@ -1795,9 +2001,10 @@ export async function checkPlatformAndOrderDetails(params: {
 
   for (const cfg of secrets.customLookupApis || []) {
     if (!cfg.enabled || !cfg.endpointUrl?.trim()) continue;
-    if (!shouldCheck([cfg.id, cfg.name])) continue;
+    if (!shouldCheck([cfg.id, cfg.platformId || '', cfg.name])) continue;
     checkedKeys.add(cfg.id);
-    if (cfg.protocol === 'rest_get') {
+    if (cfg.platformId) checkedKeys.add(cfg.platformId);
+    if (cfg.protocol === 'rest_get' || cfg.protocol === 'full_api') {
       tasks.push(fetchCustomRestDetails({ cfg, filterDomain, filterOrderId }));
     } else {
       tasks.push(
@@ -1821,9 +2028,12 @@ export async function checkPlatformAndOrderDetails(params: {
     const builtin = resolveBuiltinSlug(p.id, p);
     if (builtin && checkedKeys.has(builtin)) continue;
     const customMatch = (secrets.customLookupApis || []).find(
-      (c) => c.id === p.id || c.name.toLowerCase() === p.name.toLowerCase()
+      (c) =>
+        c.id === p.id ||
+        c.platformId === p.id ||
+        c.name.toLowerCase() === p.name.toLowerCase()
     );
-    if (customMatch && checkedKeys.has(customMatch.id)) continue;
+    if (customMatch && (checkedKeys.has(customMatch.id) || checkedKeys.has(p.id))) continue;
 
     // Only include non-API portal platforms if explicitly selected OR when user has fewer than 15 platforms
     if (!platformId || platformId === 'all' || platformId === p.id || platformId === p.slug) {

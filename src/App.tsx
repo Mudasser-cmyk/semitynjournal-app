@@ -36,6 +36,7 @@ import { auth } from './firebase';
 import {
   bulkImportSites,
   createCampaignWithItems,
+  deduplicateKnownPlatformSites,
   ensureUserWorkspace,
   fetchCampaignItems,
   fetchCampaigns,
@@ -46,8 +47,10 @@ import {
   getPrivateSecrets,
   recordKnownPlatformDomains,
   regenerateSyncToken,
+  removeKnownPlatformSite,
   removePlatform,
   removeSite,
+  removeSitesBatch,
   saveLinkedSheetConfig,
   saveOrderBatch,
   savePlatform,
@@ -97,6 +100,7 @@ export default function App() {
     ownerId: '',
     growwerApiKey: '',
     linkioApiKey: '',
+    linkioAccessMode: 'full_api',
     collaboratorApiKey: '',
     linkwatcherApiKey: '',
     customLookupApis: [],
@@ -418,7 +422,20 @@ export default function App() {
 
   async function handleBulkImport(drafts: Array<Partial<PublisherSite>>) {
     if (!user) return 0;
-    const count = await bulkImportSites(user.uid, drafts);
+    const existingByDomain = new Map<string, PublisherSite>();
+    for (const s of sites) {
+      const dom = normalizeDomain(s.domain || s.url || '');
+      if (dom && !existingByDomain.has(dom)) {
+        existingByDomain.set(dom, s);
+      }
+    }
+    const mergedDrafts = drafts.map((d) => {
+      if (d.id) return d;
+      const dom = normalizeDomain(d.domain || d.url || '');
+      const hit = dom ? existingByDomain.get(dom) : undefined;
+      return hit ? { ...d, id: hit.id } : d;
+    });
+    const count = await bulkImportSites(user.uid, mergedDrafts);
     setSites(await fetchSites(user.uid));
     return count;
   }
@@ -429,16 +446,25 @@ export default function App() {
     setSites((prev) => prev.filter((s) => s.id !== siteId));
   }
 
+  async function handleRemoveDuplicateSites(siteIds: string[]): Promise<number> {
+    if (!user || siteIds.length === 0) return 0;
+    const removed = await removeSitesBatch(user.uid, siteIds);
+    const idSet = new Set(siteIds);
+    setSites((prev) => prev.filter((s) => !idSet.has(s.id)));
+    return removed;
+  }
+
   async function handleSavePlatform(
     draft: Omit<
       PlatformConfig,
       'id' | 'ownerId' | 'knownExistingDomainsCount' | 'createdAt' | 'updatedAt'
     >,
     existingId?: string
-  ) {
-    if (!user) return;
-    await savePlatform(user.uid, draft, existingId);
+  ): Promise<string> {
+    if (!user) return '';
+    const savedId = await savePlatform(user.uid, draft, existingId);
     setPlatforms(await fetchPlatforms(user.uid));
+    return savedId;
   }
 
   async function handleDeletePlatform(platformId: string) {
@@ -450,10 +476,17 @@ export default function App() {
   async function handleRecordKnownDomains(
     platformId: string,
     domains: string[],
-    source: 'api_sync' | 'mcp_sync' | 'extension_scan' | 'campaign_run'
+    source: 'api_sync' | 'mcp_sync' | 'extension_scan' | 'campaign_run',
+    priceByDomain?: Record<string, number>
   ) {
     if (!user) return 0;
-    const count = await recordKnownPlatformDomains(user.uid, platformId, domains, source);
+    const count = await recordKnownPlatformDomains(
+      user.uid,
+      platformId,
+      domains,
+      source,
+      priceByDomain
+    );
     const [updatedKnown, updatedPlatforms] = await Promise.all([
       fetchKnownPlatformSites(user.uid),
       fetchPlatforms(user.uid),
@@ -461,6 +494,32 @@ export default function App() {
     setKnownSites(updatedKnown);
     setPlatforms(updatedPlatforms);
     return count;
+  }
+
+  async function handleDeleteKnownSite(platformId: string, recordId: string): Promise<number> {
+    if (!user) return 0;
+    const remaining = await removeKnownPlatformSite(user.uid, platformId, recordId);
+    const [updatedKnown, updatedPlatforms] = await Promise.all([
+      fetchKnownPlatformSites(user.uid),
+      fetchPlatforms(user.uid),
+    ]);
+    setKnownSites(updatedKnown);
+    setPlatforms(updatedPlatforms);
+    return remaining;
+  }
+
+  async function handleDeduplicateKnownSites(
+    platformId: string
+  ): Promise<{ removedCount: number; remainingCount: number }> {
+    if (!user) return { removedCount: 0, remainingCount: 0 };
+    const result = await deduplicateKnownPlatformSites(user.uid, platformId);
+    const [updatedKnown, updatedPlatforms] = await Promise.all([
+      fetchKnownPlatformSites(user.uid),
+      fetchPlatforms(user.uid),
+    ]);
+    setKnownSites(updatedKnown);
+    setPlatforms(updatedPlatforms);
+    return result;
   }
 
   async function handleCreateCampaign(params: {
@@ -510,6 +569,7 @@ export default function App() {
   async function handleSaveSecrets(next: {
     growwerApiKey: string;
     linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -518,6 +578,7 @@ export default function App() {
     if (!user) return;
     await savePrivateSecrets(user.uid, {
       ...next,
+      linkioAccessMode: next.linkioAccessMode ?? secrets.linkioAccessMode,
       geminiApiKeys: next.geminiApiKeys ?? secrets.geminiApiKeys ?? [],
     });
     setSecrets(await getPrivateSecrets(user.uid));
@@ -835,6 +896,7 @@ export default function App() {
               onSaveSite={handleSaveSite}
               onBulkImport={handleBulkImport}
               onDeleteSite={handleDeleteSite}
+              onRemoveDuplicateSites={handleRemoveDuplicateSites}
             />
           )}
 
@@ -878,6 +940,7 @@ export default function App() {
             <PlatformsView
               platforms={platforms}
               sites={sites}
+              knownSites={knownSites}
               secrets={secrets}
               syncToken={syncToken}
               recordedNotice={recordedNotice}
@@ -886,6 +949,9 @@ export default function App() {
               onSavePlatform={handleSavePlatform}
               onDeletePlatform={handleDeletePlatform}
               onRecordKnownDomains={handleRecordKnownDomains}
+              onDeleteKnownSite={handleDeleteKnownSite}
+              onDeduplicateKnownSites={handleDeduplicateKnownSites}
+              onSaveSecrets={handleSaveSecrets}
             />
           )}
 

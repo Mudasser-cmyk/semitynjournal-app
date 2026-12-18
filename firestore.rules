@@ -57,7 +57,7 @@ service cloud.firestore {
     function isValidSecrets(data, userId) {
       return data.keys().hasAll(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
         && data.keys().hasOnly([
-          'ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey',
+          'ownerId', 'growwerApiKey', 'linkioApiKey', 'linkioAccessMode', 'collaboratorApiKey',
           'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -65,9 +65,10 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && data.growwerApiKey is string && data.growwerApiKey.size() <= 256
         && data.linkioApiKey is string && data.linkioApiKey.size() <= 256
+        && (!('linkioAccessMode' in data) || (data.linkioAccessMode is string && data.linkioAccessMode in ['full_api', 'mcp'] && data.linkioAccessMode.size() <= 20))
         && data.collaboratorApiKey is string && data.collaboratorApiKey.size() <= 256
         && (!('linkwatcherApiKey' in data) || (data.linkwatcherApiKey is string && data.linkwatcherApiKey.size() <= 256))
-        && (!('customLookupApis' in data) || (data.customLookupApis is list && data.customLookupApis.size() <= 15 && (data.customLookupApis.size() == 0 || data.customLookupApis[0] is map)))
+        && (!('customLookupApis' in data) || (data.customLookupApis is list && data.customLookupApis.size() <= 40 && (data.customLookupApis.size() == 0 || data.customLookupApis[0] is map)))
         && (!('geminiApiKeys' in data) || (data.geminiApiKeys is list && data.geminiApiKeys.size() <= 10 && (data.geminiApiKeys.size() == 0 || data.geminiApiKeys[0] is map)))
         && data.updatedAt is timestamp;
     }
@@ -298,7 +299,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey',
+            'growwerApiKey', 'linkioApiKey', 'linkioAccessMode', 'collaboratorApiKey',
             'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && docId == 'secrets';

@@ -56,6 +56,11 @@
           "type": "string",
           "maxLength": 256
         },
+        "linkioAccessMode": {
+          "type": "string",
+          "enum": ["full_api", "mcp"],
+          "maxLength": 20
+        },
         "collaboratorApiKey": {
           "type": "string",
           "maxLength": 256

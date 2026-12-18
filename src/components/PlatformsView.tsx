@@ -1,24 +1,47 @@
-import { Download, Globe, ImagePlus, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
-import React, { useState } from 'react';
+import {
+  CheckCircle2,
+  Database,
+  Download,
+  Eye,
+  EyeOff,
+  Globe,
+  ImagePlus,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import React, { useMemo, useState } from 'react';
 import {
   BUILTIN_PLATFORM_PRESETS,
   generateAdsyCsv,
   generateGrowwerCsv,
   generateLinkwatcherCsv,
+  normalizeDomain,
 } from '../data/platformPresets';
 import type {
   AutomationStep,
+  CustomLookupApiConfig,
   DuplicatePolicy,
+  GeminiApiKeyConfig,
   PlatformConfig,
+  PlatformKnownSite,
   PlatformMode,
   PlatformSelectors,
   PublisherSite,
   UserIntegrationSecrets,
 } from '../types';
 
+type PlatformApiAccessChoice = 'none' | 'full_api' | 'mcp';
+
 interface PlatformsViewProps {
   platforms: PlatformConfig[];
   sites: PublisherSite[];
+  knownSites: PlatformKnownSite[];
   secrets: UserIntegrationSecrets;
   syncToken?: string;
   recordedNotice?: string;
@@ -30,13 +53,27 @@ interface PlatformsViewProps {
       'id' | 'ownerId' | 'knownExistingDomainsCount' | 'createdAt' | 'updatedAt'
     >,
     existingId?: string
-  ) => Promise<void>;
+  ) => Promise<string>;
   onDeletePlatform: (platformId: string) => Promise<void>;
   onRecordKnownDomains: (
     platformId: string,
     domains: string[],
-    source: 'api_sync' | 'mcp_sync'
+    source: 'api_sync' | 'mcp_sync',
+    priceByDomain?: Record<string, number>
   ) => Promise<number>;
+  onDeleteKnownSite: (platformId: string, recordId: string) => Promise<number>;
+  onDeduplicateKnownSites: (
+    platformId: string
+  ) => Promise<{ removedCount: number; remainingCount: number }>;
+  onSaveSecrets: (next: {
+    growwerApiKey: string;
+    linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
+    collaboratorApiKey: string;
+    linkwatcherApiKey?: string;
+    customLookupApis?: CustomLookupApiConfig[];
+    geminiApiKeys?: GeminiApiKeyConfig[];
+  }) => Promise<void>;
 }
 
 const EMPTY_SELECTORS: PlatformSelectors = {
@@ -50,9 +87,33 @@ const EMPTY_SELECTORS: PlatformSelectors = {
   existingDomainRow: '',
 };
 
+function resolveBuiltinKey(slugValue: string, nameValue: string): string {
+  const s = `${slugValue} ${nameValue}`.toLowerCase();
+  if (s.includes('linkio')) return 'linkio';
+  if (s.includes('growwer')) return 'growwer';
+  if (s.includes('collaborator')) return 'collaborator';
+  if (s.includes('linkwatcher')) return 'linkwatcher';
+  return '';
+}
+
+function defaultEndpointFor(builtin: string, accessChoice: PlatformApiAccessChoice): string {
+  if (builtin === 'linkio') {
+    return accessChoice === 'mcp' ? 'https://mcp.linkio.com/mcp' : 'https://www.linkio.com/api';
+  }
+  if (builtin === 'growwer') return 'https://tool.growwer.com/api/v1';
+  if (builtin === 'collaborator') return 'https://collaborator.pro/api/v2/public';
+  if (builtin === 'linkwatcher') {
+    return accessChoice === 'mcp'
+      ? 'https://app.linkwatcher.io/mcp'
+      : 'https://app.linkwatcher.io/api/v1/catalog';
+  }
+  return '';
+}
+
 export function PlatformsView({
   platforms,
   sites,
+  knownSites,
   secrets,
   syncToken,
   recordedNotice,
@@ -61,6 +122,9 @@ export function PlatformsView({
   onSavePlatform,
   onDeletePlatform,
   onRecordKnownDomains,
+  onDeleteKnownSite,
+  onDeduplicateKnownSites,
+  onSaveSecrets,
 }: PlatformsViewProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
@@ -77,6 +141,23 @@ export function PlatformsView({
   const [delaySeconds, setDelaySeconds] = useState(4);
   const [selectors, setSelectors] = useState<PlatformSelectors>(EMPTY_SELECTORS);
   const [saving, setSaving] = useState(false);
+
+  // Per-Platform Full Access API vs MCP Config inside Platforms & Rules
+  const [apiAccessChoice, setApiAccessChoice] = useState<PlatformApiAccessChoice>('none');
+  const [platformApiKey, setPlatformApiKey] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [apiEndpointUrl, setApiEndpointUrl] = useState('');
+  const [apiOrderUrl, setApiOrderUrl] = useState('');
+  const [apiDetailsUrl, setApiDetailsUrl] = useState('');
+  const [apiAuthScheme, setApiAuthScheme] = useState<'bearer' | 'x_api_key'>('bearer');
+  const [customApiId, setCustomApiId] = useState<string | undefined>(undefined);
+  const [testingApi, setTestingApi] = useState(false);
+  const [apiTestResult, setApiTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    domains?: string[];
+    priceByDomain?: Record<string, number>;
+  } | null>(null);
 
   interface StepGuideDraft {
     id: string;
@@ -99,13 +180,86 @@ export function PlatformsView({
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [pullingRecorded, setPullingRecorded] = useState(false);
 
+  // Known / Previously Added Sites & Duplicate Cleaner Modal
+  const [inspectPlatformId, setInspectPlatformId] = useState<string | null>(null);
+  const [inspectTab, setInspectTab] = useState<'listed' | 'compare'>('listed');
+  const [inspectSearch, setInspectSearch] = useState('');
+  const [compareFilter, setCompareFilter] = useState<'all' | 'added' | 'missing'>('all');
+  const [cleaningKnown, setCleaningKnown] = useState(false);
+  const [deletingKnownId, setDeletingKnownId] = useState<string | null>(null);
+
+  const findMatchingCustomApi = (p: { id?: string; slug?: string; name?: string }) => {
+    const cleanName = (p.name || '').trim().toLowerCase();
+    return (secrets.customLookupApis || []).find(
+      (c) =>
+        (p.id && (c.platformId === p.id || c.id === p.id)) ||
+        (cleanName && c.name.trim().toLowerCase() === cleanName)
+    );
+  };
+
+  function getPlatformApiBadge(p: PlatformConfig): {
+    label: string;
+    configured: boolean;
+    mode: PlatformApiAccessChoice;
+  } {
+    const builtin = resolveBuiltinKey(p.slug, p.name);
+    if (builtin === 'linkio') {
+      const hasKey = Boolean(secrets.linkioApiKey?.trim());
+      if (!hasKey) return { label: 'No API Key (Extension Only)', configured: false, mode: 'none' };
+      const isFull =
+        secrets.linkioAccessMode === 'full_api' ||
+        (secrets.linkioAccessMode !== 'mcp' && secrets.linkioApiKey.trim().startsWith('acc_'));
+      return {
+        label: isFull ? 'Full Access API + MCP' : 'MCP Read-Only',
+        configured: true,
+        mode: isFull ? 'full_api' : 'mcp',
+      };
+    }
+    if (builtin === 'growwer') {
+      return secrets.growwerApiKey?.trim()
+        ? { label: 'Full Access API Connected', configured: true, mode: 'full_api' }
+        : { label: 'No API Key', configured: false, mode: 'none' };
+    }
+    if (builtin === 'collaborator') {
+      return secrets.collaboratorApiKey?.trim()
+        ? { label: 'Full Access API v2', configured: true, mode: 'full_api' }
+        : { label: 'No API Key', configured: false, mode: 'none' };
+    }
+    if (builtin === 'linkwatcher') {
+      return secrets.linkwatcherApiKey?.trim()
+        ? { label: 'API / MCP Connected', configured: true, mode: 'full_api' }
+        : { label: 'No API Key', configured: false, mode: 'none' };
+    }
+    const custom = findMatchingCustomApi(p);
+    if (custom && custom.enabled && (custom.endpointUrl.trim() || custom.apiKey.trim())) {
+      return {
+        label: custom.protocol === 'mcp' ? 'MCP Access' : 'Full Access API',
+        configured: true,
+        mode: custom.protocol === 'mcp' ? 'mcp' : 'full_api',
+      };
+    }
+    return { label: 'Extension Only', configured: false, mode: 'none' };
+  }
+
+  const knownSitesByPlatform = useMemo(() => {
+    const map = new Map<string, PlatformKnownSite[]>();
+    for (const ks of knownSites) {
+      const list = map.get(ks.platformId) || [];
+      list.push(ks);
+      map.set(ks.platformId, list);
+    }
+    return map;
+  }, [knownSites]);
+
   async function handleManualPullRecorded() {
     if (!onPullRecordedSteps || pullingRecorded) return;
     setPullingRecorded(true);
     try {
       const count = await onPullRecordedSteps();
       if (count === 0) {
-        setSyncMessage('No new recorded extension steps waiting right now. Use "Record Steps (Add 1 Site)" in the extension first.');
+        setSyncMessage(
+          'No new recorded extension steps waiting right now. Use "Record Steps (Add 1 Site)" in the extension first.'
+        );
       }
     } finally {
       setPullingRecorded(false);
@@ -131,6 +285,15 @@ export function PlatformsView({
     setAutomationSteps([]);
     setAiSetupSummary('');
     setHtmlSnippet('');
+    setApiAccessChoice('none');
+    setPlatformApiKey('');
+    setShowApiKey(false);
+    setApiEndpointUrl('');
+    setApiOrderUrl('');
+    setApiDetailsUrl('');
+    setApiAuthScheme('bearer');
+    setCustomApiId(undefined);
+    setApiTestResult(null);
     setModalOpen(true);
   }
 
@@ -168,6 +331,74 @@ export function PlatformsView({
     setAutomationSteps(Array.isArray(p.automationSteps) ? p.automationSteps : []);
     setAiSetupSummary('');
     setHtmlSnippet('');
+    setShowApiKey(false);
+    setApiTestResult(null);
+
+    const builtin = resolveBuiltinKey(p.slug, p.name);
+    if (builtin === 'linkio') {
+      const hasKey = Boolean(secrets.linkioApiKey?.trim());
+      const choice: PlatformApiAccessChoice = !hasKey
+        ? p.mode === 'api'
+          ? 'full_api'
+          : 'mcp'
+        : secrets.linkioAccessMode === 'full_api' ||
+            (secrets.linkioAccessMode !== 'mcp' && secrets.linkioApiKey.trim().startsWith('acc_'))
+          ? 'full_api'
+          : 'mcp';
+      setApiAccessChoice(hasKey ? choice : p.mode === 'api' ? 'full_api' : 'mcp');
+      setPlatformApiKey(secrets.linkioApiKey || '');
+      setApiEndpointUrl(defaultEndpointFor('linkio', choice));
+      setApiOrderUrl('');
+      setApiDetailsUrl('');
+      setApiAuthScheme('bearer');
+      setCustomApiId(undefined);
+    } else if (builtin === 'growwer') {
+      setApiAccessChoice(secrets.growwerApiKey?.trim() || p.mode === 'api' ? 'full_api' : 'none');
+      setPlatformApiKey(secrets.growwerApiKey || '');
+      setApiEndpointUrl(defaultEndpointFor('growwer', 'full_api'));
+      setApiOrderUrl('');
+      setApiDetailsUrl('');
+      setApiAuthScheme('bearer');
+      setCustomApiId(undefined);
+    } else if (builtin === 'collaborator') {
+      setApiAccessChoice(
+        secrets.collaboratorApiKey?.trim() || p.mode === 'api' ? 'full_api' : 'none'
+      );
+      setPlatformApiKey(secrets.collaboratorApiKey || '');
+      setApiEndpointUrl(defaultEndpointFor('collaborator', 'full_api'));
+      setApiOrderUrl('');
+      setApiDetailsUrl('');
+      setApiAuthScheme('x_api_key');
+      setCustomApiId(undefined);
+    } else if (builtin === 'linkwatcher') {
+      setApiAccessChoice(secrets.linkwatcherApiKey?.trim() ? 'full_api' : 'none');
+      setPlatformApiKey(secrets.linkwatcherApiKey || '');
+      setApiEndpointUrl(defaultEndpointFor('linkwatcher', 'full_api'));
+      setApiOrderUrl('');
+      setApiDetailsUrl('');
+      setApiAuthScheme('bearer');
+      setCustomApiId(undefined);
+    } else {
+      const custom = findMatchingCustomApi(p);
+      if (custom && custom.enabled) {
+        setApiAccessChoice(custom.protocol === 'mcp' ? 'mcp' : 'full_api');
+        setPlatformApiKey(custom.apiKey || '');
+        setApiEndpointUrl(custom.endpointUrl || '');
+        setApiOrderUrl(custom.orderEndpointUrl || '');
+        setApiDetailsUrl(custom.detailsEndpointUrl || '');
+        setApiAuthScheme(custom.authScheme || 'bearer');
+        setCustomApiId(custom.id);
+      } else {
+        setApiAccessChoice('none');
+        setPlatformApiKey('');
+        setApiEndpointUrl('');
+        setApiOrderUrl('');
+        setApiDetailsUrl('');
+        setApiAuthScheme('bearer');
+        setCustomApiId(custom?.id);
+      }
+    }
+
     setModalOpen(true);
   }
 
@@ -233,15 +464,79 @@ export function PlatformsView({
     return combined.slice(0, 1000);
   }
 
+  async function handleTestApiInModal() {
+    if (apiAccessChoice === 'none') return;
+    setTestingApi(true);
+    setApiTestResult(null);
+    try {
+      const activeSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      const resp = await fetch('/api/platforms/test-and-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: activeSlug,
+          name: name || activeSlug || 'Platform',
+          accessMode: apiAccessChoice,
+          apiKey: platformApiKey.trim(),
+          endpointUrl: apiEndpointUrl.trim(),
+          authScheme: apiAuthScheme,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        existingDomains?: string[];
+        priceByDomain?: Record<string, number>;
+      };
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || data.message || `HTTP ${resp.status}`);
+      }
+      const foundDomains = Array.isArray(data.existingDomains) ? data.existingDomains : [];
+      if (editingId && foundDomains.length > 0) {
+        await onRecordKnownDomains(
+          editingId,
+          foundDomains,
+          apiAccessChoice === 'mcp' ? 'mcp_sync' : 'api_sync',
+          data.priceByDomain
+        );
+      }
+      setApiTestResult({
+        ok: true,
+        message: data.message || `Connected (${foundDomains.length} site(s) synced)`,
+        domains: foundDomains,
+        priceByDomain: data.priceByDomain,
+      });
+    } catch (err) {
+      setApiTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'API / MCP test failed',
+      });
+    } finally {
+      setTestingApi(false);
+    }
+  }
+
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
     try {
-      await onSavePlatform(
+      const cleanSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      const builtin = resolveBuiltinKey(cleanSlug, name);
+
+      // Sync platform automationMode if user selected Full API or MCP
+      let resolvedMode = mode;
+      if (apiAccessChoice === 'full_api' && mode === 'extension') {
+        resolvedMode = builtin === 'linkio' ? 'mcp_readonly_ext' : 'api';
+      } else if (apiAccessChoice === 'mcp' && mode === 'extension') {
+        resolvedMode = 'mcp_readonly_ext';
+      }
+
+      const savedPlatformId = await onSavePlatform(
         {
-          slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+          slug: cleanSlug,
           name,
-          mode,
+          mode: resolvedMode,
           duplicatePolicy,
           priceMarkupPercent,
           priceFlatMarkup,
@@ -255,6 +550,82 @@ export function PlatformsView({
           automationSteps,
         },
         editingId
+      );
+
+      // Persist API Key / Access Mode privately into UserIntegrationSecrets
+      const trimmedKey = platformApiKey.trim();
+      const nextSecrets = {
+        growwerApiKey: secrets.growwerApiKey || '',
+        linkioApiKey: secrets.linkioApiKey || '',
+        linkioAccessMode: secrets.linkioAccessMode,
+        collaboratorApiKey: secrets.collaboratorApiKey || '',
+        linkwatcherApiKey: secrets.linkwatcherApiKey || '',
+        customLookupApis: [...(secrets.customLookupApis || [])],
+        geminiApiKeys: secrets.geminiApiKeys || [],
+      };
+
+      if (builtin === 'linkio') {
+        nextSecrets.linkioApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+        if (apiAccessChoice === 'full_api' || apiAccessChoice === 'mcp') {
+          nextSecrets.linkioAccessMode = apiAccessChoice;
+        }
+      } else if (builtin === 'growwer') {
+        nextSecrets.growwerApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+      } else if (builtin === 'collaborator') {
+        nextSecrets.collaboratorApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+      } else if (builtin === 'linkwatcher') {
+        nextSecrets.linkwatcherApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+      } else {
+        const idx = nextSecrets.customLookupApis.findIndex(
+          (c) =>
+            (customApiId && c.id === customApiId) ||
+            (savedPlatformId && c.platformId === savedPlatformId) ||
+            c.name.trim().toLowerCase() === name.trim().toLowerCase()
+        );
+        if (apiAccessChoice === 'none') {
+          if (idx >= 0) {
+            nextSecrets.customLookupApis[idx] = {
+              ...nextSecrets.customLookupApis[idx],
+              enabled: false,
+            };
+          }
+        } else if (apiEndpointUrl.trim()) {
+          const entry: CustomLookupApiConfig = {
+            id: customApiId || (idx >= 0 ? nextSecrets.customLookupApis[idx].id : `custom_${Date.now().toString(36)}`),
+            platformId: savedPlatformId || editingId,
+            name: name.trim(),
+            endpointUrl: apiEndpointUrl.trim(),
+            orderEndpointUrl: apiOrderUrl.trim() || undefined,
+            detailsEndpointUrl: apiDetailsUrl.trim() || undefined,
+            websiteUrl: addSiteUrl.trim() || mySitesUrl.trim() || undefined,
+            apiKey: trimmedKey,
+            protocol: apiAccessChoice === 'mcp' ? 'mcp' : 'full_api',
+            authScheme: apiAuthScheme,
+            enabled: true,
+          };
+          if (idx >= 0) nextSecrets.customLookupApis[idx] = entry;
+          else nextSecrets.customLookupApis = [...nextSecrets.customLookupApis, entry].slice(0, 40);
+        }
+      }
+
+      await onSaveSecrets(nextSecrets);
+
+      // If domains were fetched during modal Test & Sync while creating a new platform, persist them now
+      if (!editingId && savedPlatformId && apiTestResult?.ok && apiTestResult.domains?.length) {
+        await onRecordKnownDomains(
+          savedPlatformId,
+          apiTestResult.domains,
+          apiAccessChoice === 'mcp' ? 'mcp_sync' : 'api_sync',
+          apiTestResult.priceByDomain
+        );
+      }
+
+      setSyncMessage(
+        `${name} saved${
+          apiAccessChoice !== 'none' && trimmedKey
+            ? ` (${apiAccessChoice === 'mcp' ? 'MCP Access' : 'Full Access API'} connected)`
+            : ''
+        }.`
       );
       setModalOpen(false);
     } finally {
@@ -360,41 +731,78 @@ export function PlatformsView({
     setSyncingId(p.id);
     setSyncMessage('');
     try {
-      if (p.slug === 'linkio') {
-        if (!secrets.linkioApiKey) {
-          throw new Error('Add your Linkio Publisher API Key (pub_...) in Extension & Keys first.');
+      const builtin = resolveBuiltinKey(p.slug, p.name);
+      const custom = findMatchingCustomApi(p);
+
+      let accessMode: 'full_api' | 'mcp' | 'rest_get' = 'full_api';
+      let apiKey = '';
+      let endpointUrl = '';
+      let authScheme: 'bearer' | 'x_api_key' = 'bearer';
+
+      if (builtin === 'linkio') {
+        apiKey = secrets.linkioApiKey?.trim() || '';
+        if (!apiKey) {
+          openEditPlatform(p);
+          throw new Error('Paste your Linkio Full Access API Key (acc_...) or MCP key (pub_...) first.');
         }
-        const resp = await fetch('/api/platforms/linkio/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apiKey: secrets.linkioApiKey }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || 'Linkio MCP sync failed');
-        const count = await onRecordKnownDomains(p.id, data.existingDomains || [], 'mcp_sync');
-        setSyncMessage(`Linkio MCP synced: ${count} existing sites recorded.`);
-      } else if (p.slug === 'growwer') {
-        if (!secrets.growwerApiKey) {
-          throw new Error('Add your Growwer API Key (gw_sk_...) in Extension & Keys first.');
+        accessMode =
+          secrets.linkioAccessMode === 'mcp' || (!apiKey.startsWith('acc_') && secrets.linkioAccessMode !== 'full_api')
+            ? 'mcp'
+            : 'full_api';
+      } else if (builtin === 'growwer') {
+        apiKey = secrets.growwerApiKey?.trim() || '';
+        if (!apiKey) {
+          openEditPlatform(p);
+          throw new Error('Paste your Growwer API Key (gw_sk_...) first.');
         }
-        if (sites.length === 0) {
-          throw new Error('Add at least one site to your inventory first.');
+      } else if (builtin === 'collaborator') {
+        apiKey = secrets.collaboratorApiKey?.trim() || '';
+        if (!apiKey) {
+          openEditPlatform(p);
+          throw new Error('Paste your Collaborator API Key first.');
         }
-        const resp = await fetch('/api/platforms/growwer/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            apiKey: secrets.growwerApiKey,
-            sites: sites.slice(0, 1),
-            duplicatePolicy: 'skip_existing',
-            priceMarkupPercent: p.priceMarkupPercent,
-            priceFlatMarkup: p.priceFlatMarkup,
-          }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || 'Growwer API check failed');
-        const count = await onRecordKnownDomains(p.id, data.existingDomains || [], 'api_sync');
-        setSyncMessage(`Growwer API synced: ${count} existing sites detected.`);
+      } else if (builtin === 'linkwatcher') {
+        apiKey = secrets.linkwatcherApiKey?.trim() || '';
+        if (!apiKey) {
+          openEditPlatform(p);
+          throw new Error('Paste your Linkwatcher API / MCP Key first.');
+        }
+      } else if (custom && custom.enabled) {
+        apiKey = custom.apiKey;
+        endpointUrl = custom.endpointUrl;
+        accessMode = custom.protocol === 'mcp' ? 'mcp' : custom.protocol === 'rest_get' ? 'rest_get' : 'full_api';
+        authScheme = custom.authScheme || 'bearer';
+      } else {
+        openEditPlatform(p);
+        throw new Error(`Add a Full Access API or MCP key inside "${p.name}" settings to sync live.`);
+      }
+
+      const resp = await fetch('/api/platforms/test-and-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: p.slug,
+          name: p.name,
+          accessMode,
+          apiKey,
+          endpointUrl,
+          authScheme,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `${p.name} sync failed`);
+
+      const domains = Array.isArray(data.existingDomains) ? data.existingDomains : [];
+      if (domains.length > 0) {
+        const count = await onRecordKnownDomains(
+          p.id,
+          domains,
+          accessMode === 'mcp' ? 'mcp_sync' : 'api_sync',
+          data.priceByDomain
+        );
+        setSyncMessage(`${p.name}: synced ${count} existing website(s).`);
+      } else {
+        setSyncMessage(data.message || `${p.name} connected successfully.`);
       }
     } catch (err) {
       setSyncMessage(err instanceof Error ? err.message : 'Sync failed');
@@ -428,17 +836,90 @@ export function PlatformsView({
 
   function modeLabel(m: PlatformMode): string {
     if (m === 'api') return 'Direct REST API';
-    if (m === 'mcp_readonly_ext') return 'MCP Read-Only + Extension';
+    if (m === 'mcp_readonly_ext') return 'MCP + Extension';
     if (m === 'csv_extension') return 'Bulk CSV + Extension';
     return 'Chrome Extension';
   }
+
+  // Compute data for the inspected platform ("Listed Sites & Duplicate Cleaner" Modal)
+  const inspectPlatform = useMemo(
+    () => platforms.find((p) => p.id === inspectPlatformId) || null,
+    [platforms, inspectPlatformId]
+  );
+
+  const inspectRecords = useMemo(() => {
+    if (!inspectPlatform) return [];
+    return (knownSitesByPlatform.get(inspectPlatform.id) || []).slice().sort((a, b) =>
+      a.domain.localeCompare(b.domain)
+    );
+  }, [inspectPlatform, knownSitesByPlatform]);
+
+  const inspectDuplicateCount = useMemo(() => {
+    const seen = new Set<string>();
+    let dups = 0;
+    for (const r of inspectRecords) {
+      const norm = normalizeDomain(r.domain);
+      if (!norm) continue;
+      if (seen.has(norm)) dups++;
+      else seen.add(norm);
+    }
+    return dups;
+  }, [inspectRecords]);
+
+  const filteredInspectRecords = useMemo(() => {
+    const q = inspectSearch.trim().toLowerCase();
+    if (!q) return inspectRecords;
+    return inspectRecords.filter(
+      (r) =>
+        r.domain.toLowerCase().includes(q) ||
+        r.source.toLowerCase().includes(q)
+    );
+  }, [inspectRecords, inspectSearch]);
+
+  const inventoryCompareRows = useMemo(() => {
+    if (!inspectPlatform) return [];
+    const knownSet = new Set(inspectRecords.map((r) => normalizeDomain(r.domain)));
+    const q = inspectSearch.trim().toLowerCase();
+    return sites
+      .map((s) => {
+        const norm = normalizeDomain(s.domain || s.url);
+        const alreadyAdded = knownSet.has(norm);
+        return { site: s, norm, alreadyAdded };
+      })
+      .filter((row) => {
+        if (compareFilter === 'added' && !row.alreadyAdded) return false;
+        if (compareFilter === 'missing' && row.alreadyAdded) return false;
+        if (q && !row.norm.includes(q) && !row.site.niche.toLowerCase().includes(q)) return false;
+        return true;
+      });
+  }, [inspectPlatform, inspectRecords, sites, inspectSearch, compareFilter]);
+
+  async function handleCleanPlatformDuplicates() {
+    if (!inspectPlatform || cleaningKnown) return;
+    setCleaningKnown(true);
+    try {
+      const res = await onDeduplicateKnownSites(inspectPlatform.id);
+      setSyncMessage(
+        res.removedCount > 0
+          ? `${inspectPlatform.name}: removed ${res.removedCount} duplicate domain(s); ${res.remainingCount} unique sites remaining.`
+          : `${inspectPlatform.name}: zero duplicates found (${res.remainingCount} unique sites).`
+      );
+    } finally {
+      setCleaningKnown(false);
+    }
+  }
+
+  const currentModalBuiltin = resolveBuiltinKey(
+    slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+    name
+  );
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-sm text-slate-600">
-            Configure duplicate rules, price markups, and assigned browser profiles per marketplace—or add any new custom platform.
+            Configure Full Access API or MCP keys inside every platform, inspect previously added websites, remove duplicates, and run extension rules.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -474,6 +955,31 @@ export function PlatformsView({
         </div>
       </div>
 
+      {/* Quick Link.io Full Access / MCP Helper Banner when Linkio key is missing */}
+      {platforms.some((p) => resolveBuiltinKey(p.slug, p.name) === 'linkio') &&
+        !secrets.linkioApiKey?.trim() && (
+          <div className="px-4 py-3 bg-blue-50 border border-blue-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-blue-950">
+            <div>
+              <span className="font-semibold">Link.io Full Access API Key Ready?</span> Click{' '}
+              <strong>Configure / API &amp; Steps</strong> on the Linkio card below, choose{' '}
+              <strong>Full Access API (acc_...)</strong> or <strong>MCP Access (pub_...)</strong>, paste your key, and click <strong>Test &amp; Sync Existing Sites</strong>.
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const linkioPlat = platforms.find(
+                  (p) => resolveBuiltinKey(p.slug, p.name) === 'linkio'
+                );
+                if (linkioPlat) openEditPlatform(linkioPlat);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Add Link.io API Key Now
+            </button>
+          </div>
+        )}
+
       {recordedNotice && (
         <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex items-center justify-between">
           <span>{recordedNotice}</span>
@@ -503,79 +1009,117 @@ export function PlatformsView({
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-        {platforms.map((p) => (
-          <div
-            key={p.id}
-            className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4"
-          >
-            <div>
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900">{p.name}</h3>
-                  <div className="mt-1 text-xs text-slate-500">
-                    {modeLabel(p.mode)} · {p.browserProfile}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onDeletePlatform(p.id)}
-                  aria-label={`Remove ${p.name}`}
-                  className="text-slate-400 hover:text-red-600"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
+        {platforms.map((p) => {
+          const apiBadge = getPlatformApiBadge(p);
+          const platKnownList = knownSitesByPlatform.get(p.id) || [];
+          const knownCount = Math.max(platKnownList.length, p.knownExistingDomainsCount || 0);
 
-              <div className="mt-4 pt-3 border-t border-slate-100 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Duplicate Rule</span>
+          return (
+            <div
+              key={p.id}
+              className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-semibold text-slate-900">{p.name}</h3>
+                    <div className="mt-1 text-xs text-slate-500">
+                      {modeLabel(p.mode)} · {p.browserProfile}
+                    </div>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => handleQuickPolicyToggle(p)}
-                    className={`font-semibold hover:underline ${
-                      p.duplicatePolicy === 'skip_existing' ? 'text-amber-700' : 'text-blue-700'
-                    }`}
+                    onClick={() => onDeletePlatform(p.id)}
+                    aria-label={`Remove ${p.name}`}
+                    className="text-slate-400 hover:text-red-600"
                   >
-                    {p.duplicatePolicy === 'skip_existing'
-                      ? 'Skip if Already Exists'
-                      : 'Update Price / Re-Add'}
+                    <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Price Adjustment</span>
-                  <span className="font-mono tabular-nums font-medium text-slate-900">
-                    +{p.priceMarkupPercent}% / +${p.priceFlatMarkup}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Known Existing Sites</span>
-                  <span className="font-mono tabular-nums font-medium text-slate-900">
-                    {p.knownExistingDomainsCount}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Auto-Save &amp; Delay</span>
-                  <span className="font-mono tabular-nums text-slate-700">
-                    {p.autoSaveEnabled ? 'Auto-Save ON' : 'Fill Only'} · {p.delaySeconds}s
-                  </span>
+
+                <div className="mt-4 pt-3 border-t border-slate-100 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">API / MCP Access</span>
+                    <button
+                      type="button"
+                      onClick={() => openEditPlatform(p)}
+                      className={`font-semibold hover:underline ${
+                        apiBadge.configured ? 'text-emerald-700' : 'text-slate-600'
+                      }`}
+                    >
+                      {apiBadge.label}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Duplicate Rule</span>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickPolicyToggle(p)}
+                      className={`font-semibold hover:underline ${
+                        p.duplicatePolicy === 'skip_existing' ? 'text-amber-700' : 'text-blue-700'
+                      }`}
+                    >
+                      {p.duplicatePolicy === 'skip_existing'
+                        ? 'Skip if Already Exists'
+                        : 'Update Price / Re-Add'}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Price Adjustment</span>
+                    <span className="font-mono tabular-nums font-medium text-slate-900">
+                      +{p.priceMarkupPercent}% / +${p.priceFlatMarkup}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Previously Added Sites</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectPlatformId(p.id);
+                        setInspectTab('listed');
+                        setInspectSearch('');
+                      }}
+                      className="font-mono tabular-nums font-semibold text-blue-700 hover:underline"
+                    >
+                      {knownCount} site(s) · View
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Auto-Save &amp; Delay</span>
+                    <span className="font-mono tabular-nums text-slate-700">
+                      {p.autoSaveEnabled ? 'Auto-Save ON' : 'Fill Only'} · {p.delaySeconds}s
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => openEditPlatform(p)}
-                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100"
-              >
-                Setup Steps &amp; AI
-                {Array.isArray(p.automationSteps) && p.automationSteps.length > 0
-                  ? ` (${p.automationSteps.length})`
-                  : ''}
-              </button>
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openEditPlatform(p)}
+                    className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100"
+                  >
+                    API &amp; Steps
+                    {Array.isArray(p.automationSteps) && p.automationSteps.length > 0
+                      ? ` (${p.automationSteps.length})`
+                      : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectPlatformId(p.id);
+                      setInspectTab('listed');
+                      setInspectSearch('');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+                  >
+                    <Database className="w-3 h-3" />
+                    Listed ({knownCount})
+                  </button>
+                </div>
 
-              <div className="flex items-center gap-2">
-                {(p.slug === 'linkio' || p.slug === 'growwer') && (
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => handleSyncExisting(p)}
@@ -583,38 +1127,268 @@ export function PlatformsView({
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 rounded-lg hover:bg-blue-100 disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3 h-3 ${syncingId === p.id ? 'animate-spin' : ''}`} />
-                    Check Existing
+                    Sync
                   </button>
-                )}
-                {(p.mode === 'csv_extension' || p.slug === 'growwer' || p.slug === 'linkwatcher') && (
-                  <button
-                    type="button"
-                    onClick={() => downloadPlatformCsv(p)}
-                    disabled={sites.length === 0}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40"
-                  >
-                    <Download className="w-3 h-3" />
-                    CSV
-                  </button>
-                )}
-                {p.addSiteUrl && (
-                  <a
-                    href={p.addSiteUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    aria-label={`Open ${p.name}`}
-                    className="p-1.5 text-slate-400 hover:text-slate-700"
-                  >
-                    <Globe className="w-4 h-4" />
-                  </a>
-                )}
+                  {(p.mode === 'csv_extension' || p.slug === 'growwer' || p.slug === 'linkwatcher') && (
+                    <button
+                      type="button"
+                      onClick={() => downloadPlatformCsv(p)}
+                      disabled={sites.length === 0}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <Download className="w-3 h-3" />
+                      CSV
+                    </button>
+                  )}
+                  {p.addSiteUrl && (
+                    <a
+                      href={p.addSiteUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label={`Open ${p.name}`}
+                      className="p-1.5 text-slate-400 hover:text-slate-700"
+                    >
+                      <Globe className="w-4 h-4" />
+                    </a>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
-      {/* Add / Edit Platform Modal */}
+      {/* Listed / Previously Added Websites & Duplicate Cleaner Modal */}
+      {inspectPlatform && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  {inspectPlatform.name} — Previously Added Sites &amp; Duplicates
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Check websites already uploaded to {inspectPlatform.name}, sync live via Full Access API / MCP, or remove duplicate entries.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSyncExisting(inspectPlatform)}
+                  disabled={syncingId === inspectPlatform.id}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${syncingId === inspectPlatform.id ? 'animate-spin' : ''}`}
+                  />
+                  Sync Live From API / MCP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCleanPlatformDuplicates()}
+                  disabled={cleaningKnown || inspectRecords.length === 0}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg disabled:opacity-40 ${
+                    inspectDuplicateCount > 0
+                      ? 'text-white bg-amber-600 hover:bg-amber-700'
+                      : 'text-slate-700 bg-slate-100 hover:bg-slate-200'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {cleaningKnown
+                    ? 'Cleaning...'
+                    : inspectDuplicateCount > 0
+                      ? `Remove Duplicates (${inspectDuplicateCount})`
+                      : 'Check & Clean Duplicates'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectPlatformId(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-lg text-xs">
+                <button
+                  type="button"
+                  onClick={() => setInspectTab('listed')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                    inspectTab === 'listed'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Listed on {inspectPlatform.name} ({inspectRecords.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectTab('compare')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                    inspectTab === 'compare'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Compare vs Master Inventory ({sites.length})
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {inspectTab === 'compare' && (
+                  <select
+                    value={compareFilter}
+                    onChange={(e) =>
+                      setCompareFilter(e.target.value as 'all' | 'added' | 'missing')
+                    }
+                    className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700"
+                  >
+                    <option value="all">All Inventory Sites</option>
+                    <option value="added">Already Added</option>
+                    <option value="missing">Not Yet Added</option>
+                  </select>
+                )}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={inspectSearch}
+                    onChange={(e) => setInspectSearch(e.target.value)}
+                    placeholder="Filter domain..."
+                    className="pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-600"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6">
+              {inspectTab === 'listed' ? (
+                filteredInspectRecords.length === 0 ? (
+                  <div className="py-10 text-center space-y-2">
+                    <div className="text-sm font-medium text-slate-800">
+                      No previously added websites recorded for {inspectPlatform.name} yet
+                    </div>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      Click <strong>Sync Live From API / MCP</strong> above (after adding your API key), or scan your My Sites page with the Chrome Extension to load all previously added domains here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="border border-slate-200 rounded-lg overflow-hidden">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <th className="py-2.5 px-3">Domain</th>
+                          <th className="py-2.5 px-3">Source</th>
+                          <th className="py-2.5 px-3 text-right">Listed Price</th>
+                          <th className="py-2.5 px-3 text-right">Last Seen</th>
+                          <th className="py-2.5 px-3 text-right">Remove</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredInspectRecords.map((rec) => (
+                          <tr key={rec.id} className="hover:bg-slate-50/80">
+                            <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                              {rec.domain}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">
+                              {rec.source === 'api_sync'
+                                ? 'Full API Sync'
+                                : rec.source === 'mcp_sync'
+                                  ? 'MCP Sync'
+                                  : rec.source === 'extension_scan'
+                                    ? 'Extension Scan'
+                                    : 'Campaign Upload'}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700">
+                              {rec.listedPrice ? `$${rec.listedPrice}` : '—'}
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-500">
+                              {(() => {
+                                const v = rec.lastCheckedAt as
+                                  | { toDate?: () => Date; seconds?: number }
+                                  | string
+                                  | number
+                                  | undefined;
+                                if (!v) return '—';
+                                if (typeof v === 'object' && typeof v.toDate === 'function') {
+                                  return v.toDate().toLocaleDateString();
+                                }
+                                if (typeof v === 'object' && typeof v.seconds === 'number') {
+                                  return new Date(v.seconds * 1000).toLocaleDateString();
+                                }
+                                if (typeof v === 'string' || typeof v === 'number') {
+                                  const d = new Date(v);
+                                  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString();
+                                }
+                                return '—';
+                              })()}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <button
+                                type="button"
+                                disabled={deletingKnownId === rec.id}
+                                onClick={async () => {
+                                  setDeletingKnownId(rec.id);
+                                  try {
+                                    await onDeleteKnownSite(inspectPlatform.id, rec.id);
+                                  } finally {
+                                    setDeletingKnownId(null);
+                                  }
+                                }}
+                                aria-label={`Delete ${rec.domain}`}
+                                className="text-slate-400 hover:text-red-600 disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 inline" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              ) : (
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                        <th className="py-2.5 px-3">Inventory Domain</th>
+                        <th className="py-2.5 px-3">Niche</th>
+                        <th className="py-2.5 px-3 text-right">Base GP</th>
+                        <th className="py-2.5 px-3 text-right">Status on {inspectPlatform.name}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {inventoryCompareRows.map((row) => (
+                        <tr key={row.site.id} className="hover:bg-slate-50/80">
+                          <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                            {row.site.domain}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">{row.site.niche}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800">
+                            {row.site.currency} {row.site.guestPostPrice}
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            {row.alreadyAdded ? (
+                              <span className="font-semibold text-emerald-700">Already Added</span>
+                            ) : (
+                              <span className="font-medium text-amber-700">Not Added Yet</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Platform Modal (Includes Full Access API vs MCP Config inside Platforms & Rules) */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6">
@@ -640,7 +1414,7 @@ export function PlatformsView({
                     type="text"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g. FatJoe, AuthorityBuilders, Custom Portal"
+                    placeholder="e.g. Linkio, FatJoe, AuthorityBuilders"
                     className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
                   />
                 </label>
@@ -653,8 +1427,8 @@ export function PlatformsView({
                   >
                     <option value="extension">Chrome Extension Auto-Fill</option>
                     <option value="csv_extension">Bulk CSV + Chrome Extension</option>
-                    <option value="mcp_readonly_ext">MCP Check + Chrome Extension</option>
-                    <option value="api">Direct REST API</option>
+                    <option value="mcp_readonly_ext">MCP / API Check + Extension</option>
+                    <option value="api">Direct Full Access API</option>
                   </select>
                 </label>
                 <label className="block text-xs font-medium text-slate-700">
@@ -720,6 +1494,197 @@ export function PlatformsView({
                     className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
                   />
                 </label>
+              </div>
+
+              {/* Platform Full Access API vs MCP Access Selector (For EVERY built-in & custom platform) */}
+              <div className="bg-blue-50/60 border border-blue-200 rounded-lg p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-blue-700 shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900">
+                        Platform API &amp; MCP Connection (Full Access API vs MCP Access)
+                      </div>
+                      <p className="text-[11px] text-slate-600">
+                        {currentModalBuiltin === 'linkio'
+                          ? 'Link.io: Select Full Access API for acc_... keys (REST + MCP Read/Write), or MCP Access for pub_... read-only keys.'
+                          : 'Choose whether this platform uses Full Access API, MCP Access, or Chrome Extension only. Keys are stored privately.'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['none', 'Extension Only'],
+                      ['full_api', 'Full Access API'],
+                      ['mcp', 'MCP Access'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setApiAccessChoice(val);
+                        if (val !== 'none' && currentModalBuiltin && !apiEndpointUrl) {
+                          setApiEndpointUrl(defaultEndpointFor(currentModalBuiltin, val));
+                        }
+                      }}
+                      className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors ${
+                        apiAccessChoice === val
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {apiAccessChoice !== 'none' && (
+                  <div className="space-y-3 pt-1">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="block text-xs font-medium text-slate-700 sm:col-span-2">
+                        {currentModalBuiltin === 'linkio'
+                          ? apiAccessChoice === 'full_api'
+                            ? 'Link.io Full Access API Key (acc_...)'
+                            : 'Link.io MCP Key (pub_... or acc_...)'
+                          : apiAccessChoice === 'mcp'
+                            ? 'MCP Access Token / Key'
+                            : 'Full Access API Key'}
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <input
+                            type={showApiKey ? 'text' : 'password'}
+                            value={platformApiKey}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setPlatformApiKey(nextVal);
+                              if (
+                                currentModalBuiltin === 'linkio' &&
+                                nextVal.trim().startsWith('acc_')
+                              ) {
+                                setApiAccessChoice('full_api');
+                              }
+                            }}
+                            placeholder={
+                              currentModalBuiltin === 'linkio'
+                                ? apiAccessChoice === 'full_api'
+                                  ? 'acc_...'
+                                  : 'pub_...'
+                                : currentModalBuiltin === 'growwer'
+                                  ? 'gw_sk_...'
+                                  : 'Paste your private API / MCP key'
+                            }
+                            className="flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowApiKey((v) => !v)}
+                            className="p-2 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-slate-900"
+                            aria-label="Toggle API key visibility"
+                          >
+                            {showApiKey ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleTestApiInModal()}
+                            disabled={
+                              testingApi ||
+                              (!platformApiKey.trim() && !apiEndpointUrl.trim())
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${testingApi ? 'animate-spin' : ''}`}
+                            />
+                            {testingApi ? 'Syncing...' : 'Test & Sync Sites'}
+                          </button>
+                        </div>
+                      </label>
+
+                      {!currentModalBuiltin && (
+                        <>
+                          <label className="block text-xs font-medium text-slate-700">
+                            {apiAccessChoice === 'mcp'
+                              ? 'MCP Server Endpoint URL'
+                              : 'Catalog / Sites GET Endpoint URL'}
+                            <input
+                              type="url"
+                              value={apiEndpointUrl}
+                              onChange={(e) => setApiEndpointUrl(e.target.value)}
+                              placeholder={
+                                apiAccessChoice === 'mcp'
+                                  ? 'https://mcp.platform.com/mcp'
+                                  : 'https://api.platform.com/v1/sites'
+                              }
+                              className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                            />
+                          </label>
+                          <label className="block text-xs font-medium text-slate-700">
+                            Auth Header Format
+                            <select
+                              value={apiAuthScheme}
+                              onChange={(e) =>
+                                setApiAuthScheme(e.target.value as 'bearer' | 'x_api_key')
+                              }
+                              className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs"
+                            >
+                              <option value="bearer">Authorization: Bearer &lt;key&gt;</option>
+                              <option value="x_api_key">Header: X-Api-Key</option>
+                            </select>
+                          </label>
+                        </>
+                      )}
+                    </div>
+
+                    {!currentModalBuiltin && apiAccessChoice === 'full_api' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="block text-xs font-medium text-slate-700">
+                          Order Submit POST URL (Optional)
+                          <input
+                            type="url"
+                            value={apiOrderUrl}
+                            onChange={(e) => setApiOrderUrl(e.target.value)}
+                            placeholder="https://api.platform.com/v1/orders"
+                            className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                          />
+                        </label>
+                        <label className="block text-xs font-medium text-slate-700">
+                          Order Details GET URL (Optional)
+                          <input
+                            type="url"
+                            value={apiDetailsUrl}
+                            onChange={(e) => setApiDetailsUrl(e.target.value)}
+                            placeholder="https://api.platform.com/v1/orders"
+                            className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    {apiTestResult && (
+                      <div
+                        className={`p-2.5 rounded-lg border text-xs flex items-center gap-2 ${
+                          apiTestResult.ok
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-red-50 border-red-200 text-red-700'
+                        }`}
+                      >
+                        {apiTestResult.ok ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <XCircle className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>{apiTestResult.message}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 py-2 border-y border-slate-100">
@@ -1044,7 +2009,7 @@ export function PlatformsView({
                   disabled={saving}
                   className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50"
                 >
-                  {saving ? 'Saving...' : 'Save Platform'}
+                  {saving ? 'Saving...' : 'Save Platform & API'}
                 </button>
               </div>
             </form>

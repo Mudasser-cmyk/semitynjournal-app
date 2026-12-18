@@ -207,6 +207,10 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
         ownerId: data.ownerId || uid,
         growwerApiKey: data.growwerApiKey || '',
         linkioApiKey: data.linkioApiKey || '',
+        linkioAccessMode:
+          data.linkioAccessMode === 'full_api' || data.linkioAccessMode === 'mcp'
+            ? data.linkioAccessMode
+            : undefined,
         collaboratorApiKey: data.collaboratorApiKey || '',
         linkwatcherApiKey: data.linkwatcherApiKey || '',
         customLookupApis: Array.isArray(data.customLookupApis) ? data.customLookupApis : [],
@@ -218,6 +222,7 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
       ownerId: uid,
       growwerApiKey: '',
       linkioApiKey: '',
+      linkioAccessMode: undefined,
       collaboratorApiKey: '',
       linkwatcherApiKey: '',
       customLookupApis: [],
@@ -230,18 +235,28 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
 
 function sanitizeCustomLookupApis(apis?: CustomLookupApiConfig[]): CustomLookupApiConfig[] {
   if (!Array.isArray(apis)) return [];
-  return apis.slice(0, 15).map((a, idx) => ({
-    id: clampStr(a?.id || `mcp_${idx + 1}`, 48) || `mcp_${idx + 1}`,
-    name: clampStr(a?.name || 'Custom Platform', 80) || 'Custom Platform',
-    endpointUrl: clampStr(a?.endpointUrl, 500),
-    orderEndpointUrl: clampStr(a?.orderEndpointUrl || '', 500),
-    detailsEndpointUrl: clampStr(a?.detailsEndpointUrl || '', 500),
-    websiteUrl: clampStr(a?.websiteUrl || '', 500),
-    apiKey: clampStr(a?.apiKey, 256),
-    protocol: a?.protocol === 'rest_get' ? 'rest_get' : 'mcp',
-    authScheme: a?.authScheme === 'x_api_key' ? 'x_api_key' : 'bearer',
-    enabled: a?.enabled !== false,
-  }));
+  return apis.slice(0, 40).map((a, idx) => {
+    const cleanPlatformId = clampStr(a?.platformId || '', 128);
+    const entry: CustomLookupApiConfig = {
+      id: clampStr(a?.id || `mcp_${idx + 1}`, 48) || `mcp_${idx + 1}`,
+      name: clampStr(a?.name || 'Custom Platform', 80) || 'Custom Platform',
+      endpointUrl: clampStr(a?.endpointUrl, 500),
+      orderEndpointUrl: clampStr(a?.orderEndpointUrl || '', 500),
+      detailsEndpointUrl: clampStr(a?.detailsEndpointUrl || '', 500),
+      websiteUrl: clampStr(a?.websiteUrl || '', 500),
+      apiKey: clampStr(a?.apiKey, 256),
+      protocol:
+        a?.protocol === 'full_api'
+          ? 'full_api'
+          : a?.protocol === 'rest_get'
+            ? 'rest_get'
+            : 'mcp',
+      authScheme: a?.authScheme === 'x_api_key' ? 'x_api_key' : 'bearer',
+      enabled: a?.enabled !== false,
+    };
+    if (cleanPlatformId) entry.platformId = cleanPlatformId;
+    return entry;
+  });
 }
 
 function sanitizeGeminiApiKeys(keys?: GeminiApiKeyConfig[]): GeminiApiKeyConfig[] {
@@ -263,6 +278,7 @@ export async function savePrivateSecrets(
   secrets: {
     growwerApiKey: string;
     linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -271,11 +287,17 @@ export async function savePrivateSecrets(
 ): Promise<void> {
   const path = `users/${uid}/private/secrets`;
   const ref = doc(db, 'users', uid, 'private', 'secrets');
+  const resolvedLinkioMode: 'full_api' | 'mcp' =
+    secrets.linkioAccessMode === 'full_api' ||
+    (!secrets.linkioAccessMode && clampStr(secrets.linkioApiKey, 256).startsWith('acc_'))
+      ? 'full_api'
+      : 'mcp';
   try {
     await setDoc(ref, {
       ownerId: uid,
       growwerApiKey: clampStr(secrets.growwerApiKey, 256),
       linkioApiKey: clampStr(secrets.linkioApiKey, 256),
+      linkioAccessMode: resolvedLinkioMode,
       collaboratorApiKey: clampStr(secrets.collaboratorApiKey, 256),
       linkwatcherApiKey: clampStr(secrets.linkwatcherApiKey ?? '', 256),
       customLookupApis: sanitizeCustomLookupApis(secrets.customLookupApis),
@@ -380,10 +402,30 @@ export async function bulkImportSites(
 ): Promise<number> {
   const path = `users/${uid}/sites`;
   try {
+    // Deduplicate incoming drafts by normalized domain so a single CSV import never writes duplicates
+    const dedupMap = new Map<string, Partial<PublisherSite>>();
+    for (const s of drafts) {
+      const normDomain = clampStr(normalizeDomain(s.domain || s.url || ''), 200);
+      if (normDomain.length < 3) continue;
+      const prev = dedupMap.get(normDomain);
+      dedupMap.set(
+        normDomain,
+        prev
+          ? {
+              ...prev,
+              ...s,
+              id: s.id || prev.id,
+              domain: normDomain,
+            }
+          : { ...s, domain: normDomain }
+      );
+    }
+    const cleanDrafts = Array.from(dedupMap.values());
+
     let added = 0;
     const chunkSize = 100;
-    for (let i = 0; i < drafts.length; i += chunkSize) {
-      const slice = drafts.slice(i, i + chunkSize);
+    for (let i = 0; i < cleanDrafts.length; i += chunkSize) {
+      const slice = cleanDrafts.slice(i, i + chunkSize);
       const batch = writeBatch(db);
       let chunkCount = 0;
       for (const s of slice) {
@@ -457,6 +499,29 @@ export async function removeSite(uid: string, siteId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'users', uid, 'sites', siteId));
     trackFirestoreUsage('delete', 1, 'sites');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function removeSitesBatch(uid: string, siteIds: string[]): Promise<number> {
+  const path = `users/${uid}/sites`;
+  const cleanIds = Array.from(new Set(siteIds.filter((id) => typeof id === 'string' && id.length > 0)));
+  if (cleanIds.length === 0) return 0;
+  try {
+    let deleted = 0;
+    const chunkSize = 250;
+    for (let i = 0; i < cleanIds.length; i += chunkSize) {
+      const slice = cleanIds.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const sid of slice) {
+        batch.delete(doc(db, 'users', uid, 'sites', sid));
+      }
+      await batch.commit();
+      trackFirestoreUsage('delete', slice.length, 'sites');
+      deleted += slice.length;
+    }
+    return deleted;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -583,7 +648,8 @@ export async function recordKnownPlatformDomains(
   uid: string,
   platformId: string,
   domains: string[],
-  source: PlatformKnownSite['source']
+  source: PlatformKnownSite['source'],
+  priceByDomain?: Record<string, number>
 ): Promise<number> {
   const path = `users/${uid}/platformSites`;
   const cleanDomains = Array.from(
@@ -597,11 +663,13 @@ export async function recordKnownPlatformDomains(
     for (const domain of cleanDomains) {
       const safeDomId = domain.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
       const docId = `${platformId}_${safeDomId}`.slice(0, 128);
+      const rawPrice = priceByDomain?.[domain];
+      const listedPrice = Number.isFinite(Number(rawPrice)) && Number(rawPrice) > 0 ? Number(rawPrice) : 0;
       batch.set(doc(db, 'users', uid, 'platformSites', docId), {
         ownerId: uid,
         platformId,
         domain: clampStr(domain, 200),
-        listedPrice: 0,
+        listedPrice,
         source,
         lastCheckedAt: serverTimestamp(),
       });
@@ -618,6 +686,88 @@ export async function recordKnownPlatformDomains(
     return allForPlatform.length;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeKnownPlatformSite(
+  uid: string,
+  platformId: string,
+  recordId: string
+): Promise<number> {
+  const path = `users/${uid}/platformSites/${recordId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'platformSites', recordId));
+    trackFirestoreUsage('delete', 1, 'platforms');
+    const remaining = await fetchKnownPlatformSites(uid, platformId);
+    await updateDoc(doc(db, 'users', uid, 'platforms', platformId), {
+      knownExistingDomainsCount: remaining.length,
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'platforms');
+    return remaining.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deduplicateKnownPlatformSites(
+  uid: string,
+  platformId: string
+): Promise<{ removedCount: number; remainingCount: number }> {
+  const path = `users/${uid}/platformSites`;
+  try {
+    const rows = await fetchKnownPlatformSites(uid, platformId);
+    const byNorm = new Map<string, PlatformKnownSite[]>();
+    for (const r of rows) {
+      const norm = normalizeDomain(r.domain);
+      if (!norm) continue;
+      const list = byNorm.get(norm) || [];
+      list.push(r);
+      byNorm.set(norm, list);
+    }
+
+    const toDeleteIds: string[] = [];
+    for (const [norm, group] of byNorm.entries()) {
+      if (group.length <= 1) continue;
+      const safeDomId = norm.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+      const canonicalId = `${platformId}_${safeDomId}`.slice(0, 128);
+      // Keep canonical doc or record with non-zero price / newest timestamp
+      const sorted = [...group].sort((a, b) => {
+        if (a.id === canonicalId && b.id !== canonicalId) return -1;
+        if (b.id === canonicalId && a.id !== canonicalId) return 1;
+        const priceDiff = (b.listedPrice || 0) - (a.listedPrice || 0);
+        if (priceDiff !== 0) return priceDiff;
+        const ta = (a.lastCheckedAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.lastCheckedAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        return tb - ta;
+      });
+      for (let i = 1; i < sorted.length; i++) {
+        toDeleteIds.push(sorted[i].id);
+      }
+    }
+
+    if (toDeleteIds.length > 0) {
+      for (let offset = 0; offset < toDeleteIds.length; offset += 250) {
+        const slice = toDeleteIds.slice(offset, offset + 250);
+        const batch = writeBatch(db);
+        for (const id of slice) {
+          batch.delete(doc(db, 'users', uid, 'platformSites', id));
+        }
+        await batch.commit();
+        trackFirestoreUsage('delete', slice.length, 'platforms');
+      }
+    }
+
+    const remainingCount = rows.length - toDeleteIds.length;
+    await updateDoc(doc(db, 'users', uid, 'platforms', platformId), {
+      knownExistingDomainsCount: Math.max(0, remainingCount),
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'platforms');
+
+    return { removedCount: toDeleteIds.length, remainingCount: Math.max(0, remainingCount) };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

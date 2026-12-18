@@ -16,6 +16,7 @@ interface ExtensionHubViewProps {
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: UserIntegrationSecrets['customLookupApis'];
+    geminiApiKeys?: UserIntegrationSecrets['geminiApiKeys'];
   }) => Promise<void>;
 }
 
@@ -69,6 +70,7 @@ export function ExtensionHubView({
         collaboratorApiKey: collabKey,
         linkwatcherApiKey: secrets.linkwatcherApiKey || '',
         customLookupApis: secrets.customLookupApis || [],
+        geminiApiKeys: secrets.geminiApiKeys || [],
       });
       setSavedNotice('API keys saved securely in your private workspace.');
     } finally {
@@ -83,7 +85,7 @@ export function ExtensionHubView({
         <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Multi-Browser Chrome Extension (v2.4)
+              Multi-Browser Chrome Extension (v2.7)
             </h2>
             <p className="text-xs text-slate-500 mt-1 max-w-lg">
               Workspace: <span className="font-medium text-slate-700">{workspaceName}</span>. Install this ZIP in Chrome, Edge, Brave, Opera, or AdsPower/Dolphin Anty to run 1-by-1 multi-platform queues automatically in the background.

@@ -11,6 +11,7 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  Activity,
   Download,
   Globe,
   Layers,
@@ -21,7 +22,8 @@ import {
   ScanSearch,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApiQuotasView } from './components/ApiQuotasView';
 import { CampaignsView } from './components/CampaignsView';
 import { CheckPlatformView } from './components/CheckPlatformView';
 import { ExtensionHubView } from './components/ExtensionHubView';
@@ -49,19 +51,28 @@ import {
   upsertSite,
 } from './services/firestoreService';
 import type {
+  AutomationStep,
   CampaignQueueItem,
   CampaignRun,
   CustomLookupApiConfig,
+  GeminiApiKeyConfig,
   OfferingType,
   PlatformConfig,
   PlatformKnownSite,
+  PlatformSelectors,
   PublisherSite,
   QueueItemStatus,
   UserIntegrationSecrets,
   UserProfile,
 } from './types';
 
-type NavSection = 'inventory' | 'check' | 'platforms' | 'campaigns' | 'extension';
+type NavSection =
+  | 'inventory'
+  | 'check'
+  | 'platforms'
+  | 'campaigns'
+  | 'api'
+  | 'extension';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -80,6 +91,7 @@ export default function App() {
     collaboratorApiKey: '',
     linkwatcherApiKey: '',
     customLookupApis: [],
+    geminiApiKeys: [],
   });
   const [sites, setSites] = useState<PublisherSite[]>([]);
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
@@ -88,6 +100,8 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(false);
   const [downloadingExt, setDownloadingExt] = useState(false);
   const [downloadError, setDownloadError] = useState('');
+  const [recordedNotice, setRecordedNotice] = useState('');
+  const syncingRecordedRef = useRef(false);
 
   const loadWorkspaceData = useCallback(async (uid: string, displayName: string) => {
     setLoadingData(true);
@@ -129,6 +143,166 @@ export default function App() {
     });
     return unsub;
   }, [loadWorkspaceData]);
+
+  const syncRecordedFlows = useCallback(async (): Promise<number> => {
+    const token = profile?.syncToken;
+    if (!user || !token || syncingRecordedRef.current) return 0;
+    syncingRecordedRef.current = true;
+    try {
+      const resp = await fetch(
+        `/api/extension/recorded-steps?token=${encodeURIComponent(token)}&ack=1`
+      );
+      if (!resp.ok) return 0;
+      const payload = (await resp.json()) as {
+        recordedFlows?: Array<{
+          platformId?: string;
+          platformName?: string;
+          host?: string;
+          addSiteUrl?: string;
+          automationSteps?: AutomationStep[];
+          selectors?: Partial<PlatformSelectors>;
+        }>;
+      };
+      const flows = Array.isArray(payload.recordedFlows) ? payload.recordedFlows : [];
+      if (flows.length === 0) return 0;
+
+      let currentPlatforms = await fetchPlatforms(user.uid);
+      const normHost = (h?: string) => (h || '').toLowerCase().replace(/^www\./, '').trim();
+      const hostFromUrl = (u?: string) => {
+        try {
+          return u ? normHost(new URL(u).hostname) : '';
+        } catch {
+          return '';
+        }
+      };
+
+      const savedNames: string[] = [];
+      for (const flow of flows) {
+        const flowSteps = Array.isArray(flow.automationSteps) ? flow.automationSteps.slice(0, 20) : [];
+        if (flowSteps.length === 0) continue;
+
+        const flowHost = normHost(flow.host) || hostFromUrl(flow.addSiteUrl);
+        const existing = currentPlatforms.find((p) => {
+          if (flow.platformId && (p.id === flow.platformId || p.slug === flow.platformId)) return true;
+          if (!flowHost) return false;
+          const addH = hostFromUrl(p.addSiteUrl);
+          const myH = hostFromUrl(p.mySitesUrl);
+          return (
+            (addH && (flowHost === addH || flowHost.endsWith(`.${addH}`) || addH.endsWith(`.${flowHost}`))) ||
+            (myH && (flowHost === myH || flowHost.endsWith(`.${myH}`) || myH.endsWith(`.${flowHost}`)))
+          );
+        });
+
+        const mergedSelectors: PlatformSelectors = {
+          urlInput: flow.selectors?.urlInput || existing?.selectors?.urlInput || '',
+          gpPriceInput: flow.selectors?.gpPriceInput || existing?.selectors?.gpPriceInput || '',
+          liPriceInput: flow.selectors?.liPriceInput || existing?.selectors?.liPriceInput || '',
+          nicheInput: flow.selectors?.nicheInput || existing?.selectors?.nicheInput || '',
+          languageInput: flow.selectors?.languageInput || existing?.selectors?.languageInput || '',
+          notesInput: flow.selectors?.notesInput || existing?.selectors?.notesInput || '',
+          submitButton: flow.selectors?.submitButton || existing?.selectors?.submitButton || '',
+          existingDomainRow:
+            flow.selectors?.existingDomainRow || existing?.selectors?.existingDomainRow || '',
+        };
+
+        if (existing) {
+          await savePlatform(
+            user.uid,
+            {
+              slug: existing.slug,
+              name: existing.name,
+              mode: existing.mode,
+              duplicatePolicy: existing.duplicatePolicy,
+              priceMarkupPercent: existing.priceMarkupPercent,
+              priceFlatMarkup: existing.priceFlatMarkup,
+              addSiteUrl: existing.addSiteUrl || flow.addSiteUrl || '',
+              mySitesUrl: existing.mySitesUrl,
+              browserProfile: existing.browserProfile,
+              autoSaveEnabled: existing.autoSaveEnabled,
+              delaySeconds: existing.delaySeconds,
+              selectors: mergedSelectors,
+              setupNotes:
+                existing.setupNotes ||
+                `Recorded via 1-Click Extension Recorder (${flowSteps.length} steps)`,
+              automationSteps: flowSteps,
+            },
+            existing.id
+          );
+          savedNames.push(`${existing.name} (${flowSteps.length} steps)`);
+        } else {
+          const baseName = (flow.platformName || flowHost || 'Recorded Platform').slice(0, 100);
+          const cleanSlug =
+            (flowHost || baseName)
+              .toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, '_')
+              .replace(/^_+|_+$/g, '')
+              .slice(0, 64) || 'recorded_platform';
+          await savePlatform(user.uid, {
+            slug: cleanSlug,
+            name: baseName,
+            mode: 'extension',
+            duplicatePolicy: 'skip_existing',
+            priceMarkupPercent: 15,
+            priceFlatMarkup: 0,
+            addSiteUrl: flow.addSiteUrl || (flowHost ? `https://${flowHost}` : ''),
+            mySitesUrl: '',
+            browserProfile: 'Chrome Profile 1',
+            autoSaveEnabled: true,
+            delaySeconds: 4,
+            selectors: mergedSelectors,
+            setupNotes: `Recorded via 1-Click Extension Recorder (${flowSteps.length} steps)`,
+            automationSteps: flowSteps,
+          });
+          savedNames.push(`${baseName} (${flowSteps.length} steps)`);
+        }
+        currentPlatforms = await fetchPlatforms(user.uid);
+      }
+
+      setPlatforms(currentPlatforms);
+      if (savedNames.length > 0) {
+        setRecordedNotice(`Synced recorded steps to: ${savedNames.join(', ')}`);
+      }
+      return savedNames.length;
+    } catch {
+      return 0;
+    } finally {
+      syncingRecordedRef.current = false;
+    }
+  }, [profile?.syncToken, user]);
+
+  useEffect(() => {
+    if (!user || !profile?.syncToken) return;
+    void syncRecordedFlows();
+    const onFocus = () => {
+      void syncRecordedFlows();
+    };
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(() => {
+      void syncRecordedFlows();
+    }, 6000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [user, profile?.syncToken, syncRecordedFlows]);
+
+  useEffect(() => {
+    const token = profile?.syncToken;
+    if (!token) return;
+    fetch('/api/quotas/sync-keys', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sync-token': token,
+      },
+      body: JSON.stringify({
+        syncToken: token,
+        geminiKeys: secrets.geminiApiKeys || [],
+      }),
+    }).catch(() => {
+      // Non-fatal background sync
+    });
+  }, [profile?.syncToken, secrets.geminiApiKeys]);
 
   async function handleGoogleSignIn() {
     setSigningIn(true);
@@ -249,9 +423,13 @@ export default function App() {
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
+    geminiApiKeys?: GeminiApiKeyConfig[];
   }) {
     if (!user) return;
-    await savePrivateSecrets(user.uid, next);
+    await savePrivateSecrets(user.uid, {
+      ...next,
+      geminiApiKeys: next.geminiApiKeys ?? secrets.geminiApiKeys ?? [],
+    });
     setSecrets(await getPrivateSecrets(user.uid));
   }
 
@@ -313,6 +491,7 @@ export default function App() {
     { id: 'check', label: 'Check From Platform', icon: ScanSearch },
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
+    { id: 'api', label: 'API & Quotas', icon: Activity },
     { id: 'extension', label: 'Extension & Keys', icon: Puzzle },
   ];
 
@@ -321,6 +500,7 @@ export default function App() {
     check: 'Check From Platform',
     platforms: 'Platforms & Duplicate Rules',
     campaigns: 'Campaign Runner',
+    api: 'API & Daily Quotas',
     extension: 'Multi-Browser Extension & Keys',
   };
 
@@ -530,6 +710,7 @@ export default function App() {
           {section === 'inventory' && (
             <InventoryView
               uid={user.uid}
+              syncToken={syncToken}
               sites={sites}
               loading={loadingData}
               linkedSheetUrl={profile?.linkedSheetUrl}
@@ -555,6 +736,10 @@ export default function App() {
               platforms={platforms}
               sites={sites}
               secrets={secrets}
+              syncToken={syncToken}
+              recordedNotice={recordedNotice}
+              onClearRecordedNotice={() => setRecordedNotice('')}
+              onPullRecordedSteps={syncRecordedFlows}
               onSavePlatform={handleSavePlatform}
               onDeletePlatform={handleDeletePlatform}
               onRecordKnownDomains={handleRecordKnownDomains}
@@ -573,6 +758,14 @@ export default function App() {
               onLoadCampaignItems={handleLoadCampaignItems}
               onApplyItemUpdates={handleApplyItemUpdates}
               onRecordKnownDomains={handleRecordKnownDomains}
+            />
+          )}
+
+          {section === 'api' && (
+            <ApiQuotasView
+              syncToken={syncToken}
+              secrets={secrets}
+              onSaveSecrets={handleSaveSecrets}
             />
           )}
 

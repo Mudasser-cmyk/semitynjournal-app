@@ -30,6 +30,7 @@ interface CheckPlatformViewProps {
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
+    geminiApiKeys?: UserIntegrationSecrets['geminiApiKeys'];
   }) => Promise<void>;
   onSaveSite: (
     draft: Omit<PublisherSite, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
@@ -194,6 +195,7 @@ export function CheckPlatformView({
         growwerApiKey: growwerKey.trim(),
         linkwatcherApiKey: linkwatcherKey.trim(),
         customLookupApis: customApis,
+        geminiApiKeys: secrets.geminiApiKeys || [],
       });
       setConfigNotice('Read API & MCP credentials saved privately.');
     } finally {

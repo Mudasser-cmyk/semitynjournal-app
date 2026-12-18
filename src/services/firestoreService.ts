@@ -18,6 +18,7 @@ import type {
   CampaignQueueItem,
   CampaignRun,
   CustomLookupApiConfig,
+  GeminiApiKeyConfig,
   PlatformConfig,
   PlatformKnownSite,
   PlatformSelectors,
@@ -26,6 +27,7 @@ import type {
   UserIntegrationSecrets,
   UserProfile,
 } from '../types';
+import { trackFirestoreUsage } from './firestoreTracker';
 
 function clampStr(val: unknown, maxLen: number): string {
   return String(val ?? '').trim().slice(0, maxLen);
@@ -100,11 +102,13 @@ export async function ensureUserWorkspace(
   const userRef = doc(db, 'users', uid);
   try {
     const snap = await getDoc(userRef);
+    trackFirestoreUsage('read', 1, 'other');
     if (snap.exists()) {
       const existing = snap.data() as UserProfile;
       if (!existing.syncToken || !existing.syncToken.startsWith('sj_')) {
         const token = generateSyncToken();
         await updateDoc(userRef, { syncToken: token, updatedAt: serverTimestamp() });
+        trackFirestoreUsage('write', 1, 'other');
         return { ...existing, syncToken: token };
       }
       return existing;
@@ -118,6 +122,7 @@ export async function ensureUserWorkspace(
       updatedAt: serverTimestamp(),
     };
     await setDoc(userRef, profile);
+    trackFirestoreUsage('write', 1, 'other');
 
     // Seed built-in platform presets once on first workspace creation
     const batch = writeBatch(db);
@@ -144,6 +149,7 @@ export async function ensureUserWorkspace(
       });
     }
     await batch.commit();
+    trackFirestoreUsage('write', BUILTIN_PLATFORM_PRESETS.length, 'platforms');
 
     return {
       uid,
@@ -163,6 +169,7 @@ export async function regenerateSyncToken(uid: string): Promise<string> {
       syncToken: newToken,
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'other');
     return newToken;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -181,6 +188,7 @@ export async function saveLinkedSheetConfig(
       linkedSheetName: clampStr(linkedSheetName || 'Master Google Sheet', 120),
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'other');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -190,6 +198,7 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
   const path = `users/${uid}/private/secrets`;
   try {
     const snap = await getDoc(doc(db, 'users', uid, 'private', 'secrets'));
+    trackFirestoreUsage('read', 1, 'other');
     if (snap.exists()) {
       const data = snap.data() as UserIntegrationSecrets;
       return {
@@ -199,6 +208,7 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
         collaboratorApiKey: data.collaboratorApiKey || '',
         linkwatcherApiKey: data.linkwatcherApiKey || '',
         customLookupApis: Array.isArray(data.customLookupApis) ? data.customLookupApis : [],
+        geminiApiKeys: Array.isArray(data.geminiApiKeys) ? data.geminiApiKeys : [],
         updatedAt: data.updatedAt,
       };
     }
@@ -209,6 +219,7 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
       collaboratorApiKey: '',
       linkwatcherApiKey: '',
       customLookupApis: [],
+      geminiApiKeys: [],
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -228,6 +239,20 @@ function sanitizeCustomLookupApis(apis?: CustomLookupApiConfig[]): CustomLookupA
   }));
 }
 
+function sanitizeGeminiApiKeys(keys?: GeminiApiKeyConfig[]): GeminiApiKeyConfig[] {
+  if (!Array.isArray(keys)) return [];
+  return keys
+    .slice(0, 10)
+    .map((k, idx) => ({
+      id: clampStr(k?.id || `gem_${idx + 1}`, 48) || `gem_${idx + 1}`,
+      label: clampStr(k?.label || `Gemini Key #${idx + 1}`, 60) || `Gemini Key #${idx + 1}`,
+      apiKey: clampStr(k?.apiKey, 256),
+      dailyLimit: clampNum(k?.dailyLimit ?? 1500, 1, 1000000),
+      enabled: k?.enabled !== false,
+    }))
+    .filter((k) => k.apiKey.length >= 8);
+}
+
 export async function savePrivateSecrets(
   uid: string,
   secrets: {
@@ -236,6 +261,7 @@ export async function savePrivateSecrets(
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
+    geminiApiKeys?: GeminiApiKeyConfig[];
   }
 ): Promise<void> {
   const path = `users/${uid}/private/secrets`;
@@ -248,8 +274,10 @@ export async function savePrivateSecrets(
       collaboratorApiKey: clampStr(secrets.collaboratorApiKey, 256),
       linkwatcherApiKey: clampStr(secrets.linkwatcherApiKey ?? '', 256),
       customLookupApis: sanitizeCustomLookupApis(secrets.customLookupApis),
+      geminiApiKeys: sanitizeGeminiApiKeys(secrets.geminiApiKeys),
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'other');
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -264,6 +292,7 @@ export async function fetchSites(uid: string): Promise<PublisherSite[]> {
       limit(1000)
     );
     const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'sites');
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<PublisherSite, 'id'>) }))
       .sort((a, b) => a.domain.localeCompare(b.domain));
@@ -333,6 +362,7 @@ export async function upsertSite(
         updatedAt: serverTimestamp(),
       });
     }
+    trackFirestoreUsage('write', 1, 'sites');
     return id;
   } catch (error) {
     handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
@@ -350,6 +380,7 @@ export async function bulkImportSites(
     for (let i = 0; i < drafts.length; i += chunkSize) {
       const slice = drafts.slice(i, i + chunkSize);
       const batch = writeBatch(db);
+      let chunkCount = 0;
       for (const s of slice) {
         const normDomain = clampStr(normalizeDomain(s.domain || s.url || ''), 200);
         if (normDomain.length < 3) continue;
@@ -403,8 +434,12 @@ export async function bulkImportSites(
           });
         }
         added++;
+        chunkCount++;
       }
-      await batch.commit();
+      if (chunkCount > 0) {
+        await batch.commit();
+        trackFirestoreUsage('write', chunkCount, 'sites');
+      }
     }
     return added;
   } catch (error) {
@@ -416,6 +451,7 @@ export async function removeSite(uid: string, siteId: string): Promise<void> {
   const path = `users/${uid}/sites/${siteId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'sites', siteId));
+    trackFirestoreUsage('delete', 1, 'sites');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -430,6 +466,7 @@ export async function fetchPlatforms(uid: string): Promise<PlatformConfig[]> {
       limit(100)
     );
     const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'platforms');
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformConfig, 'id'>) }))
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -497,6 +534,7 @@ export async function savePlatform(
         updatedAt: serverTimestamp(),
       });
     }
+    trackFirestoreUsage('write', 1, 'platforms');
     return id;
   } catch (error) {
     handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
@@ -507,6 +545,7 @@ export async function removePlatform(uid: string, platformId: string): Promise<v
   const path = `users/${uid}/platforms/${platformId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'platforms', platformId));
+    trackFirestoreUsage('delete', 1, 'platforms');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -524,6 +563,7 @@ export async function fetchKnownPlatformSites(
       limit(500)
     );
     const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'platforms');
     const rows = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<PlatformKnownSite, 'id'>),
@@ -562,12 +602,14 @@ export async function recordKnownPlatformDomains(
       });
     }
     await batch.commit();
+    trackFirestoreUsage('write', cleanDomains.length, 'platforms');
 
     const allForPlatform = await fetchKnownPlatformSites(uid, platformId);
     await updateDoc(doc(db, 'users', uid, 'platforms', platformId), {
       knownExistingDomainsCount: allForPlatform.length,
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'platforms');
     return allForPlatform.length;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -583,6 +625,7 @@ export async function fetchCampaigns(uid: string): Promise<CampaignRun[]> {
       limit(40)
     );
     const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'campaigns');
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<CampaignRun, 'id'>) }))
       .sort((a, b) => {
@@ -607,6 +650,7 @@ export async function fetchCampaignItems(
       limit(1000)
     );
     const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'campaigns');
     return snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<CampaignQueueItem, 'id'>),
@@ -663,6 +707,7 @@ export async function createCampaignWithItems(
 
   try {
     await setDoc(doc(db, 'users', uid, 'campaigns', campaignId), campaignDoc);
+    trackFirestoreUsage('write', 1, 'campaigns');
 
     const createdItems: CampaignQueueItem[] = [];
     const itemsToSave = params.items.slice(0, 1000);
@@ -690,6 +735,7 @@ export async function createCampaignWithItems(
         createdItems.push({ id: itemId, ...payload });
       }
       await batch.commit();
+      trackFirestoreUsage('write', slice.length, 'campaigns');
     }
 
     return {
@@ -710,6 +756,7 @@ export async function updateCampaignItemAndTotals(
   try {
     const currentItems = await fetchCampaignItems(uid, campaignId);
     const campSnap = await getDoc(doc(db, 'users', uid, 'campaigns', campaignId));
+    trackFirestoreUsage('read', 1, 'campaigns');
     if (!campSnap.exists()) return;
     const campData = campSnap.data() as CampaignRun;
     if (campData.status === 'completed') return;
@@ -741,6 +788,7 @@ export async function updateCampaignItemAndTotals(
         });
       }
       await batch.commit();
+      trackFirestoreUsage('write', slice.length, 'campaigns');
     }
 
     let addedCount = 0;
@@ -766,6 +814,7 @@ export async function updateCampaignItemAndTotals(
       failedCount,
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'campaigns');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -782,6 +831,7 @@ export async function markCampaignStatus(
       status,
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'campaigns');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

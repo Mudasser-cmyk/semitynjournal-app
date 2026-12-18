@@ -20,6 +20,10 @@ interface PlatformsViewProps {
   platforms: PlatformConfig[];
   sites: PublisherSite[];
   secrets: UserIntegrationSecrets;
+  syncToken?: string;
+  recordedNotice?: string;
+  onClearRecordedNotice?: () => void;
+  onPullRecordedSteps?: () => Promise<number>;
   onSavePlatform: (
     draft: Omit<
       PlatformConfig,
@@ -50,6 +54,10 @@ export function PlatformsView({
   platforms,
   sites,
   secrets,
+  syncToken,
+  recordedNotice,
+  onClearRecordedNotice,
+  onPullRecordedSteps,
   onSavePlatform,
   onDeletePlatform,
   onRecordKnownDomains,
@@ -89,6 +97,20 @@ export function PlatformsView({
   const [mappingAi, setMappingAi] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [pullingRecorded, setPullingRecorded] = useState(false);
+
+  async function handleManualPullRecorded() {
+    if (!onPullRecordedSteps || pullingRecorded) return;
+    setPullingRecorded(true);
+    try {
+      const count = await onPullRecordedSteps();
+      if (count === 0) {
+        setSyncMessage('No new recorded extension steps waiting right now. Use "Record Steps (Add 1 Site)" in the extension first.');
+      }
+    } finally {
+      setPullingRecorded(false);
+    }
+  }
 
   function openNewPlatform() {
     setEditingId(undefined);
@@ -278,7 +300,10 @@ export function PlatformsView({
       const combinedNotes = buildCombinedSetupNotes();
       const resp = await fetch('/api/ai/setup-platform', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(syncToken ? { 'x-sync-token': syncToken } : {}),
+        },
         body: JSON.stringify({
           platformName: name || 'Custom Platform',
           addSiteUrl,
@@ -417,6 +442,17 @@ export function PlatformsView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onPullRecordedSteps && (
+            <button
+              type="button"
+              onClick={handleManualPullRecorded}
+              disabled={pullingRecorded}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${pullingRecorded ? 'animate-spin' : ''}`} />
+              {pullingRecorded ? 'Checking Recorder...' : 'Pull Recorded Steps'}
+            </button>
+          )}
           {!platforms.some((p) => p.slug === 'linkwatcher') && (
             <button
               type="button"
@@ -437,6 +473,21 @@ export function PlatformsView({
           </button>
         </div>
       </div>
+
+      {recordedNotice && (
+        <div className="px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex items-center justify-between">
+          <span>{recordedNotice}</span>
+          {onClearRecordedNotice && (
+            <button
+              type="button"
+              onClick={onClearRecordedNotice}
+              className="text-emerald-700 hover:text-emerald-900"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      )}
 
       {syncMessage && (
         <div className="px-4 py-3 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 flex items-center justify-between">

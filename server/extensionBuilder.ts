@@ -14,9 +14,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.5.0',
+    version: '2.7.0',
     description:
-      'Multi-platform 1-by-1 publisher auto-uploader with multi-page wizard resume, searchable dropdowns, AI category matching, and background step runner.',
+      'Multi-platform 1-by-1 publisher auto-uploader with seamless multi-page 1-click step recorder, SPA wizard resume, searchable dropdowns, and AI category matching.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
@@ -101,6 +101,17 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
         <button id="startLoopBtn" class="btn btn-accent">Start Auto</button>
         <button id="markDoneBtn" class="btn btn-secondary" title="Mark top pending site as Added after manual review">Mark Added</button>
         <button id="stopLoopBtn" class="btn btn-danger" disabled>Stop</button>
+      </div>
+
+      <div class="recorder-box" id="recorderBox">
+        <div class="recorder-head">
+          <span class="recorder-title">1-Site Step Recorder</span>
+          <span class="recorder-status" id="recorderStatus">Idle</span>
+        </div>
+        <div class="recorder-actions">
+          <button id="recordStartBtn" class="btn btn-record">Record Steps (Add 1 Site)</button>
+          <button id="recordStopBtn" class="btn btn-save-rec" disabled>Stop &amp; Save Steps</button>
+        </div>
       </div>
 
       <div class="queue-header">Next Up in Queue</div>
@@ -254,7 +265,26 @@ body {
   border-radius: 6px;
   font-size: 12px;
 }
-.action-bar { display: flex; gap: 6px; margin-bottom: 10px; }
+.action-bar { display: flex; gap: 6px; margin-bottom: 8px; }
+.recorder-box {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 9px;
+  margin-bottom: 10px;
+}
+.recorder-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.recorder-title { font-size: 11px; font-weight: 700; color: #0f172a; }
+.recorder-status { font-size: 11px; font-weight: 600; color: #64748b; }
+.recorder-status.recording { color: #dc2626; }
+.recorder-actions { display: flex; gap: 6px; }
+.btn-record { background: #fff1f2; color: #be123c; border-color: #fecdd3; }
+.btn-save-rec { background: #15803d; color: #ffffff; border-color: #15803d; }
 .queue-header { font-size: 11px; font-weight: 700; color: #475569; margin-bottom: 4px; }
 .queue-list {
   max-height: 140px;
@@ -777,7 +807,182 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'START_RECORDING') {
+    (async () => {
+      const tabId = msg.tabId;
+      const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjActivePlatformId', 'sjPlatform']);
+      const activePid = msg.platformId || stored.sjActivePlatformId || '';
+      const slice = (stored.sjQueuesByPlatform || {})[activePid];
+      const platObj = slice?.platform || stored.sjPlatform || {};
+      let tabHost = '';
+      let tabUrl = '';
+      try {
+        const t = await chrome.tabs.get(tabId);
+        tabUrl = t?.url || '';
+        tabHost = tabUrl.startsWith('http') ? new URL(tabUrl).hostname.replace(/^www\\./, '') : '';
+      } catch {}
+
+      const recState = {
+        active: true,
+        tabId,
+        platformId: activePid || tabHost || 'custom',
+        platformName: platObj?.name || tabHost || 'Custom Platform',
+        host: tabHost,
+        addSiteUrl: tabUrl || platObj?.addSiteUrl || '',
+        steps: [],
+        selectors: {
+          urlInput: '',
+          gpPriceInput: '',
+          liPriceInput: '',
+          nicheInput: '',
+          languageInput: '',
+          notesInput: '',
+          submitButton: '',
+          existingDomainRow: ''
+        },
+        startedAt: Date.now()
+      };
+      await chrome.storage.local.set({ sjRecorder: recState });
+      await sendMessageToTabSafe(tabId, { type: 'SET_RECORDER_STATE', active: true, stepCount: 0 }).catch(() => {});
+      sendResponse({ ok: true, recState });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'RECORDER_STEP_CAPTURED') {
+    (async () => {
+      const stored = await chrome.storage.local.get(['sjRecorder']);
+      const rec = stored.sjRecorder;
+      if (!rec || !rec.active) {
+        sendResponse({ ok: false });
+        return;
+      }
+      const incoming = msg.step || {};
+      const selKey = msg.selectorKey || '';
+      const selVal = String(msg.selectorVal || '').slice(0, 300);
+      if (selKey && selVal && rec.selectors && selKey in rec.selectors) {
+        rec.selectors[selKey] = selVal;
+      }
+
+      const steps = Array.isArray(rec.steps) ? [...rec.steps] : [];
+      const prev = steps[steps.length - 1];
+      const nextStep = {
+        id: 'rec_' + Date.now() + '_' + (steps.length + 1),
+        action: String(incoming.action || 'click_button'),
+        labelOrSelector: String(incoming.labelOrSelector || '').slice(0, 300),
+        valueHint: String(incoming.valueHint || '').slice(0, 120),
+        waitMs: Number(incoming.waitMs) || 350
+      };
+
+      if (
+        prev &&
+        prev.action === nextStep.action &&
+        prev.labelOrSelector === nextStep.labelOrSelector
+      ) {
+        steps[steps.length - 1] = { ...prev, valueHint: nextStep.valueHint };
+      } else if (steps.length < 20) {
+        steps.push(nextStep);
+      }
+
+      rec.steps = steps;
+      await chrome.storage.local.set({ sjRecorder: rec });
+      if (rec.tabId) {
+        chrome.tabs.sendMessage(rec.tabId, {
+          type: 'SET_RECORDER_STATE',
+          active: true,
+          stepCount: steps.length
+        }).catch(() => {});
+      }
+      sendResponse({ ok: true, stepCount: steps.length });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'STOP_AND_SAVE_RECORDING') {
+    (async () => {
+      const stored = await chrome.storage.local.get(['sjRecorder', 'sjQueuesByPlatform', 'sjActivePlatformId', 'sjPlatform']);
+      const rec = stored.sjRecorder;
+      if (!rec) {
+        sendResponse({ ok: false, error: 'No active recording session' });
+        return;
+      }
+      const tabId = rec.tabId || msg.tabId;
+      if (tabId) {
+        chrome.tabs.sendMessage(tabId, { type: 'SET_RECORDER_STATE', active: false, stepCount: 0 }).catch(() => {});
+      }
+
+      const finalSteps = Array.isArray(rec.steps) ? rec.steps.slice(0, 20) : [];
+      const finalSelectors = rec.selectors || {};
+
+      // Persist locally in queue slice so Start Auto works immediately even offline
+      const queues = { ...(stored.sjQueuesByPlatform || {}) };
+      const pid = rec.platformId;
+      if (pid && queues[pid]) {
+        queues[pid].platform = {
+          ...(queues[pid].platform || {}),
+          automationSteps: finalSteps,
+          selectors: { ...(queues[pid].platform?.selectors || {}), ...finalSelectors }
+        };
+      }
+      const nextPlatform = stored.sjPlatform
+        ? {
+            ...stored.sjPlatform,
+            automationSteps: finalSteps,
+            selectors: { ...(stored.sjPlatform.selectors || {}), ...finalSelectors }
+          }
+        : stored.sjPlatform;
+
+      await chrome.storage.local.set({
+        sjRecorder: { ...rec, active: false },
+        sjQueuesByPlatform: queues,
+        ...(nextPlatform ? { sjPlatform: nextPlatform } : {})
+      });
+
+      let syncedToApp = false;
+      if (finalSteps.length > 0) {
+        const cfg = await getConfig();
+        const baseUrl = (cfg.appUrl || '').replace(/\\/+$/, '');
+        const token = (cfg.syncToken || '').trim();
+        if (baseUrl && token) {
+          try {
+            const resp = await fetch(baseUrl + '/api/extension/recorded-steps', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-sync-token': token },
+              body: JSON.stringify({
+                platformId: rec.platformId,
+                platformName: rec.platformName,
+                host: rec.host,
+                addSiteUrl: rec.addSiteUrl,
+                automationSteps: finalSteps,
+                selectors: finalSelectors
+              })
+            });
+            syncedToApp = resp.ok;
+          } catch {}
+        }
+      }
+
+      sendResponse({ ok: true, stepCount: finalSteps.length, syncedToApp, platformName: rec.platformName });
+    })();
+    return true;
+  }
+
   return false;
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, info) => {
+  if (info.status !== 'complete' && !info.url) return;
+  try {
+    const stored = await chrome.storage.local.get(['sjRecorder']);
+    const rec = stored.sjRecorder;
+    if (rec && rec.active && rec.tabId === tabId) {
+      await sendMessageToTabSafe(tabId, {
+        type: 'SET_RECORDER_STATE',
+        active: true,
+        stepCount: Array.isArray(rec.steps) ? rec.steps.length : 0
+      });
+    }
+  } catch {}
 });
 `;
 
@@ -791,7 +996,8 @@ let state = {
   platform: null,
   knownDomains: [],
   items: [],
-  autoRun: { active: false, statusText: '' }
+  autoRun: { active: false, statusText: '' },
+  recorder: { active: false, steps: [] }
 };
 
 function log(msg) {
@@ -835,9 +1041,24 @@ function renderQueue() {
   const list = document.getElementById('queueList');
 
   const running = Boolean(state.autoRun?.active);
-  document.getElementById('startLoopBtn').disabled = running;
-  document.getElementById('fillOneBtn').disabled = running;
+  const recording = Boolean(state.recorder?.active);
+  document.getElementById('startLoopBtn').disabled = running || recording;
+  document.getElementById('fillOneBtn').disabled = running || recording;
   document.getElementById('stopLoopBtn').disabled = !running;
+
+  const recStatusEl = document.getElementById('recorderStatus');
+  const recStartBtn = document.getElementById('recordStartBtn');
+  const recStopBtn = document.getElementById('recordStopBtn');
+  const recStepsCount = Array.isArray(state.recorder?.steps) ? state.recorder.steps.length : 0;
+  recStartBtn.disabled = recording || running;
+  recStopBtn.disabled = !recording;
+  if (recording) {
+    recStatusEl.textContent = 'REC (' + recStepsCount + ' step' + (recStepsCount === 1 ? '' : 's') + ')';
+    recStatusEl.classList.add('recording');
+  } else {
+    recStatusEl.textContent = recStepsCount > 0 ? 'Last: ' + recStepsCount + ' step(s)' : 'Idle';
+    recStatusEl.classList.remove('recording');
+  }
 
   if (!state.campaign) {
     campName.textContent = 'Not synced yet';
@@ -904,7 +1125,8 @@ async function hydrateFromStorage() {
     'sjPlatform',
     'sjItems',
     'sjKnown',
-    'sjAutoRun'
+    'sjAutoRun',
+    'sjRecorder'
   ]);
   if (stored.sjConfig) {
     const merged = { ...DEFAULT_CONFIG, ...stored.sjConfig };
@@ -926,6 +1148,7 @@ async function hydrateFromStorage() {
   state.items = activeSlice?.items || (Array.isArray(stored.sjItems) ? stored.sjItems : []);
   state.knownDomains = activeSlice?.knownDomains || (Array.isArray(stored.sjKnown) ? stored.sjKnown : []);
   state.autoRun = stored.sjAutoRun || { active: false, statusText: '' };
+  state.recorder = stored.sjRecorder || { active: false, steps: [] };
 
   document.getElementById('appUrlInput').value = state.config.appUrl || '';
   document.getElementById('syncTokenInput').value = state.config.syncToken || '';
@@ -1064,7 +1287,7 @@ async function loadLocalState() {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.sjQueuesByPlatform || changes.sjActivePlatformId || changes.sjAutoRun || changes.sjItems) {
+  if (changes.sjQueuesByPlatform || changes.sjActivePlatformId || changes.sjAutoRun || changes.sjItems || changes.sjRecorder) {
     hydrateFromStorage();
   }
 });
@@ -1123,6 +1346,38 @@ document.getElementById('startLoopBtn').addEventListener('click', async () => {
 
 document.getElementById('stopLoopBtn').addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: 'STOP_AUTO_LOOP' });
+});
+
+document.getElementById('recordStartBtn').addEventListener('click', async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id) {
+    log('Open the platform Add Site page first.');
+    return;
+  }
+  await chrome.runtime.sendMessage({
+    type: 'START_RECORDING',
+    tabId: tab.id,
+    platformId: state.activePlatformId || ''
+  });
+  await hydrateFromStorage();
+  log('Recording started! Add 1 website manually on the page, then click "Stop & Save Steps".');
+});
+
+document.getElementById('recordStopBtn').addEventListener('click', async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const res = await chrome.runtime.sendMessage({
+    type: 'STOP_AND_SAVE_RECORDING',
+    tabId: tab?.id || 0
+  });
+  await hydrateFromStorage();
+  if (res && res.ok) {
+    log(
+      'Saved ' + res.stepCount + ' recorded step(s)' +
+      (res.syncedToApp ? ' & synced to SemitynJournal!' : ' locally!')
+    );
+  } else {
+    log(res?.error || 'Stopped recording.');
+  }
 });
 
 document.getElementById('markDoneBtn').addEventListener('click', async () => {
@@ -1491,7 +1746,9 @@ loadLocalState();
       '.dropdown-menu.show .dropdown-item',
       '[data-listbox] li',
       'ul[role="menu"] li',
-      '.choices__list--dropdown .choices__item--selectable'
+      '.choices__list--dropdown .choices__item--selectable',
+      '.vs__dropdown-option',
+      '.ng-option'
     ];
     const found = [];
     const seen = new Set();
@@ -1749,11 +2006,11 @@ loadLocalState();
     }
   }
 
-  async function waitForField(customSelector, keywords, allowedTags, timeoutMs = 2400) {
+  async function waitForField(customSelector, keywords, allowedTags, timeoutMs = 4500) {
     const deadline = Date.now() + timeoutMs;
     let found = findField(customSelector, keywords, allowedTags);
     while (!found && Date.now() < deadline) {
-      await waitMs(200);
+      await waitMs(220);
       found = findField(customSelector, keywords, allowedTags);
     }
     return found;
@@ -1815,7 +2072,7 @@ loadLocalState();
         clickToggleOrRadio(target, hint);
       } else if (action === 'click_button') {
         const isLastStep = i === steps.length - 1;
-        const looksLikeFinalSave = /save|submit|finish|publish|create|guardar/i.test(target + ' ' + hint);
+        const looksLikeFinalSave = /save|submit|finish|publish|create|guardar|add site|add website|confirm|done/i.test(target + ' ' + hint);
         if (isLastStep && looksLikeFinalSave && !autoSave) continue;
         const btn = findButtonByHint(target || hint || sel.submitButton);
         if (btn) {
@@ -1832,7 +2089,7 @@ loadLocalState();
           if (looksLikeFinalSave && isLastStep) {
             clickedSubmitInSteps = true;
           } else {
-            await waitMs(1100);
+            await waitMs(1250);
             try {
               await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
             } catch {}
@@ -1870,7 +2127,243 @@ loadLocalState();
     return Array.from(domains);
   }
 
+  // === 1-Click Step Recorder Engine ===
+  let isRecordingSteps = false;
+  let lastDropdownContext = '';
+  let lastRecStepCount = 0;
+
+  function buildUniqueSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    const id = el.getAttribute('id');
+    if (id && !/^(:|[0-9]|react-|mui-|radix-|headlessui-|rc_select)/i.test(id) && id.length < 50) {
+      return '#' + CSS.escape(id);
+    }
+    const name = el.getAttribute('name');
+    const tag = el.tagName.toLowerCase();
+    if (name && name.length < 60) {
+      return tag + '[name="' + name.replace(/"/g, '\\\\"') + '"]';
+    }
+    const testId = el.getAttribute('data-testid');
+    if (testId) {
+      return tag + '[data-testid="' + testId.replace(/"/g, '\\\\"') + '"]';
+    }
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder && placeholder.length < 50) {
+      return tag + '[placeholder="' + placeholder.replace(/"/g, '\\\\"') + '"]';
+    }
+    const aria = el.getAttribute('aria-label');
+    if (aria && aria.length < 50) {
+      return tag + '[aria-label="' + aria.replace(/"/g, '\\\\"') + '"]';
+    }
+
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 4 && cur !== document.body; depth++) {
+      let part = cur.tagName.toLowerCase();
+      if (cur.id && !/^(:|[0-9])/i.test(cur.id)) {
+        parts.unshift('#' + CSS.escape(cur.id));
+        break;
+      }
+      const parent = cur.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+        if (siblings.length > 1) {
+          part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
+        }
+      }
+      parts.unshift(part);
+      cur = parent;
+    }
+    return parts.join(' > ').slice(0, 280);
+  }
+
+  function renderRecorderBar(active, stepCount) {
+    lastRecStepCount = typeof stepCount === 'number' ? stepCount : lastRecStepCount;
+    let bar = document.getElementById('__sj_recorder_bar');
+    if (!active) {
+      if (bar) bar.remove();
+      return;
+    }
+    if (!bar && document.body) {
+      bar = document.createElement('div');
+      bar.id = '__sj_recorder_bar';
+      bar.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:2147483647;background:#0f172a;color:#fff;padding:10px 14px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:12px;font-weight:600;display:flex;align-items:center;gap:10px;box-shadow:0 10px 28px rgba(15,23,42,.35);border:1px solid #ef4444;';
+      const dot = document.createElement('span');
+      dot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:#ef4444;display:inline-block;';
+      const txt = document.createElement('span');
+      txt.id = '__sj_rec_text';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.textContent = 'Stop & Save Steps';
+      saveBtn.style.cssText = 'background:#16a34a;color:#fff;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;';
+      saveBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        isRecordingSteps = false;
+        renderRecorderBar(false, 0);
+        chrome.runtime.sendMessage({ type: 'STOP_AND_SAVE_RECORDING' }).then((res) => {
+          showPageToast('Saved ' + (res?.stepCount || 0) + ' step(s) permanently! Ready for Start Auto.', false);
+        }).catch(() => {});
+      });
+      bar.appendChild(dot);
+      bar.appendChild(txt);
+      bar.appendChild(saveBtn);
+      document.body.appendChild(bar);
+    }
+    const txtEl = document.getElementById('__sj_rec_text');
+    if (txtEl) {
+      txtEl.textContent = 'REC (' + (lastRecStepCount || 0) + ' steps) — Add 1 website & click Stop & Save';
+    }
+  }
+
+  // Hydrate recorder bar immediately if user navigated between wizard pages
+  try {
+    chrome.storage.local.get(['sjRecorder'], (res) => {
+      const rec = res && res.sjRecorder;
+      if (rec && rec.active) {
+        isRecordingSteps = true;
+        renderRecorderBar(true, Array.isArray(rec.steps) ? rec.steps.length : 0);
+      }
+    });
+  } catch {}
+
+  setInterval(() => {
+    if (isRecordingSteps && document.body && !document.getElementById('__sj_recorder_bar')) {
+      renderRecorderBar(true, lastRecStepCount);
+    }
+  }, 1000);
+
+  function pushRecordedStep(action, labelOrSelector, valueHint, selectorKey, selectorVal) {
+    if (!isRecordingSteps || !labelOrSelector) return;
+    chrome.runtime.sendMessage({
+      type: 'RECORDER_STEP_CAPTURED',
+      step: { action, labelOrSelector, valueHint: valueHint || '', waitMs: 400 },
+      selectorKey: selectorKey || '',
+      selectorVal: selectorVal || ''
+    }).catch(() => {});
+  }
+
+  function isDropdownSearchInput(el) {
+    if (!el || el.tagName?.toLowerCase() !== 'input') return false;
+    return Boolean(
+      el.closest('[role="listbox"], .select2-search, .ant-select-selection-search, [class*="select__input"]') ||
+      el.matches('.select2-search__field, input[aria-autocomplete="list"], input[type="search"]')
+    );
+  }
+
+  function recordFieldElementChange(el) {
+    if (!el || el.closest('#__sj_recorder_bar') || el.closest('#__sj_floating_toast')) return;
+    if (isDropdownSearchInput(el)) return;
+    const tag = (el.tagName || '').toLowerCase();
+    const lbl = findLabelText(el);
+    const sel = buildUniqueSelector(el);
+    const val = String(el.value || '').trim();
+
+    if (tag === 'select') {
+      const chosenText = el.options?.[el.selectedIndex]?.text || val;
+      if (/typolog|site type|media type|website type/i.test(lbl)) {
+        pushRecordedStep('select_site_type', sel || lbl, chosenText);
+      } else if (/language|idioma|lang/i.test(lbl)) {
+        pushRecordedStep('select_language', sel || lbl, chosenText, 'languageInput', sel);
+      } else if (/country|pais|país|region|geo/i.test(lbl)) {
+        pushRecordedStep('select_country', sel || lbl, chosenText);
+      } else if (/dofollow|link type|sponsored|follow/i.test(lbl)) {
+        pushRecordedStep('select_link_type', sel || lbl, chosenText);
+      } else {
+        pushRecordedStep('select_niche', sel || lbl, chosenText, 'nicheInput', sel);
+      }
+      return;
+    }
+
+    if ((tag === 'input' || tag === 'textarea') && el.type !== 'radio' && el.type !== 'checkbox' && el.type !== 'submit' && el.type !== 'button') {
+      if (!val) return;
+      if (/insertion|niche edit|link addition|li price/i.test(lbl)) {
+        pushRecordedStep('fill_li_price', sel || lbl, val, 'liPriceInput', sel);
+      } else if (/price|precio|cost|tarifa|fee|guest post|article|post/i.test(lbl) || (el.type === 'number' && Number(val) > 0 && !/url|domain/i.test(lbl))) {
+        pushRecordedStep('fill_gp_price', sel || lbl, val, 'gpPriceInput', sel);
+      } else if (/url|domain|website|site|portal/i.test(lbl) || /^https?:\\/\\/|\\.[a-z]{2,}$/i.test(val)) {
+        pushRecordedStep('fill_url', sel || lbl, '', 'urlInput', sel);
+      } else if (/note|guideline|requirement|description|observ|rule/i.test(lbl) || tag === 'textarea') {
+        pushRecordedStep('fill_notes', sel || lbl, '', 'notesInput', sel);
+      } else if (/categor|niche|topic/i.test(lbl)) {
+        pushRecordedStep('select_niche', sel || lbl, val, 'nicheInput', sel);
+      } else if (/language|lang/i.test(lbl)) {
+        pushRecordedStep('select_language', sel || lbl, val, 'languageInput', sel);
+      } else if (/country|pais/i.test(lbl)) {
+        pushRecordedStep('select_country', sel || lbl, val);
+      }
+    }
+  }
+
+  document.addEventListener('change', (e) => {
+    if (!isRecordingSteps) return;
+    recordFieldElementChange(e.target);
+  }, true);
+
+  document.addEventListener('click', (e) => {
+    if (!isRecordingSteps) return;
+    const rawTarget = e.target;
+    if (!rawTarget || rawTarget.closest('#__sj_recorder_bar') || rawTarget.closest('#__sj_floating_toast')) return;
+
+    const optEl = rawTarget.closest('[role="option"], .select2-results__option, .ant-select-item-option, [class*="select__option"], .MuiAutocomplete-option, .MuiMenuItem-root, .dropdown-menu.show .dropdown-item, [data-listbox] li, ul[role="menu"] li, .choices__item--selectable, .vs__dropdown-option, .ng-option');
+    if (optEl) {
+      const optTxt = (optEl.textContent || '').trim().slice(0, 80);
+      if (optTxt) {
+        const ctx = lastDropdownContext || '';
+        if (/typolog|site type|media type/i.test(ctx)) {
+          pushRecordedStep('select_site_type', ctx, optTxt);
+        } else if (/language|idioma|lang/i.test(ctx)) {
+          pushRecordedStep('select_language', ctx, optTxt);
+        } else if (/country|pais|geo/i.test(ctx)) {
+          pushRecordedStep('select_country', ctx, optTxt);
+        } else {
+          pushRecordedStep('select_niche', ctx || 'Category', optTxt);
+        }
+      }
+      return;
+    }
+
+    const comboTrigger = rawTarget.closest('[role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, .vs__dropdown-toggle, .ng-select-container');
+    if (comboTrigger) {
+      lastDropdownContext = buildUniqueSelector(comboTrigger) || findLabelText(comboTrigger) || 'Category';
+      return;
+    }
+
+    const radioOrSwitch = rawTarget.closest('input[type="radio"], input[type="checkbox"], button[role="switch"], [role="radio"]');
+    if (radioOrSwitch) {
+      const lbl = findLabelText(radioOrSwitch);
+      const sel = buildUniqueSelector(radioOrSwitch);
+      const hint = (radioOrSwitch.textContent || lbl || 'Yes').trim().slice(0, 60);
+      pushRecordedStep('click_toggle_or_radio', sel || hint, hint);
+      return;
+    }
+
+    const btn = rawTarget.closest('button, input[type="submit"], a.btn, [role="button"]');
+    if (btn) {
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl !== btn && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) {
+        recordFieldElementChange(activeEl);
+      }
+      const txt = (btn.textContent || btn.value || btn.getAttribute('aria-label') || '').trim().slice(0, 60);
+      if (!txt) return;
+      const sel = buildUniqueSelector(btn);
+      if (/^(blog|saas|news|magazine|editorial|software)$/i.test(txt)) {
+        pushRecordedStep('select_site_type', sel || txt, txt);
+      } else if (/next|continue|save|submit|create|publish|finish|add site|add website|guardar|continuar|confirm|done/i.test(txt)) {
+        const isFinal = /save|submit|create|publish|finish|guardar|add site|add website|confirm|done/i.test(txt);
+        pushRecordedStep('click_button', sel || txt, txt, isFinal ? 'submitButton' : '', isFinal ? sel : '');
+      }
+    }
+  }, true);
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'SET_RECORDER_STATE') {
+      isRecordingSteps = Boolean(msg.active);
+      renderRecorderBar(isRecordingSteps, Number(msg.stepCount) || 0);
+      sendResponse({ ok: true });
+      return true;
+    }
+
     if (msg.type === 'READ_WEB_QUEUE') {
       try {
         const raw = window.localStorage.getItem('semitynjournal_bridge_queue');
@@ -2040,7 +2533,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.5.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.7.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

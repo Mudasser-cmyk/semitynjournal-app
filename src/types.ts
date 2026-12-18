@@ -51,6 +51,14 @@ export interface CustomLookupApiConfig {
   enabled: boolean;
 }
 
+export interface GeminiApiKeyConfig {
+  id: string;
+  label: string;
+  apiKey: string;
+  dailyLimit: number;
+  enabled: boolean;
+}
+
 export interface UserProfile {
   uid: string;
   displayName: string;
@@ -68,6 +76,7 @@ export interface UserIntegrationSecrets {
   collaboratorApiKey: string;
   linkwatcherApiKey?: string;
   customLookupApis?: CustomLookupApiConfig[];
+  geminiApiKeys?: GeminiApiKeyConfig[];
   updatedAt?: unknown;
 }
 

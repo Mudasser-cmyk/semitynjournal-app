@@ -25,6 +25,7 @@ import type { PublisherSite } from '../types';
 
 interface InventoryViewProps {
   uid: string;
+  syncToken?: string;
   sites: PublisherSite[];
   loading: boolean;
   linkedSheetUrl?: string;
@@ -68,6 +69,7 @@ interface AiAdvice {
 
 export function InventoryView({
   uid,
+  syncToken,
   sites,
   loading,
   linkedSheetUrl,
@@ -379,7 +381,10 @@ export function InventoryView({
       if (rows.length >= 2 && rows[0].length >= 2) {
         const mapResp = await fetch('/api/ai/map-csv', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(syncToken ? { 'x-sync-token': syncToken } : {}),
+          },
           body: JSON.stringify({
             headers: rows[0],
             sampleRows: rows.slice(1, 6),
@@ -397,7 +402,10 @@ export function InventoryView({
 
       const resp = await fetch('/api/ai/parse-sites', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(syncToken ? { 'x-sync-token': syncToken } : {}),
+        },
         body: JSON.stringify({ rawText: inputText }),
       });
       const data = await resp.json();
@@ -446,7 +454,10 @@ export function InventoryView({
         const chunk = next.slice(i, i + 20);
         const resp = await fetch('/api/ai/enrich-sites', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(syncToken ? { 'x-sync-token': syncToken } : {}),
+          },
           body: JSON.stringify({ sites: chunk }),
         });
         const data = await resp.json();
@@ -486,7 +497,10 @@ export function InventoryView({
     try {
       const resp = await fetch('/api/ai/enrich-sites', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(syncToken ? { 'x-sync-token': syncToken } : {}),
+        },
         body: JSON.stringify({ sites: candidates }),
       });
       const data = await resp.json();
@@ -559,7 +573,10 @@ export function InventoryView({
     try {
       const resp = await fetch('/api/ai/optimize-site', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(syncToken ? { 'x-sync-token': syncToken } : {}),
+        },
         body: JSON.stringify({
           domain: form.domain || form.url,
           niche: form.niche,

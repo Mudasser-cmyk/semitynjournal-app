@@ -67,6 +67,9 @@
         "customLookupApis": {
           "type": "array"
         },
+        "geminiApiKeys": {
+          "type": "array"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"

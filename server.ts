@@ -1,4 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
@@ -6,6 +5,13 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { buildChromeExtensionZip } from './server/extensionBuilder.ts';
+import {
+  getGeminiUsageSummary,
+  resetKeyDailyCounter,
+  runGeminiWithFailover,
+  setWorkspaceGeminiKeys,
+  type UserGeminiKeyEntry,
+} from './server/geminiPool.ts';
 import { runMultiPlatformCheck, testCollaboratorToken } from './server/platformChecker.ts';
 
 dotenv.config();
@@ -44,6 +50,17 @@ interface PlatformQueueSlice {
   updatedAt: string;
 }
 
+interface BridgeRecordedFlow {
+  id: string;
+  platformId: string;
+  platformName: string;
+  host: string;
+  addSiteUrl: string;
+  automationSteps: Array<Record<string, unknown>>;
+  selectors: Record<string, string>;
+  recordedAt: string;
+}
+
 interface BridgeWorkspaceState {
   campaign: Record<string, unknown> | null;
   platform: Record<string, unknown> | null;
@@ -52,6 +69,7 @@ interface BridgeWorkspaceState {
   queuesByPlatform?: Record<string, PlatformQueueSlice>;
   reports: BridgeReport[];
   scans: BridgeScan[];
+  recordedFlows?: BridgeRecordedFlow[];
   updatedAt: string;
 }
 
@@ -85,15 +103,13 @@ function saveBridgeStore(): void {
 
 loadBridgeStore();
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in server secrets.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+function getGeminiCallContext(req: express.Request) {
+  const tokenRaw = req.headers['x-sync-token'] || req.body?.syncToken || req.query?.token;
+  const syncToken = isValidToken(tokenRaw) ? tokenRaw : undefined;
+  const inlineKeys = Array.isArray(req.body?.geminiKeys)
+    ? (req.body.geminiKeys as UserGeminiKeyEntry[])
+    : undefined;
+  return { syncToken, inlineKeys };
 }
 
 function normalizeDomain(input: string): string {
@@ -216,6 +232,7 @@ async function createApp() {
       queuesByPlatform,
       reports: existing?.reports || [],
       scans: existing?.scans || [],
+      recordedFlows: existing?.recordedFlows || [],
       updatedAt: nowIso,
     });
     saveBridgeStore();
@@ -394,6 +411,116 @@ async function createApp() {
       activeCampaignId: (workspace.campaign?.id as string) || null,
       updatedAt: workspace.updatedAt,
     });
+  });
+
+  // 6b. Chrome Extension -> Save Recorded 1-Site Automation Steps & Selectors
+  app.post('/api/extension/recorded-steps', (req, res) => {
+    const token = req.headers['x-sync-token'];
+    if (!isValidToken(token)) {
+      res.status(401).json({ error: 'Missing or invalid syncToken.' });
+      return;
+    }
+
+    const { platformId, platformName, host, addSiteUrl, automationSteps, selectors } =
+      req.body || {};
+    if (!Array.isArray(automationSteps) || automationSteps.length === 0) {
+      res.status(400).json({ error: 'automationSteps array is required.' });
+      return;
+    }
+
+    const cleanHost = normalizeDomain(String(host || addSiteUrl || ''));
+    const cleanPlatformId = String(platformId || cleanHost || 'custom').slice(0, 128);
+    const cleanName = String(platformName || cleanHost || 'Recorded Platform').slice(0, 100);
+    const cleanUrl = String(addSiteUrl || '').slice(0, 500);
+    const cleanSteps = automationSteps.slice(0, 20).map((s: Record<string, unknown>, idx: number) => ({
+      id: String(s?.id || `rec_${idx + 1}`).slice(0, 60),
+      action: String(s?.action || 'click_button').slice(0, 40),
+      labelOrSelector: String(s?.labelOrSelector || '').slice(0, 300),
+      valueHint: s?.valueHint ? String(s.valueHint).slice(0, 120) : '',
+      waitMs: Number(s?.waitMs) > 0 ? Math.min(8000, Number(s.waitMs)) : 300,
+    }));
+
+    const rawSel = (selectors && typeof selectors === 'object' ? selectors : {}) as Record<
+      string,
+      unknown
+    >;
+    const cleanSelectors: Record<string, string> = {
+      urlInput: String(rawSel.urlInput || '').slice(0, 300),
+      gpPriceInput: String(rawSel.gpPriceInput || '').slice(0, 300),
+      liPriceInput: String(rawSel.liPriceInput || '').slice(0, 300),
+      nicheInput: String(rawSel.nicheInput || '').slice(0, 300),
+      languageInput: String(rawSel.languageInput || '').slice(0, 300),
+      notesInput: String(rawSel.notesInput || '').slice(0, 300),
+      submitButton: String(rawSel.submitButton || '').slice(0, 300),
+      existingDomainRow: String(rawSel.existingDomainRow || '').slice(0, 300),
+    };
+
+    const existing = bridgeStore.get(token) || {
+      campaign: null,
+      platform: null,
+      items: [],
+      knownDomains: [],
+      queuesByPlatform: {},
+      reports: [],
+      scans: [],
+      recordedFlows: [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (!Array.isArray(existing.recordedFlows)) existing.recordedFlows = [];
+    existing.recordedFlows.push({
+      id: crypto.randomUUID(),
+      platformId: cleanPlatformId,
+      platformName: cleanName,
+      host: cleanHost,
+      addSiteUrl: cleanUrl,
+      automationSteps: cleanSteps,
+      selectors: cleanSelectors,
+      recordedAt: new Date().toISOString(),
+    });
+
+    if (existing.queuesByPlatform?.[cleanPlatformId]) {
+      const slice = existing.queuesByPlatform[cleanPlatformId];
+      slice.platform = {
+        ...slice.platform,
+        automationSteps: cleanSteps,
+        selectors: cleanSelectors,
+      };
+      slice.updatedAt = new Date().toISOString();
+    }
+    if (existing.platform && (existing.platform as { id?: string }).id === cleanPlatformId) {
+      existing.platform = {
+        ...existing.platform,
+        automationSteps: cleanSteps,
+        selectors: cleanSelectors,
+      };
+    }
+
+    existing.updatedAt = new Date().toISOString();
+    bridgeStore.set(token, existing);
+    saveBridgeStore();
+
+    res.json({ ok: true, stepCount: cleanSteps.length, platformId: cleanPlatformId });
+  });
+
+  // 6c. Web App -> Pull & Flush Recorded Extension Step Flows into Firestore Platforms
+  app.get('/api/extension/recorded-steps', (req, res) => {
+    const token = req.headers['x-sync-token'] || req.query.token;
+    if (!isValidToken(token)) {
+      res.status(401).json({ error: 'Missing or invalid syncToken.' });
+      return;
+    }
+    const workspace = bridgeStore.get(token);
+    if (!workspace) {
+      res.json({ recordedFlows: [] });
+      return;
+    }
+    const recordedFlows = [...(workspace.recordedFlows || [])];
+    if (req.query.ack === '1' && recordedFlows.length > 0) {
+      workspace.recordedFlows = [];
+      saveBridgeStore();
+    }
+    res.json({ recordedFlows });
   });
 
   // 7. Growwer Real API Sync & Upload Proxy (Official tool.growwer.com/api/v1)
@@ -871,65 +998,70 @@ async function createApp() {
         return;
       }
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        system_instruction:
-          'You extract publisher website inventory records from messy spreadsheets, text, or lists. Normalize domain names (no https:// or www.), infer sensible defaults if DA/DR/traffic/niche are absent (0 for unknown numbers, "General" for unknown niche, "English" for unknown language, "USD" for unknown currency, "Dofollow" for linkType). Never invent fake domains that were not in the input.',
-        input: `Extract all publisher websites and prices from this text:\n\n${rawText.slice(0, 16000)}`,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              sites: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    domain: { type: 'string' },
-                    url: { type: 'string' },
-                    niche: { type: 'string' },
-                    language: { type: 'string' },
-                    country: { type: 'string' },
-                    guestPostPrice: { type: 'number' },
-                    linkInsertionPrice: { type: 'number' },
-                    currency: { type: 'string' },
-                    da: { type: 'number' },
-                    dr: { type: 'number' },
-                    traffic: { type: 'number' },
-                    turnaroundDays: { type: 'number' },
-                    linkType: { type: 'string' },
-                    editorialNotes: { type: 'string' },
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'parse-sites', syncToken, inlineKeys },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction:
+              'You extract publisher website inventory records from messy spreadsheets, text, or lists. Normalize domain names (no https:// or www.), infer sensible defaults if DA/DR/traffic/niche are absent (0 for unknown numbers, "General" for unknown niche, "English" for unknown language, "USD" for unknown currency, "Dofollow" for linkType). Never invent fake domains that were not in the input.',
+            input: `Extract all publisher websites and prices from this text:\n\n${rawText.slice(0, 16000)}`,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  sites: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        domain: { type: 'string' },
+                        url: { type: 'string' },
+                        niche: { type: 'string' },
+                        language: { type: 'string' },
+                        country: { type: 'string' },
+                        guestPostPrice: { type: 'number' },
+                        linkInsertionPrice: { type: 'number' },
+                        currency: { type: 'string' },
+                        da: { type: 'number' },
+                        dr: { type: 'number' },
+                        traffic: { type: 'number' },
+                        turnaroundDays: { type: 'number' },
+                        linkType: { type: 'string' },
+                        editorialNotes: { type: 'string' },
+                      },
+                      required: [
+                        'domain',
+                        'url',
+                        'niche',
+                        'language',
+                        'country',
+                        'guestPostPrice',
+                        'linkInsertionPrice',
+                        'currency',
+                        'da',
+                        'dr',
+                        'traffic',
+                        'turnaroundDays',
+                        'linkType',
+                        'editorialNotes',
+                      ],
+                    },
                   },
-                  required: [
-                    'domain',
-                    'url',
-                    'niche',
-                    'language',
-                    'country',
-                    'guestPostPrice',
-                    'linkInsertionPrice',
-                    'currency',
-                    'da',
-                    'dr',
-                    'traffic',
-                    'turnaroundDays',
-                    'linkType',
-                    'editorialNotes',
-                  ],
                 },
+                required: ['sites'],
               },
             },
-            required: ['sites'],
-          },
-        },
-      });
+          })
+      );
 
       const text = interaction.output_text?.trim() || '{"sites":[]}';
-      res.json(JSON.parse(text));
+      const parsed = JSON.parse(text);
+      res.json({ ...parsed, _geminiKeyUsed: keyUsedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI parsing failed';
       res.status(500).json({ error: msg });
@@ -945,40 +1077,44 @@ async function createApp() {
         return;
       }
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        system_instruction:
-          'You are an SEO publisher monetization advisor. Given website metrics, recommend realistic Guest Post and Link Insertion pricing in USD, marketplace commission-adjusted markup percentage, best-matching marketplace categories, and crisp 2-sentence publisher editorial guidelines.',
-        input: JSON.stringify({ domain, niche, da, dr, traffic, currentGpPrice, currentLiPrice }),
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              recommendedGpPrice: { type: 'number' },
-              recommendedLiPrice: { type: 'number' },
-              suggestedMarketplaceMarkupPercent: { type: 'number' },
-              suggestedCategories: { type: 'array', items: { type: 'string' } },
-              editorialGuidelines: { type: 'string' },
-              rationale: { type: 'string' },
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'optimize-site', syncToken, inlineKeys },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction:
+              'You are an SEO publisher monetization advisor. Given website metrics, recommend realistic Guest Post and Link Insertion pricing in USD, marketplace commission-adjusted markup percentage, best-matching marketplace categories, and crisp 2-sentence publisher editorial guidelines.',
+            input: JSON.stringify({ domain, niche, da, dr, traffic, currentGpPrice, currentLiPrice }),
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  recommendedGpPrice: { type: 'number' },
+                  recommendedLiPrice: { type: 'number' },
+                  suggestedMarketplaceMarkupPercent: { type: 'number' },
+                  suggestedCategories: { type: 'array', items: { type: 'string' } },
+                  editorialGuidelines: { type: 'string' },
+                  rationale: { type: 'string' },
+                },
+                required: [
+                  'recommendedGpPrice',
+                  'recommendedLiPrice',
+                  'suggestedMarketplaceMarkupPercent',
+                  'suggestedCategories',
+                  'editorialGuidelines',
+                  'rationale',
+                ],
+              },
             },
-            required: [
-              'recommendedGpPrice',
-              'recommendedLiPrice',
-              'suggestedMarketplaceMarkupPercent',
-              'suggestedCategories',
-              'editorialGuidelines',
-              'rationale',
-            ],
-          },
-        },
-      });
+          })
+      );
 
       const text = interaction.output_text?.trim() || '{}';
-      res.json(JSON.parse(text));
+      res.json({ ...JSON.parse(text), _geminiKeyUsed: keyUsedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI optimization failed';
       res.status(500).json({ error: msg });
@@ -994,44 +1130,48 @@ async function createApp() {
         return;
       }
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        system_instruction:
-          'You generate precise CSS selectors for a Chrome Extension auto-filler from an HTML form snippet or field description. Return valid CSS selectors (prefer id, name, data-testid, or type attributes) and empty string "" for fields not present in the snippet.',
-        input: `Platform: ${platformName || 'Custom Marketplace'}\n\nForm HTML / Description:\n${htmlSnippet.slice(0, 14000)}`,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              urlInput: { type: 'string' },
-              gpPriceInput: { type: 'string' },
-              liPriceInput: { type: 'string' },
-              nicheInput: { type: 'string' },
-              languageInput: { type: 'string' },
-              notesInput: { type: 'string' },
-              submitButton: { type: 'string' },
-              existingDomainRow: { type: 'string' },
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'map-selectors', syncToken, inlineKeys },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction:
+              'You generate precise CSS selectors for a Chrome Extension auto-filler from an HTML form snippet or field description. Return valid CSS selectors (prefer id, name, data-testid, or type attributes) and empty string "" for fields not present in the snippet.',
+            input: `Platform: ${platformName || 'Custom Marketplace'}\n\nForm HTML / Description:\n${htmlSnippet.slice(0, 14000)}`,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  urlInput: { type: 'string' },
+                  gpPriceInput: { type: 'string' },
+                  liPriceInput: { type: 'string' },
+                  nicheInput: { type: 'string' },
+                  languageInput: { type: 'string' },
+                  notesInput: { type: 'string' },
+                  submitButton: { type: 'string' },
+                  existingDomainRow: { type: 'string' },
+                },
+                required: [
+                  'urlInput',
+                  'gpPriceInput',
+                  'liPriceInput',
+                  'nicheInput',
+                  'languageInput',
+                  'notesInput',
+                  'submitButton',
+                  'existingDomainRow',
+                ],
+              },
             },
-            required: [
-              'urlInput',
-              'gpPriceInput',
-              'liPriceInput',
-              'nicheInput',
-              'languageInput',
-              'notesInput',
-              'submitButton',
-              'existingDomainRow',
-            ],
-          },
-        },
-      });
+          })
+      );
 
       const text = interaction.output_text?.trim() || '{}';
-      res.json(JSON.parse(text));
+      res.json({ ...JSON.parse(text), _geminiKeyUsed: keyUsedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI selector mapping failed';
       res.status(500).json({ error: msg });
@@ -1101,58 +1241,62 @@ async function createApp() {
         ? sampleRows.slice(0, 5).map((r) => JSON.stringify(r)).join('\n')
         : '';
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        system_instruction:
-          'You map 0-based column indexes of an arbitrary publisher SEO spreadsheet into SemitynJournal fields. Be strictly accurate about pricing columns: never map DA, DR, traffic, or TAT as prices. Use -1 when a single-value column does not exist, and [] when array columns (nicheCols, bannedCols) do not exist.',
-        input: `Headers:\n${indexedHeaders}\n\nSample Rows:\n${samplePreview}`,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              urlCol: { type: 'integer' },
-              gpCol: { type: 'integer' },
-              gpAltCol: { type: 'integer' },
-              liCol: { type: 'integer' },
-              currencyCol: { type: 'integer' },
-              nicheCols: { type: 'array', items: { type: 'integer' } },
-              bannedCols: { type: 'array', items: { type: 'integer' } },
-              languageCol: { type: 'integer' },
-              countryCol: { type: 'integer' },
-              daCol: { type: 'integer' },
-              drCol: { type: 'integer' },
-              trafficCol: { type: 'integer' },
-              tatCol: { type: 'integer' },
-              linkTypeCol: { type: 'integer' },
-              notesCol: { type: 'integer' },
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'map-csv', syncToken, inlineKeys },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction:
+              'You map 0-based column indexes of an arbitrary publisher SEO spreadsheet into SemitynJournal fields. Be strictly accurate about pricing columns: never map DA, DR, traffic, or TAT as prices. Use -1 when a single-value column does not exist, and [] when array columns (nicheCols, bannedCols) do not exist.',
+            input: `Headers:\n${indexedHeaders}\n\nSample Rows:\n${samplePreview}`,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  urlCol: { type: 'integer' },
+                  gpCol: { type: 'integer' },
+                  gpAltCol: { type: 'integer' },
+                  liCol: { type: 'integer' },
+                  currencyCol: { type: 'integer' },
+                  nicheCols: { type: 'array', items: { type: 'integer' } },
+                  bannedCols: { type: 'array', items: { type: 'integer' } },
+                  languageCol: { type: 'integer' },
+                  countryCol: { type: 'integer' },
+                  daCol: { type: 'integer' },
+                  drCol: { type: 'integer' },
+                  trafficCol: { type: 'integer' },
+                  tatCol: { type: 'integer' },
+                  linkTypeCol: { type: 'integer' },
+                  notesCol: { type: 'integer' },
+                },
+                required: [
+                  'urlCol',
+                  'gpCol',
+                  'gpAltCol',
+                  'liCol',
+                  'currencyCol',
+                  'nicheCols',
+                  'bannedCols',
+                  'languageCol',
+                  'countryCol',
+                  'daCol',
+                  'drCol',
+                  'trafficCol',
+                  'tatCol',
+                  'linkTypeCol',
+                  'notesCol',
+                ],
+              },
             },
-            required: [
-              'urlCol',
-              'gpCol',
-              'gpAltCol',
-              'liCol',
-              'currencyCol',
-              'nicheCols',
-              'bannedCols',
-              'languageCol',
-              'countryCol',
-              'daCol',
-              'drCol',
-              'trafficCol',
-              'tatCol',
-              'linkTypeCol',
-              'notesCol',
-            ],
-          },
-        },
-      });
+          })
+      );
 
       const text = interaction.output_text?.trim() || '{}';
-      res.json(JSON.parse(text));
+      res.json({ ...JSON.parse(text), _geminiKeyUsed: keyUsedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI CSV column mapping failed';
       res.status(500).json({ error: msg });
@@ -1199,42 +1343,53 @@ async function createApp() {
         required: ['enriched'],
       };
 
-      const ai = getAiClient();
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
       let rawText = '';
+      let usedLabel = '';
       try {
-        const interaction = await ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          system_instruction:
-            'Research each publisher domain using Google Search and fill accurate SEO metadata: primary niche/topics (comma-separated, max 3), primary country 2-letter ISO code (e.g. US, GB, ES, DE, PK), primary language name (e.g. English, Spanish), standard linkType (Dofollow, Nofollow, or Sponsored), and concise 1-sentence editorial guest-post guidelines. Return ONLY valid JSON matching the schema.',
-          input: JSON.stringify(batch),
-          tools: [{ type: 'google_search' }],
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
-        });
-        rawText = interaction.output_text?.trim() || '';
+        const out = await runGeminiWithFailover(
+          { endpoint: 'enrich-sites', syncToken, inlineKeys },
+          (ai) =>
+            ai.interactions.create({
+              model: 'gemini-4-hydrogen',
+              system_instruction:
+                'Research each publisher domain using Google Search and fill accurate SEO metadata: primary niche/topics (comma-separated, max 3), primary country 2-letter ISO code (e.g. US, GB, ES, DE, PK), primary language name (e.g. English, Spanish), standard linkType (Dofollow, Nofollow, or Sponsored), and concise 1-sentence editorial guest-post guidelines. Return ONLY valid JSON matching the schema.',
+              input: JSON.stringify(batch),
+              tools: [{ type: 'google_search' }],
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema,
+              },
+            })
+        );
+        rawText = out.result.output_text?.trim() || '';
+        usedLabel = out.keyUsedLabel;
       } catch {
-        const fallback = await ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          system_instruction:
-            'Research or infer accurate SEO publisher metadata for each domain: primary niche/topics (max 3), 2-letter ISO country code, language name, linkType (Dofollow/Nofollow/Sponsored), and 1-sentence editorial guidelines. Keep prices completely untouched.',
-          input: JSON.stringify(batch),
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
-        });
-        rawText = fallback.output_text?.trim() || '';
+        const outFallback = await runGeminiWithFailover(
+          { endpoint: 'enrich-sites', syncToken, inlineKeys },
+          (ai) =>
+            ai.interactions.create({
+              model: 'gemini-4-hydrogen',
+              system_instruction:
+                'Research or infer accurate SEO publisher metadata for each domain: primary niche/topics (max 3), 2-letter ISO country code, language name, linkType (Dofollow/Nofollow/Sponsored), and 1-sentence editorial guidelines. Keep prices completely untouched.',
+              input: JSON.stringify(batch),
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema,
+              },
+            })
+        );
+        rawText = outFallback.result.output_text?.trim() || '';
+        usedLabel = outFallback.keyUsedLabel;
       }
 
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
       const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { enriched: [] };
-      res.json(parsed);
+      res.json({ ...parsed, _geminiKeyUsed: usedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI enrichment failed';
       res.status(500).json({ error: msg });
@@ -1324,86 +1479,90 @@ async function createApp() {
         }
       }
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        system_instruction:
-          'You configure an automated Chrome Extension form-filler for a link-building marketplace from screenshots and/or step-by-step instructions. Inspect the visible UI flow including: Site Type choices (Blog, SaaS, News, Magazine), searchable category/niche dropdowns, multi-step Next/Continue wizards, conditional toggles (like Dofollow -> Yes -> Price appears), and Save/Submit buttons. Return: (1) CSS selectors or keyword hints in `selectors`, (2) ordered `automationSteps` (max 15 steps) using `select_site_type` for Blog/SaaS type pickers, `select_niche` for category/niche dropdowns/search boxes, `click_toggle_or_radio`, `click_button` (e.g. "Next", "Save"), etc., where `labelOrSelector` is either a CSS selector OR the exact visible field label/button text, and (3) `recommendedMode`, `delaySeconds` (3-8), and a short `setupSummary`.',
-        input: inputBlocks,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              selectors: {
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'setup-platform', syncToken, inlineKeys },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction:
+              'You configure an automated Chrome Extension form-filler for a link-building marketplace from screenshots and/or step-by-step instructions. Inspect the visible UI flow including: Site Type choices (Blog, SaaS, News, Magazine), searchable category/niche dropdowns, multi-step Next/Continue wizards, conditional toggles (like Dofollow -> Yes -> Price appears), and Save/Submit buttons. Return: (1) CSS selectors or keyword hints in `selectors`, (2) ordered `automationSteps` (max 15 steps) using `select_site_type` for Blog/SaaS type pickers, `select_niche` for category/niche dropdowns/search boxes, `click_toggle_or_radio`, `click_button` (e.g. "Next", "Save"), etc., where `labelOrSelector` is either a CSS selector OR the exact visible field label/button text, and (3) `recommendedMode`, `delaySeconds` (3-8), and a short `setupSummary`.',
+            input: inputBlocks,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
                 type: 'object',
                 properties: {
-                  urlInput: { type: 'string' },
-                  gpPriceInput: { type: 'string' },
-                  liPriceInput: { type: 'string' },
-                  nicheInput: { type: 'string' },
-                  languageInput: { type: 'string' },
-                  notesInput: { type: 'string' },
-                  submitButton: { type: 'string' },
-                  existingDomainRow: { type: 'string' },
-                },
-                required: [
-                  'urlInput',
-                  'gpPriceInput',
-                  'liPriceInput',
-                  'nicheInput',
-                  'languageInput',
-                  'notesInput',
-                  'submitButton',
-                  'existingDomainRow',
-                ],
-              },
-              automationSteps: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    id: { type: 'string' },
-                    action: {
-                      type: 'string',
-                      enum: [
-                        'fill_url',
-                        'fill_gp_price',
-                        'fill_li_price',
-                        'select_niche',
-                        'select_site_type',
-                        'select_language',
-                        'select_country',
-                        'select_link_type',
-                        'fill_notes',
-                        'click_toggle_or_radio',
-                        'click_button',
-                        'wait',
-                      ],
+                  selectors: {
+                    type: 'object',
+                    properties: {
+                      urlInput: { type: 'string' },
+                      gpPriceInput: { type: 'string' },
+                      liPriceInput: { type: 'string' },
+                      nicheInput: { type: 'string' },
+                      languageInput: { type: 'string' },
+                      notesInput: { type: 'string' },
+                      submitButton: { type: 'string' },
+                      existingDomainRow: { type: 'string' },
                     },
-                    labelOrSelector: { type: 'string' },
-                    valueHint: { type: 'string' },
-                    waitMs: { type: 'integer' },
+                    required: [
+                      'urlInput',
+                      'gpPriceInput',
+                      'liPriceInput',
+                      'nicheInput',
+                      'languageInput',
+                      'notesInput',
+                      'submitButton',
+                      'existingDomainRow',
+                    ],
                   },
-                  required: ['id', 'action', 'labelOrSelector'],
+                  automationSteps: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string' },
+                        action: {
+                          type: 'string',
+                          enum: [
+                            'fill_url',
+                            'fill_gp_price',
+                            'fill_li_price',
+                            'select_niche',
+                            'select_site_type',
+                            'select_language',
+                            'select_country',
+                            'select_link_type',
+                            'fill_notes',
+                            'click_toggle_or_radio',
+                            'click_button',
+                            'wait',
+                          ],
+                        },
+                        labelOrSelector: { type: 'string' },
+                        valueHint: { type: 'string' },
+                        waitMs: { type: 'integer' },
+                      },
+                      required: ['id', 'action', 'labelOrSelector'],
+                    },
+                  },
+                  recommendedMode: {
+                    type: 'string',
+                    enum: ['extension', 'csv_extension', 'api'],
+                  },
+                  delaySeconds: { type: 'integer' },
+                  setupSummary: { type: 'string' },
                 },
+                required: ['selectors', 'automationSteps', 'recommendedMode', 'delaySeconds', 'setupSummary'],
               },
-              recommendedMode: {
-                type: 'string',
-                enum: ['extension', 'csv_extension', 'api'],
-              },
-              delaySeconds: { type: 'integer' },
-              setupSummary: { type: 'string' },
             },
-            required: ['selectors', 'automationSteps', 'recommendedMode', 'delaySeconds', 'setupSummary'],
-          },
-        },
-      });
+          })
+      );
 
       const text = interaction.output_text?.trim() || '{}';
-      res.json(JSON.parse(text));
+      res.json({ ...JSON.parse(text), _geminiKeyUsed: keyUsedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI platform setup failed';
       res.status(500).json({ error: msg });
@@ -1430,37 +1589,40 @@ async function createApp() {
         .filter(Boolean)
         .slice(0, 150);
 
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        system_instruction:
-          'You match a publisher website attribute (such as niche/category, site type like Blog vs SaaS, language, or country) to the closest RELEVANT option(s) inside a marketplace dropdown list. Choose ONLY strings copied verbatim from `availableOptions`. If exact name is missing, pick the semantically closest valid option(s) (e.g. "SaaS" -> "Software" or "Technology", "Tech" -> "Computers & Internet" or "IT"). Avoid picking generic placeholders like "Select..." or unrelated banned niches.',
-        input: JSON.stringify({
-          fieldName: String(fieldName || 'category'),
-          desiredValues: Array.isArray(desiredValues) ? desiredValues.slice(0, 6) : [String(desiredValues || '')],
-          siteContext: siteContext || {},
-          availableOptions: cleanOptions,
-        }),
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              bestMatches: {
-                type: 'array',
-                items: { type: 'string' },
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'match-option', syncToken: token },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction:
+              'You match a publisher website attribute (such as niche/category, site type like Blog vs SaaS, language, or country) to the closest RELEVANT option(s) inside a marketplace dropdown list. Choose ONLY strings copied verbatim from `availableOptions`. If exact name is missing, pick the semantically closest valid option(s) (e.g. "SaaS" -> "Software" or "Technology", "Tech" -> "Computers & Internet" or "IT"). Avoid picking generic placeholders like "Select..." or unrelated banned niches.',
+            input: JSON.stringify({
+              fieldName: String(fieldName || 'category'),
+              desiredValues: Array.isArray(desiredValues) ? desiredValues.slice(0, 6) : [String(desiredValues || '')],
+              siteContext: siteContext || {},
+              availableOptions: cleanOptions,
+            }),
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  bestMatches: {
+                    type: 'array',
+                    items: { type: 'string' },
+                  },
+                  reason: { type: 'string' },
+                },
+                required: ['bestMatches', 'reason'],
               },
-              reason: { type: 'string' },
             },
-            required: ['bestMatches', 'reason'],
-          },
-        },
-      });
+          })
+      );
 
       const text = interaction.output_text?.trim() || '{"bestMatches":[],"reason":""}';
-      res.json(JSON.parse(text));
+      res.json({ ...JSON.parse(text), _geminiKeyUsed: keyUsedLabel });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI option match failed';
       res.status(500).json({ error: msg });
@@ -1531,6 +1693,66 @@ async function createApp() {
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Multi-platform check failed';
       res.status(502).json({ error: msg });
+    }
+  });
+
+  // 19. Multi-Key Gemini Pool Sync & Daily Quota Usage Summary
+  app.post('/api/quotas/sync-keys', (req, res) => {
+    const tokenRaw = req.headers['x-sync-token'] || req.body?.syncToken;
+    if (!isValidToken(tokenRaw)) {
+      res.status(401).json({ error: 'Valid syncToken is required.' });
+      return;
+    }
+    const keys = Array.isArray(req.body?.geminiKeys)
+      ? (req.body.geminiKeys as UserGeminiKeyEntry[])
+      : [];
+    setWorkspaceGeminiKeys(tokenRaw, keys);
+    res.json({ ok: true, summary: getGeminiUsageSummary(tokenRaw, keys) });
+  });
+
+  app.get('/api/quotas/summary', (req, res) => {
+    const tokenRaw = req.headers['x-sync-token'] || req.query.token;
+    const syncToken = isValidToken(tokenRaw) ? tokenRaw : undefined;
+    res.json({ ok: true, summary: getGeminiUsageSummary(syncToken) });
+  });
+
+  app.post('/api/quotas/reset', (req, res) => {
+    const tokenRaw = req.headers['x-sync-token'] || req.body?.syncToken;
+    const syncToken = isValidToken(tokenRaw) ? tokenRaw : undefined;
+    const fingerprint = typeof req.body?.fingerprint === 'string' ? req.body.fingerprint : undefined;
+    resetKeyDailyCounter(fingerprint);
+    res.json({ ok: true, summary: getGeminiUsageSummary(syncToken) });
+  });
+
+  app.post('/api/quotas/test-gemini', async (req, res) => {
+    try {
+      const { apiKey } = req.body || {};
+      if (typeof apiKey !== 'string' || apiKey.trim().length < 12) {
+        res.status(400).json({ ok: false, error: 'Enter a valid Gemini API key first.' });
+        return;
+      }
+      const resp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        {
+          method: 'GET',
+          headers: { 'x-goog-api-key': apiKey.trim() },
+        }
+      );
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        res.status(400).json({
+          ok: false,
+          error: `Gemini key check HTTP ${resp.status}: ${errText.slice(0, 180)}`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        message: 'Gemini API key is valid and ready for automatic failover!',
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Key verification failed';
+      res.status(502).json({ ok: false, error: msg });
     }
   });
 

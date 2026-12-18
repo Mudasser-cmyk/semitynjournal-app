@@ -58,7 +58,7 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey',
-          'linkwatcherApiKey', 'customLookupApis', 'updatedAt'
+          'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == userId
@@ -68,6 +68,7 @@ service cloud.firestore {
         && data.collaboratorApiKey is string && data.collaboratorApiKey.size() <= 256
         && (!('linkwatcherApiKey' in data) || (data.linkwatcherApiKey is string && data.linkwatcherApiKey.size() <= 256))
         && (!('customLookupApis' in data) || (data.customLookupApis is list && data.customLookupApis.size() <= 15 && (data.customLookupApis.size() == 0 || data.customLookupApis[0] is map)))
+        && (!('geminiApiKeys' in data) || (data.geminiApiKeys is list && data.geminiApiKeys.size() <= 10 && (data.geminiApiKeys.size() == 0 || data.geminiApiKeys[0] is map)))
         && data.updatedAt is timestamp;
     }
 
@@ -273,7 +274,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey',
-            'linkwatcherApiKey', 'customLookupApis', 'updatedAt'
+            'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && docId == 'secrets';
       }

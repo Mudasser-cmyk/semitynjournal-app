@@ -1,6 +1,6 @@
 import { Check, Copy, Play, RefreshCw, Send } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
-import { computePlatformPrice, normalizeDomain } from '../data/platformPresets';
+import { computePlatformPrice, inferSiteType, normalizeDomain } from '../data/platformPresets';
 import type {
   CampaignQueueItem,
   CampaignRun,
@@ -198,6 +198,7 @@ export function CampaignsView({
         ...it,
         country: full?.country || 'Global',
         linkType: full?.linkType || 'Dofollow',
+        siteType: inferSiteType(full || it),
         turnaroundDays: full?.turnaroundDays || 3,
         editorialNotes: full?.editorialNotes || '',
         da: full?.da || 0,
@@ -464,7 +465,16 @@ export function CampaignsView({
               {activePlatform.duplicatePolicy === 'skip_existing'
                 ? 'Skip sites already on platform'
                 : 'Update price / re-add existing sites'}
+              {Array.isArray(activePlatform.automationSteps) &&
+              activePlatform.automationSteps.length > 0
+                ? ` · ${activePlatform.automationSteps.length} AI step(s)`
+                : ''}
             </div>
+            {activePlatform.slug === 'growwer' && (
+              <div className="text-amber-700 font-medium">
+                Note: Growwer API submits exact numeric prices as EUR.
+              </div>
+            )}
           </div>
         )}
 

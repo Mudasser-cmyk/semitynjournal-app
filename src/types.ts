@@ -10,6 +10,26 @@ export type QueueItemStatus =
   | 'skipped'
   | 'failed';
 
+export interface AutomationStep {
+  id: string;
+  action:
+    | 'fill_url'
+    | 'fill_gp_price'
+    | 'fill_li_price'
+    | 'select_niche'
+    | 'select_site_type'
+    | 'select_language'
+    | 'select_country'
+    | 'select_link_type'
+    | 'fill_notes'
+    | 'click_toggle_or_radio'
+    | 'click_button'
+    | 'wait';
+  labelOrSelector: string;
+  valueHint?: string;
+  waitMs?: number;
+}
+
 export interface PlatformSelectors {
   urlInput: string;
   gpPriceInput: string;
@@ -21,10 +41,22 @@ export interface PlatformSelectors {
   existingDomainRow: string;
 }
 
+export interface CustomLookupApiConfig {
+  id: string;
+  name: string;
+  endpointUrl: string;
+  apiKey: string;
+  protocol: 'mcp' | 'rest_get';
+  authScheme: 'bearer' | 'x_api_key';
+  enabled: boolean;
+}
+
 export interface UserProfile {
   uid: string;
   displayName: string;
   syncToken: string;
+  linkedSheetUrl?: string;
+  linkedSheetName?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -34,6 +66,8 @@ export interface UserIntegrationSecrets {
   growwerApiKey: string;
   linkioApiKey: string;
   collaboratorApiKey: string;
+  linkwatcherApiKey?: string;
+  customLookupApis?: CustomLookupApiConfig[];
   updatedAt?: unknown;
 }
 
@@ -53,6 +87,7 @@ export interface PublisherSite {
   traffic: number;
   turnaroundDays: number;
   linkType: string;
+  siteType?: string;
   editorialNotes: string;
   samplePostUrl: string;
   createdAt?: unknown;
@@ -74,6 +109,8 @@ export interface PlatformConfig {
   autoSaveEnabled: boolean;
   delaySeconds: number;
   selectors: PlatformSelectors;
+  setupNotes?: string;
+  automationSteps?: AutomationStep[];
   knownExistingDomainsCount: number;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -123,4 +160,45 @@ export interface PlatformKnownSite {
   listedPrice: number;
   source: 'api_sync' | 'mcp_sync' | 'extension_scan' | 'campaign_run';
   lastCheckedAt?: unknown;
+}
+
+export interface PlatformOfferMatch {
+  platformId: string;
+  platformName: string;
+  domain: string;
+  domainVisible: boolean;
+  guestPostPrice: number;
+  linkInsertionPrice: number;
+  writingPrice?: number;
+  totalPrice?: number;
+  currency: string;
+  dr: number;
+  da: number;
+  traffic: number;
+  linkType: string;
+  turnaroundDays?: number;
+  niche?: string;
+  language?: string;
+  country?: string;
+  listingUrl?: string;
+}
+
+export interface PlatformCheckDiagnostic {
+  platformId: string;
+  platformName: string;
+  ok: boolean;
+  matchCount: number;
+  message: string;
+}
+
+export interface DomainPlatformComparison {
+  domain: string;
+  offers: PlatformOfferMatch[];
+  minGpPrice: number;
+  maxGpPrice: number;
+  minLiPrice: number;
+  bestPlatformName: string;
+  dr: number;
+  da: number;
+  traffic: number;
 }

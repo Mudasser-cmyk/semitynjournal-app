@@ -42,25 +42,32 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'syncToken', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'syncToken', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'syncToken', 'linkedSheetUrl', 'linkedSheetName', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.syncToken is string && data.syncToken.size() >= 8 && data.syncToken.size() <= 128 && data.syncToken.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('linkedSheetUrl' in data) || (data.linkedSheetUrl is string && data.linkedSheetUrl.size() <= 1000))
+        && (!('linkedSheetName' in data) || (data.linkedSheetName is string && data.linkedSheetName.size() <= 120))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidSecrets(data, userId) {
       return data.keys().hasAll(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey',
+          'linkwatcherApiKey', 'customLookupApis', 'updatedAt'
+        ])
         && isValidId(data.ownerId)
         && data.ownerId == userId
         && data.ownerId == request.auth.uid
         && data.growwerApiKey is string && data.growwerApiKey.size() <= 256
         && data.linkioApiKey is string && data.linkioApiKey.size() <= 256
         && data.collaboratorApiKey is string && data.collaboratorApiKey.size() <= 256
+        && (!('linkwatcherApiKey' in data) || (data.linkwatcherApiKey is string && data.linkwatcherApiKey.size() <= 256))
+        && (!('customLookupApis' in data) || (data.customLookupApis is list && data.customLookupApis.size() <= 15 && (data.customLookupApis.size() == 0 || data.customLookupApis[0] is map)))
         && data.updatedAt is timestamp;
     }
 
@@ -74,7 +81,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'domain', 'url', 'niche', 'language', 'country',
           'guestPostPrice', 'linkInsertionPrice', 'currency',
-          'da', 'dr', 'traffic', 'turnaroundDays', 'linkType',
+          'da', 'dr', 'traffic', 'turnaroundDays', 'linkType', 'siteType',
           'editorialNotes', 'samplePostUrl', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -93,6 +100,7 @@ service cloud.firestore {
         && (data.traffic is int || data.traffic is float) && data.traffic >= 0
         && (data.turnaroundDays is int || data.turnaroundDays is float) && data.turnaroundDays >= 0 && data.turnaroundDays <= 365
         && data.linkType is string && data.linkType.size() <= 30
+        && (!('siteType' in data) || (data.siteType is string && data.siteType.size() <= 40))
         && data.editorialNotes is string && data.editorialNotes.size() <= 1000
         && data.samplePostUrl is string && data.samplePostUrl.size() <= 500
         && data.createdAt is timestamp
@@ -130,6 +138,7 @@ service cloud.firestore {
           'ownerId', 'slug', 'name', 'mode', 'duplicatePolicy',
           'priceMarkupPercent', 'priceFlatMarkup', 'addSiteUrl', 'mySitesUrl',
           'browserProfile', 'autoSaveEnabled', 'delaySeconds', 'selectors',
+          'setupNotes', 'automationSteps',
           'knownExistingDomainsCount', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -147,6 +156,8 @@ service cloud.firestore {
         && data.autoSaveEnabled is bool
         && (data.delaySeconds is int || data.delaySeconds is float) && data.delaySeconds >= 1 && data.delaySeconds <= 120
         && isValidSelectors(data.selectors)
+        && (!('setupNotes' in data) || (data.setupNotes is string && data.setupNotes.size() <= 1000))
+        && (!('automationSteps' in data) || (data.automationSteps is list && data.automationSteps.size() <= 20 && (data.automationSteps.size() == 0 || data.automationSteps[0] is map)))
         && (data.knownExistingDomainsCount is int || data.knownExistingDomainsCount is float) && data.knownExistingDomainsCount >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -239,7 +250,10 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'syncToken', 'updatedAt']);
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'syncToken', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['linkedSheetUrl', 'linkedSheetName', 'updatedAt'])
+        );
       allow delete: if false;
 
       // Private external API secrets
@@ -258,7 +272,8 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'
+            'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey',
+            'linkwatcherApiKey', 'customLookupApis', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && docId == 'secrets';
       }
@@ -283,7 +298,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'domain', 'url', 'niche', 'language', 'country',
             'guestPostPrice', 'linkInsertionPrice', 'currency',
-            'da', 'dr', 'traffic', 'turnaroundDays', 'linkType',
+            'da', 'dr', 'traffic', 'turnaroundDays', 'linkType', 'siteType',
             'editorialNotes', 'samplePostUrl', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(siteId);
@@ -311,7 +326,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'mode', 'duplicatePolicy', 'priceMarkupPercent', 'priceFlatMarkup',
               'addSiteUrl', 'mySitesUrl', 'browserProfile', 'autoSaveEnabled',
-              'delaySeconds', 'selectors', 'updatedAt'
+              'delaySeconds', 'selectors', 'setupNotes', 'automationSteps', 'updatedAt'
             ])
             || incoming().diff(existing()).affectedKeys().hasOnly(['knownExistingDomainsCount', 'updatedAt'])
           );

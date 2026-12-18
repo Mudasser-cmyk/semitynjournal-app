@@ -14,11 +14,14 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.2.0',
+    version: '2.4.0',
     description:
-      'Auto-fills and submits publisher websites & prices 1-by-1 across link-building marketplaces using your logged-in browser session.',
+      'Multi-platform 1-by-1 publisher auto-uploader with searchable dropdowns, AI category matching, and background step runner.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
+    background: {
+      service_worker: 'background.js',
+    },
     action: {
       default_popup: 'popup.html',
       default_title: 'SemitynJournal Auto-Uploader',
@@ -68,10 +71,17 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
         <button id="scanBtn" class="btn btn-secondary">Scan Existing Sites</button>
       </div>
 
+      <label class="platform-picker-label">Active Platform Queue
+        <select id="platformSelect" class="platform-select">
+          <option value="">No queued platform yet</option>
+        </select>
+      </label>
+
       <div id="campaignMeta" class="meta-box">
         <div class="meta-line"><strong>Campaign:</strong> <span id="campName">Not synced yet</span></div>
         <div class="meta-line"><strong>Platform:</strong> <span id="campPlatform">—</span></div>
         <div class="meta-line"><strong>Duplicate Rule:</strong> <span id="campPolicy">—</span></div>
+        <div class="meta-line"><strong>Steps Configured:</strong> <span id="campSteps">Smart Auto-Detect</span></div>
         <div class="meta-line"><strong>Queue:</strong> <span id="campCounts">0 pending / 0 total</span></div>
       </div>
 
@@ -116,7 +126,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
         <button id="highlightBtn" class="btn btn-secondary">Test Form Fields</button>
       </div>
       <p class="hint">
-        Install this exact ZIP in any Chromium browser (Chrome, Edge, Brave, Opera, AdsPower, Dolphin Anty). Each browser can keep its own logged-in platform accounts.
+        Install this exact ZIP in any Chromium browser (Chrome, Edge, Brave, Opera, AdsPower, Dolphin Anty). Auto-Runner continues running in the background even if the popup closes or the form redirects.
       </p>
     </section>
 
@@ -126,7 +136,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
       </label>
       <button id="loadBundleBtn" class="btn btn-primary">Load Offline Bundle</button>
       <p class="hint">
-        If your workspace container sleeps or you prefer offline mode, export a Campaign Bundle from SemitynJournal and paste it here.
+        If your workspace sleeps or you prefer offline mode, export a Campaign Bundle from SemitynJournal and paste it here.
       </p>
     </section>
   </div>
@@ -138,7 +148,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const popupCss = `* { box-sizing: border-box; }
 body {
   margin: 0;
-  width: 390px;
+  width: 396px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: #f8fafc;
   color: #0f172a;
@@ -186,6 +196,24 @@ body {
 .panel { display: none; }
 .panel.active { display: block; }
 .row-between { display: flex; gap: 8px; margin-bottom: 10px; }
+.platform-picker-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 8px;
+}
+.platform-select {
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 600;
+}
 .btn {
   flex: 1;
   border: 1px solid #cbd5e1;
@@ -229,7 +257,7 @@ body {
 .action-bar { display: flex; gap: 6px; margin-bottom: 10px; }
 .queue-header { font-size: 11px; font-weight: 700; color: #475569; margin-bottom: 4px; }
 .queue-list {
-  max-height: 148px;
+  max-height: 140px;
   overflow-y: auto;
   background: #ffffff;
   border: 1px solid #e2e8f0;
@@ -277,16 +305,443 @@ body {
 .hint { font-size: 11px; color: #64748b; line-height: 1.45; margin-top: 8px; }
 `;
 
+  const backgroundJs = `const DEFAULT_CONFIG = ${JSON.stringify(defaultConfig, null, 2)};
+
+let stopRequested = false;
+let isLoopRunning = false;
+
+function normalizeDomain(url) {
+  return String(url || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\\/\\//, '')
+    .replace(/^www\\./, '')
+    .split('/')[0]
+    .split('?')[0];
+}
+
+function getPlatformKey(payload) {
+  if (!payload) return 'default';
+  return String(payload.platform?.id || payload.campaign?.platformId || payload.platform?.slug || 'default');
+}
+
+async function getConfig() {
+  const stored = await chrome.storage.local.get(['sjConfig']);
+  const base = { ...DEFAULT_CONFIG, ...(stored.sjConfig || {}) };
+  if (
+    DEFAULT_CONFIG.syncToken &&
+    !DEFAULT_CONFIG.syncToken.startsWith('sj_demo_token') &&
+    (!base.syncToken || base.syncToken.startsWith('sj_demo_token'))
+  ) {
+    base.syncToken = DEFAULT_CONFIG.syncToken;
+    base.appUrl = DEFAULT_CONFIG.appUrl;
+  }
+  return base;
+}
+
+async function setAutoRunState(patch) {
+  const stored = await chrome.storage.local.get(['sjAutoRun']);
+  const next = {
+    active: false,
+    platformId: '',
+    tabId: 0,
+    delaySeconds: 4,
+    autoSave: true,
+    statusText: 'Ready.',
+    currentDomain: '',
+    ...(stored.sjAutoRun || {}),
+    ...patch
+  };
+  await chrome.storage.local.set({ sjAutoRun: next });
+  return next;
+}
+
+async function saveIncomingPayload(payload) {
+  if (!payload || !payload.campaign || !Array.isArray(payload.items)) return false;
+  const stored = await chrome.storage.local.get(['sjConfig', 'sjQueuesByPlatform', 'sjActivePlatformId']);
+  const nextConfig = {
+    ...DEFAULT_CONFIG,
+    ...(stored.sjConfig || {}),
+    ...(payload.appUrl ? { appUrl: String(payload.appUrl).replace(/\\/+$/, '') } : {}),
+    ...(payload.syncToken ? { syncToken: String(payload.syncToken).trim() } : {})
+  };
+  const platKey = getPlatformKey(payload);
+  const queuesByPlatform = { ...(stored.sjQueuesByPlatform || {}) };
+
+  const incomingSlices = payload.queuesByPlatform && typeof payload.queuesByPlatform === 'object'
+    ? payload.queuesByPlatform
+    : null;
+  if (incomingSlices) {
+    for (const [k, slice] of Object.entries(incomingSlices)) {
+      if (slice && slice.campaign && Array.isArray(slice.items)) {
+        queuesByPlatform[k] = {
+          campaign: slice.campaign,
+          platform: slice.platform || null,
+          items: slice.items,
+          knownDomains: Array.isArray(slice.knownDomains) ? slice.knownDomains.map(normalizeDomain) : [],
+          pushedAt: Number(slice.pushedAt || Date.now())
+        };
+      }
+    }
+  }
+
+  queuesByPlatform[platKey] = {
+    campaign: { ...payload.campaign, _pushedAt: payload.pushedAt || Date.now() },
+    platform: payload.platform || null,
+    items: payload.items,
+    knownDomains: Array.isArray(payload.knownDomains) ? payload.knownDomains.map(normalizeDomain) : [],
+    pushedAt: Number(payload.pushedAt || Date.now())
+  };
+
+  const activeKey = platKey || stored.sjActivePlatformId || Object.keys(queuesByPlatform)[0] || '';
+  const activeSlice = queuesByPlatform[activeKey] || queuesByPlatform[platKey];
+
+  await chrome.storage.local.set({
+    sjConfig: nextConfig,
+    sjQueuesByPlatform: queuesByPlatform,
+    sjActivePlatformId: activeKey,
+    sjCampaign: activeSlice.campaign,
+    sjPlatform: activeSlice.platform,
+    sjItems: activeSlice.items,
+    sjKnown: activeSlice.knownDomains
+  });
+  return true;
+}
+
+async function selectPlatformQueue(platformId) {
+  const stored = await chrome.storage.local.get(['sjQueuesByPlatform']);
+  const queues = stored.sjQueuesByPlatform || {};
+  const slice = queues[platformId];
+  if (!slice) return false;
+  await chrome.storage.local.set({
+    sjActivePlatformId: platformId,
+    sjCampaign: slice.campaign,
+    sjPlatform: slice.platform,
+    sjItems: slice.items,
+    sjKnown: slice.knownDomains || []
+  });
+  return true;
+}
+
+async function updateItemStatusInStorage(platformId, itemId, domain, status, message) {
+  const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjActivePlatformId']);
+  const queues = { ...(stored.sjQueuesByPlatform || {}) };
+  const slice = queues[platformId];
+  if (slice) {
+    slice.items = (slice.items || []).map(it => it.id === itemId ? { ...it, status, message } : it);
+    const norm = normalizeDomain(domain);
+    if ((status === 'added' || status === 'updated') && norm) {
+      slice.knownDomains = Array.from(new Set([...(slice.knownDomains || []), norm]));
+    }
+    queues[platformId] = slice;
+  }
+  const updateObj = { sjQueuesByPlatform: queues };
+  if (!stored.sjActivePlatformId || stored.sjActivePlatformId === platformId) {
+    if (slice) {
+      updateObj.sjItems = slice.items;
+      updateObj.sjKnown = slice.knownDomains;
+    }
+  }
+  await chrome.storage.local.set(updateObj);
+
+  const cfg = await getConfig();
+  const baseUrl = (cfg.appUrl || '').replace(/\\/+$/, '');
+  const token = (cfg.syncToken || '').trim();
+  if (baseUrl && token && slice?.campaign) {
+    await fetch(baseUrl + '/api/extension/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sync-token': token },
+      body: JSON.stringify({
+        campaignId: slice.campaign.id,
+        platformId: slice.campaign.platformId || platformId,
+        itemId,
+        domain,
+        status,
+        message,
+        browserProfile: cfg.browserProfile || 'Chrome Profile 1'
+      })
+    }).catch(() => {});
+  }
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise(resolve => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }
+    }, timeoutMs);
+
+    function listener(updatedId, info) {
+      if (updatedId === tabId && info.status === 'complete' && !done) {
+        done = true;
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        setTimeout(resolve, 750);
+      }
+    }
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+async function ensureAddSiteFormReady(tabId, platform) {
+  const addUrl = (platform?.addSiteUrl || '').trim();
+  if (!addUrl) return;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const currentUrl = (tab?.url || '').split('#')[0].replace(/\\/+$/, '');
+    const targetClean = addUrl.split('#')[0].replace(/\\/+$/, '');
+    const targetHost = new URL(targetClean).hostname;
+    const currentHost = currentUrl.startsWith('http') ? new URL(currentUrl).hostname : '';
+    const onTargetPage = currentUrl.includes(targetClean) || (currentHost === targetHost && currentUrl.endsWith(new URL(targetClean).pathname));
+    if (!onTargetPage) {
+      await chrome.tabs.update(tabId, { url: addUrl });
+      await waitForTabComplete(tabId, 15000);
+    }
+  } catch {
+    // Ignore invalid URL comparisons and continue with active tab
+  }
+}
+
+async function sendMessageToTabSafe(tabId, payload) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, payload);
+  } catch {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+    await new Promise(r => setTimeout(r, 250));
+    return await chrome.tabs.sendMessage(tabId, payload);
+  }
+}
+
+async function processNextForPlatform(platformId, tabId, autoSave) {
+  const stored = await chrome.storage.local.get(['sjQueuesByPlatform']);
+  const queues = stored.sjQueuesByPlatform || {};
+  const slice = queues[platformId];
+  if (!slice || !Array.isArray(slice.items)) {
+    await setAutoRunState({ active: false, statusText: 'No queued items found for selected platform.' });
+    return { continueLoop: false };
+  }
+
+  const next = slice.items.find(i => i.status === 'pending');
+  if (!next) {
+    await setAutoRunState({ active: false, currentDomain: '', statusText: 'All queued sites processed for ' + (slice.platform?.name || 'platform') + '.' });
+    return { continueLoop: false };
+  }
+
+  const dom = normalizeDomain(next.domain);
+  const existsOnPlatform = (slice.knownDomains || []).includes(dom);
+  const policy = slice.campaign?.duplicatePolicy || 'skip_existing';
+
+  if (existsOnPlatform && policy === 'skip_existing') {
+    await updateItemStatusInStorage(platformId, next.id, next.domain, 'already_listed', 'Skipped: Already listed on platform');
+    await setAutoRunState({ currentDomain: dom, statusText: 'Skipped existing: ' + dom });
+    return { continueLoop: true };
+  }
+
+  await setAutoRunState({ currentDomain: dom, statusText: 'Preparing form for ' + dom + '...' });
+  await ensureAddSiteFormReady(tabId, slice.platform);
+
+  const cfg = await getConfig();
+  try {
+    const result = await sendMessageToTabSafe(tabId, {
+      type: 'FILL_SITE',
+      platformId,
+      platformSlug: slice.platform?.slug || '',
+      site: next,
+      selectors: slice.platform?.selectors || {},
+      automationSteps: Array.isArray(slice.platform?.automationSteps) ? slice.platform.automationSteps : [],
+      autoSave
+    });
+
+    if (!result || !result.ok) {
+      if (result?.needsManualReview) {
+        const msg = result.error || 'Complete highlighted dropdowns & click Save';
+        const queuesUpdated = { ...(stored.sjQueuesByPlatform || {}) };
+        if (queuesUpdated[platformId]) {
+          queuesUpdated[platformId].items = queuesUpdated[platformId].items.map(it =>
+            it.id === next.id ? { ...it, message: msg } : it
+          );
+          await chrome.storage.local.set({ sjQueuesByPlatform: queuesUpdated, sjItems: queuesUpdated[platformId].items });
+        }
+        await setAutoRunState({
+          active: false,
+          currentDomain: dom,
+          statusText: 'Paused for review on ' + dom + ': ' + msg
+        });
+        return { continueLoop: false };
+      }
+
+      const failMsg = result?.error || 'Could not locate form fields on tab';
+      await updateItemStatusInStorage(platformId, next.id, next.domain, 'failed', failMsg);
+      await setAutoRunState({ currentDomain: dom, statusText: 'Failed ' + dom + ': ' + failMsg });
+      return { continueLoop: true };
+    }
+
+    const finalStatus = existsOnPlatform && policy === 'update_or_readd' ? 'updated' : 'added';
+    const note = autoSave
+      ? (result.clickedSubmit ? 'Auto-filled & submitted via ' + cfg.browserProfile : 'Filled; click Save manually')
+      : 'Auto-filled (Auto-Save paused)';
+    await updateItemStatusInStorage(platformId, next.id, next.domain, finalStatus, note);
+    await setAutoRunState({
+      currentDomain: dom,
+      statusText: (finalStatus === 'updated' ? 'Updated ' : 'Submitted ') + dom
+    });
+    return { continueLoop: true };
+  } catch (err) {
+    const errMsg = err?.message || 'Tab execution error';
+    await updateItemStatusInStorage(platformId, next.id, next.domain, 'failed', errMsg);
+    await setAutoRunState({ currentDomain: dom, statusText: 'Error ' + dom + ': ' + errMsg });
+    return { continueLoop: true };
+  }
+}
+
+async function runAutoLoop(platformId, tabId, delaySeconds, autoSave) {
+  if (isLoopRunning) return;
+  isLoopRunning = true;
+  stopRequested = false;
+
+  await setAutoRunState({
+    active: true,
+    platformId,
+    tabId,
+    delaySeconds,
+    autoSave,
+    statusText: 'Starting 1-by-1 auto runner...'
+  });
+
+  const safeDelay = Math.max(1, Number(delaySeconds) || 4);
+
+  try {
+    while (!stopRequested) {
+      const outcome = await processNextForPlatform(platformId, tabId, autoSave);
+      if (!outcome.continueLoop || stopRequested) break;
+
+      const stored = await chrome.storage.local.get(['sjQueuesByPlatform']);
+      const slice = (stored.sjQueuesByPlatform || {})[platformId];
+      const stillPending = (slice?.items || []).some(i => i.status === 'pending');
+      if (!stillPending || stopRequested) {
+        await setAutoRunState({ active: false, currentDomain: '', statusText: 'All queued sites processed.' });
+        break;
+      }
+
+      await setAutoRunState({ statusText: 'Waiting ' + safeDelay + 's before next site...' });
+      await new Promise(r => setTimeout(r, safeDelay * 1000));
+    }
+  } finally {
+    isLoopRunning = false;
+    stopRequested = false;
+    const current = await chrome.storage.local.get(['sjAutoRun']);
+    if (current.sjAutoRun?.active) {
+      await setAutoRunState({ active: false });
+    }
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || !msg.type) return false;
+
+  if (msg.type === 'BRIDGE_PUSH_QUEUE') {
+    saveIncomingPayload(msg.payload).then(ok => sendResponse({ ok }));
+    return true;
+  }
+
+  if (msg.type === 'SELECT_PLATFORM_QUEUE') {
+    selectPlatformQueue(msg.platformId).then(ok => sendResponse({ ok }));
+    return true;
+  }
+
+  if (msg.type === 'PROCESS_ONE_SITE') {
+    processNextForPlatform(msg.platformId, msg.tabId, Boolean(msg.autoSave)).then(res => sendResponse({ ok: true, ...res }));
+    return true;
+  }
+
+  if (msg.type === 'START_AUTO_LOOP') {
+    runAutoLoop(msg.platformId, msg.tabId, msg.delaySeconds || 4, msg.autoSave !== false);
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (msg.type === 'STOP_AUTO_LOOP') {
+    stopRequested = true;
+    setAutoRunState({ active: false, statusText: 'Stopped by user.' }).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.type === 'MARK_ITEM_STATUS') {
+    updateItemStatusInStorage(msg.platformId, msg.itemId, msg.domain, msg.status, msg.message)
+      .then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.type === 'MATCH_DROPDOWN_OPTIONS') {
+    (async () => {
+      try {
+        const cfg = await getConfig();
+        const baseUrl = (cfg.appUrl || '').replace(/\\/+$/, '');
+        const token = (cfg.syncToken || '').trim();
+        const options = Array.isArray(msg.availableOptions) ? msg.availableOptions.slice(0, 150) : [];
+        if (!baseUrl || !token || options.length === 0) {
+          sendResponse({ ok: false, bestMatches: [] });
+          return;
+        }
+        const cacheKey = [
+          msg.platformId || 'default',
+          msg.fieldName || 'category',
+          (msg.desiredValues || []).join(',').toLowerCase().slice(0, 80),
+          options.slice(0, 12).join('|').toLowerCase().slice(0, 120)
+        ].join('::');
+
+        const stored = await chrome.storage.local.get(['sjOptionCache']);
+        const cache = stored.sjOptionCache || {};
+        if (Array.isArray(cache[cacheKey]) && cache[cacheKey].length > 0) {
+          sendResponse({ ok: true, bestMatches: cache[cacheKey], cached: true });
+          return;
+        }
+
+        const resp = await fetch(baseUrl + '/api/extension/match-option', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sync-token': token },
+          body: JSON.stringify({
+            fieldName: msg.fieldName || 'category',
+            desiredValues: msg.desiredValues || [],
+            siteContext: msg.siteContext || {},
+            availableOptions: options
+          })
+        });
+        const data = await resp.json();
+        const matches = Array.isArray(data?.bestMatches) ? data.bestMatches : [];
+        if (matches.length > 0) {
+          const keys = Object.keys(cache);
+          if (keys.length > 150) delete cache[keys[0]];
+          cache[cacheKey] = matches;
+          await chrome.storage.local.set({ sjOptionCache: cache });
+        }
+        sendResponse({ ok: resp.ok, bestMatches: matches, reason: data?.reason || '' });
+      } catch {
+        sendResponse({ ok: false, bestMatches: [] });
+      }
+    })();
+    return true;
+  }
+
+  return false;
+});
+`;
+
   const popupJs = `const DEFAULT_CONFIG = ${JSON.stringify(defaultConfig, null, 2)};
 
 let state = {
   config: { ...DEFAULT_CONFIG },
+  queuesByPlatform: {},
+  activePlatformId: '',
   campaign: null,
   platform: null,
   knownDomains: [],
   items: [],
-  running: false,
-  stopRequested: false
+  autoRun: { active: false, statusText: '' }
 };
 
 function log(msg) {
@@ -305,104 +760,42 @@ function normalizeDomain(url) {
     .split('?')[0];
 }
 
-async function applyBridgePayload(data) {
-  if (!data || !data.campaign) return false;
-  if (data.appUrl && data.syncToken) {
-    state.config.appUrl = String(data.appUrl).replace(/\\/+$/, '');
-    state.config.syncToken = String(data.syncToken).trim();
-    document.getElementById('appUrlInput').value = state.config.appUrl;
-    document.getElementById('syncTokenInput').value = state.config.syncToken;
-    await chrome.storage.local.set({ sjConfig: state.config });
+function renderPlatformSelector() {
+  const selEl = document.getElementById('platformSelect');
+  const entries = Object.entries(state.queuesByPlatform || {});
+  if (entries.length === 0) {
+    selEl.innerHTML = '<option value="">No queued platform yet</option>';
+    return;
   }
-  state.campaign = data.campaign;
-  state.platform = data.platform;
-  state.items = Array.isArray(data.items) ? data.items : [];
-  state.knownDomains = (data.knownDomains || []).map(normalizeDomain);
-  if (state.platform) {
-    document.getElementById('autoSaveCheck').checked = state.platform.autoSaveEnabled !== false;
-    document.getElementById('delayInput').value = state.platform.delaySeconds || 4;
-  }
-  await persistQueue();
-  renderQueue();
-  return true;
-}
-
-async function pullFromOpenAppTab() {
-  try {
-    const allTabs = await chrome.tabs.query({});
-    for (const t of allTabs) {
-      if (!t.id || !t.url || !t.url.startsWith('http')) continue;
-      try {
-        const res = await chrome.tabs.sendMessage(t.id, { type: 'READ_WEB_QUEUE' });
-        if (res && res.ok && res.payload && res.payload.campaign) {
-          const existingPushedAt = Number(state.campaign?._pushedAt || 0);
-          const incomingPushedAt = Number(res.payload.pushedAt || Date.now());
-          if (!state.campaign || incomingPushedAt >= existingPushedAt || res.payload.campaign.id !== state.campaign.id) {
-            res.payload.campaign._pushedAt = incomingPushedAt;
-            await applyBridgePayload(res.payload);
-            return true;
-          }
-        }
-      } catch {
-        // Tab does not have SemitynJournal bridge data
-      }
-    }
-  } catch {
-    // Ignore tab query failure
-  }
-  return false;
-}
-
-async function loadLocalState() {
-  const stored = await chrome.storage.local.get(['sjConfig', 'sjCampaign', 'sjPlatform', 'sjItems', 'sjKnown']);
-  if (stored.sjConfig) {
-    const merged = { ...DEFAULT_CONFIG, ...stored.sjConfig };
-    if (
-      DEFAULT_CONFIG.syncToken &&
-      !DEFAULT_CONFIG.syncToken.startsWith('sj_demo_token') &&
-      (!stored.sjConfig.syncToken || stored.sjConfig.syncToken.startsWith('sj_demo_token'))
-    ) {
-      merged.syncToken = DEFAULT_CONFIG.syncToken;
-      merged.appUrl = DEFAULT_CONFIG.appUrl;
-    }
-    state.config = merged;
-  }
-  if (stored.sjCampaign) state.campaign = stored.sjCampaign;
-  if (stored.sjPlatform) state.platform = stored.sjPlatform;
-  if (Array.isArray(stored.sjItems)) state.items = stored.sjItems;
-  if (Array.isArray(stored.sjKnown)) state.knownDomains = stored.sjKnown;
-
-  document.getElementById('appUrlInput').value = state.config.appUrl || '';
-  document.getElementById('syncTokenInput').value = state.config.syncToken || '';
-  document.getElementById('browserProfileInput').value = state.config.browserProfile || 'Chrome Profile 1';
-  document.getElementById('profileTag').textContent = state.config.browserProfile || 'Extension Bridge';
-  if (state.platform) {
-    document.getElementById('autoSaveCheck').checked = state.platform.autoSaveEnabled !== false;
-    document.getElementById('delayInput').value = state.platform.delaySeconds || 4;
-  }
-  renderQueue();
-
-  // Auto-sync immediately when popup opens: check open SemitynJournal tab first, then server bridge
-  const pulledFromTab = await pullFromOpenAppTab();
-  if (pulledFromTab) {
-    document.getElementById('connStatus').textContent = 'Synced';
-    log('Loaded ' + state.items.length + ' site(s) for ' + state.campaign.platformName + '.');
-  }
-  await syncQueue({ silentIfLocalExists: true });
+  selEl.innerHTML = entries.map(([pid, slice]) => {
+    const pending = (slice.items || []).filter(i => i.status === 'pending').length;
+    const pname = slice.platform?.name || slice.campaign?.platformName || pid;
+    return '<option value="' + pid + '"' + (pid === state.activePlatformId ? ' selected' : '') + '>' +
+      pname + ' (' + pending + ' pending / ' + (slice.items || []).length + ' total)</option>';
+  }).join('');
 }
 
 function renderQueue() {
+  renderPlatformSelector();
   const campName = document.getElementById('campName');
   const campPlatform = document.getElementById('campPlatform');
   const campPolicy = document.getElementById('campPolicy');
+  const campSteps = document.getElementById('campSteps');
   const campCounts = document.getElementById('campCounts');
   const list = document.getElementById('queueList');
+
+  const running = Boolean(state.autoRun?.active);
+  document.getElementById('startLoopBtn').disabled = running;
+  document.getElementById('fillOneBtn').disabled = running;
+  document.getElementById('stopLoopBtn').disabled = !running;
 
   if (!state.campaign) {
     campName.textContent = 'Not synced yet';
     campPlatform.textContent = '—';
     campPolicy.textContent = '—';
+    campSteps.textContent = 'Smart Auto-Detect';
     campCounts.textContent = '0 pending / 0 total';
+    list.innerHTML = '<div class="empty-msg">Click "Sync Active Queue" to load sites from SemitynJournal.</div>';
     return;
   }
 
@@ -411,6 +804,8 @@ function renderQueue() {
   campPolicy.textContent = state.campaign.duplicatePolicy === 'update_or_readd'
     ? 'Update Price / Re-Add if Exists'
     : 'Skip if Already Exists';
+  const stepCount = Array.isArray(state.platform?.automationSteps) ? state.platform.automationSteps.length : 0;
+  campSteps.textContent = stepCount > 0 ? stepCount + ' AI Step(s) + Smart Fallback' : 'Smart Auto-Detect';
 
   const pending = state.items.filter(i => i.status === 'pending').length;
   campCounts.textContent = pending + ' pending / ' + state.items.length + ' total';
@@ -431,17 +826,100 @@ function renderQueue() {
   \`).join('');
 }
 
-async function persistQueue() {
-  await chrome.storage.local.set({
-    sjCampaign: state.campaign,
-    sjPlatform: state.platform,
-    sjItems: state.items,
-    sjKnown: state.knownDomains
-  });
+async function autoMatchActiveTabPlatform() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !tab.url || !tab.url.startsWith('http')) return;
+    const tabHost = new URL(tab.url).hostname.replace(/^www\\./, '').toLowerCase();
+    const matchEntry = Object.entries(state.queuesByPlatform || {}).find(([, slice]) => {
+      const addUrl = slice.platform?.addSiteUrl || '';
+      const myUrl = slice.platform?.mySitesUrl || '';
+      return (addUrl && addUrl.toLowerCase().includes(tabHost)) || (myUrl && myUrl.toLowerCase().includes(tabHost));
+    });
+    if (matchEntry && matchEntry[0] !== state.activePlatformId) {
+      await chrome.runtime.sendMessage({ type: 'SELECT_PLATFORM_QUEUE', platformId: matchEntry[0] });
+      await hydrateFromStorage();
+    }
+  } catch {
+    // Ignore tab hostname parsing errors
+  }
+}
+
+async function hydrateFromStorage() {
+  const stored = await chrome.storage.local.get([
+    'sjConfig',
+    'sjQueuesByPlatform',
+    'sjActivePlatformId',
+    'sjCampaign',
+    'sjPlatform',
+    'sjItems',
+    'sjKnown',
+    'sjAutoRun'
+  ]);
+  if (stored.sjConfig) {
+    const merged = { ...DEFAULT_CONFIG, ...stored.sjConfig };
+    if (
+      DEFAULT_CONFIG.syncToken &&
+      !DEFAULT_CONFIG.syncToken.startsWith('sj_demo_token') &&
+      (!stored.sjConfig.syncToken || stored.sjConfig.syncToken.startsWith('sj_demo_token'))
+    ) {
+      merged.syncToken = DEFAULT_CONFIG.syncToken;
+      merged.appUrl = DEFAULT_CONFIG.appUrl;
+    }
+    state.config = merged;
+  }
+  state.queuesByPlatform = stored.sjQueuesByPlatform || {};
+  state.activePlatformId = stored.sjActivePlatformId || Object.keys(state.queuesByPlatform)[0] || '';
+  const activeSlice = state.queuesByPlatform[state.activePlatformId];
+  state.campaign = activeSlice?.campaign || stored.sjCampaign || null;
+  state.platform = activeSlice?.platform || stored.sjPlatform || null;
+  state.items = activeSlice?.items || (Array.isArray(stored.sjItems) ? stored.sjItems : []);
+  state.knownDomains = activeSlice?.knownDomains || (Array.isArray(stored.sjKnown) ? stored.sjKnown : []);
+  state.autoRun = stored.sjAutoRun || { active: false, statusText: '' };
+
+  document.getElementById('appUrlInput').value = state.config.appUrl || '';
+  document.getElementById('syncTokenInput').value = state.config.syncToken || '';
+  document.getElementById('browserProfileInput').value = state.config.browserProfile || 'Chrome Profile 1';
+  document.getElementById('profileTag').textContent = state.config.browserProfile || 'Extension Bridge';
+  if (state.platform) {
+    document.getElementById('autoSaveCheck').checked = state.platform.autoSaveEnabled !== false;
+    document.getElementById('delayInput').value = state.platform.delaySeconds || 4;
+  }
+  if (state.autoRun?.statusText) {
+    log(state.autoRun.statusText);
+  }
+  renderQueue();
+}
+
+async function applyBridgePayload(data) {
+  if (!data || !data.campaign) return false;
+  await chrome.runtime.sendMessage({ type: 'BRIDGE_PUSH_QUEUE', payload: data });
+  await hydrateFromStorage();
+  return true;
+}
+
+async function pullFromOpenAppTab() {
+  try {
+    const allTabs = await chrome.tabs.query({});
+    for (const t of allTabs) {
+      if (!t.id || !t.url || !t.url.startsWith('http')) continue;
+      try {
+        const res = await chrome.tabs.sendMessage(t.id, { type: 'READ_WEB_QUEUE' });
+        if (res && res.ok && res.payload && res.payload.campaign) {
+          await applyBridgePayload(res.payload);
+          return true;
+        }
+      } catch {
+        // Tab does not have SemitynJournal bridge data
+      }
+    }
+  } catch {
+    // Ignore tab query failure
+  }
+  return false;
 }
 
 async function syncQueue(opts = {}) {
-  // Always check open SemitynJournal tabs first on manual click too
   if (!opts.silentIfLocalExists) {
     const tabLoaded = await pullFromOpenAppTab();
     if (tabLoaded) {
@@ -464,9 +942,6 @@ async function syncQueue(opts = {}) {
     if (!data.campaign) {
       if (state.campaign && state.items.length > 0) {
         document.getElementById('connStatus').textContent = 'Synced';
-        if (!opts.silentIfLocalExists) {
-          log('Queue ready (' + state.items.length + ' site(s) synced from app tab).');
-        }
       } else {
         document.getElementById('connStatus').textContent = 'Connected';
         log('Connected, but no active campaign is pushed yet. Click "Push to Extension" in SemitynJournal.');
@@ -474,8 +949,9 @@ async function syncQueue(opts = {}) {
       return;
     }
     await applyBridgePayload(data);
+    await autoMatchActiveTabPlatform();
     document.getElementById('connStatus').textContent = 'Synced';
-    log('Loaded ' + state.items.length + ' site(s) for ' + state.campaign.platformName);
+    log('Loaded ' + state.items.length + ' site(s) for ' + (state.campaign?.platformName || 'platform') + '.');
   } catch (err) {
     if (state.campaign && state.items.length > 0) {
       document.getElementById('connStatus').textContent = 'Local Ready';
@@ -500,34 +976,6 @@ async function sendTabMessage(payload) {
   }
 }
 
-async function reportItemStatus(item, status, message) {
-  item.status = status;
-  item.message = message;
-  await persistQueue();
-  renderQueue();
-
-  const baseUrl = (state.config.appUrl || '').replace(/\\/+$/, '');
-  const token = (state.config.syncToken || '').trim();
-  if (!baseUrl || !token || !state.campaign) return;
-  try {
-    await fetch(baseUrl + '/api/extension/report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-sync-token': token },
-      body: JSON.stringify({
-        campaignId: state.campaign.id,
-        platformId: state.campaign.platformId,
-        itemId: item.id,
-        domain: item.domain,
-        status,
-        message,
-        browserProfile: state.config.browserProfile
-      })
-    });
-  } catch {
-    // Keep local progress if offline
-  }
-}
-
 async function scanCurrentTab() {
   try {
     const resp = await sendTabMessage({
@@ -535,9 +983,6 @@ async function scanCurrentTab() {
       rowSelector: state.platform?.selectors?.existingDomainRow || ''
     });
     const found = Array.from(new Set((resp?.domains || []).map(normalizeDomain).filter(Boolean)));
-    state.knownDomains = Array.from(new Set([...state.knownDomains, ...found]));
-    await persistQueue();
-
     const baseUrl = (state.config.appUrl || '').replace(/\\/+$/, '');
     const token = (state.config.syncToken || '').trim();
     if (baseUrl && token && state.platform) {
@@ -557,80 +1002,22 @@ async function scanCurrentTab() {
   }
 }
 
-async function processNextSite() {
-  const next = state.items.find(i => i.status === 'pending');
-  if (!next) {
-    log('All queued sites processed.');
-    return false;
+async function loadLocalState() {
+  await hydrateFromStorage();
+  const pulledFromTab = await pullFromOpenAppTab();
+  if (pulledFromTab) {
+    document.getElementById('connStatus').textContent = 'Synced';
   }
-
-  const dom = normalizeDomain(next.domain);
-  const existsOnPlatform = state.knownDomains.includes(dom);
-  const policy = state.campaign?.duplicatePolicy || 'skip_existing';
-
-  if (existsOnPlatform && policy === 'skip_existing') {
-    await reportItemStatus(next, 'already_listed', 'Skipped: Already listed on platform');
-    log('Skipped existing: ' + dom);
-    return true;
-  }
-
-  const autoSave = document.getElementById('autoSaveCheck').checked;
-  try {
-    const result = await sendTabMessage({
-      type: 'FILL_SITE',
-      site: next,
-      selectors: state.platform?.selectors || {},
-      autoSave
-    });
-
-    if (!result || !result.ok) {
-      if (result?.needsManualReview) {
-        next.message = result.error || 'Complete highlighted dropdowns & click Save';
-        await persistQueue();
-        renderQueue();
-        log('Review needed for ' + dom + ': ' + (result.error || 'Finish highlighted fields & click Mark Added'));
-        return false;
-      }
-      await reportItemStatus(next, 'failed', result?.error || 'Could not locate form fields on tab');
-      log('Failed ' + dom + ': ' + (result?.error || 'Form fields not found'));
-      return true;
-    }
-
-    const finalStatus = existsOnPlatform && policy === 'update_or_readd' ? 'updated' : 'added';
-    const note = autoSave
-      ? (result.clickedSubmit ? 'Auto-filled & submitted via ' + state.config.browserProfile : 'Filled; click Save manually')
-      : 'Auto-filled (Auto-Save paused)';
-    await reportItemStatus(next, finalStatus, note);
-    log((finalStatus === 'updated' ? 'Updated ' : 'Submitted ') + dom);
-    return true;
-  } catch (err) {
-    await reportItemStatus(next, 'failed', err.message);
-    log('Error ' + dom + ': ' + err.message);
-    return true;
-  }
+  await autoMatchActiveTabPlatform();
+  await syncQueue({ silentIfLocalExists: true });
 }
 
-async function startLoop() {
-  if (state.running) return;
-  state.running = true;
-  state.stopRequested = false;
-  document.getElementById('startLoopBtn').disabled = true;
-  document.getElementById('stopLoopBtn').disabled = false;
-
-  const delaySec = Math.max(1, Number(document.getElementById('delayInput').value) || 4);
-  while (!state.stopRequested) {
-    const hadMore = await processNextSite();
-    if (!hadMore) break;
-    const stillPending = state.items.some(i => i.status === 'pending');
-    if (!stillPending || state.stopRequested) break;
-    log('Waiting ' + delaySec + 's before next site...');
-    await new Promise(r => setTimeout(r, delaySec * 1000));
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.sjQueuesByPlatform || changes.sjActivePlatformId || changes.sjAutoRun || changes.sjItems) {
+    hydrateFromStorage();
   }
-
-  state.running = false;
-  document.getElementById('startLoopBtn').disabled = false;
-  document.getElementById('stopLoopBtn').disabled = true;
-}
+});
 
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -641,22 +1028,68 @@ document.querySelectorAll('.tab').forEach(btn => {
   });
 });
 
-document.getElementById('syncBtn').addEventListener('click', syncQueue);
+document.getElementById('platformSelect').addEventListener('change', async (e) => {
+  const pid = e.target.value;
+  if (!pid) return;
+  await chrome.runtime.sendMessage({ type: 'SELECT_PLATFORM_QUEUE', platformId: pid });
+  await hydrateFromStorage();
+  log('Switched active queue to ' + (state.platform?.name || pid) + '.');
+});
+
+document.getElementById('syncBtn').addEventListener('click', () => syncQueue());
 document.getElementById('scanBtn').addEventListener('click', scanCurrentTab);
-document.getElementById('fillOneBtn').addEventListener('click', processNextSite);
-document.getElementById('startLoopBtn').addEventListener('click', startLoop);
+
+document.getElementById('fillOneBtn').addEventListener('click', async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id || !state.activePlatformId) {
+    log('Sync a platform queue first.');
+    return;
+  }
+  const autoSave = document.getElementById('autoSaveCheck').checked;
+  await chrome.runtime.sendMessage({
+    type: 'PROCESS_ONE_SITE',
+    platformId: state.activePlatformId,
+    tabId: tab.id,
+    autoSave
+  });
+});
+
+document.getElementById('startLoopBtn').addEventListener('click', async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id || !state.activePlatformId) {
+    log('Sync a platform queue first.');
+    return;
+  }
+  const delaySeconds = Math.max(1, Number(document.getElementById('delayInput').value) || 4);
+  const autoSave = document.getElementById('autoSaveCheck').checked;
+  await chrome.runtime.sendMessage({
+    type: 'START_AUTO_LOOP',
+    platformId: state.activePlatformId,
+    tabId: tab.id,
+    delaySeconds,
+    autoSave
+  });
+});
+
+document.getElementById('stopLoopBtn').addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'STOP_AUTO_LOOP' });
+});
+
 document.getElementById('markDoneBtn').addEventListener('click', async () => {
   const next = state.items.find(i => i.status === 'pending' || i.status === 'failed');
-  if (!next) {
+  if (!next || !state.activePlatformId) {
     log('No pending site to mark.');
     return;
   }
-  await reportItemStatus(next, 'added', 'Confirmed manually via ' + state.config.browserProfile);
+  await chrome.runtime.sendMessage({
+    type: 'MARK_ITEM_STATUS',
+    platformId: state.activePlatformId,
+    itemId: next.id,
+    domain: next.domain,
+    status: 'added',
+    message: 'Confirmed manually via ' + state.config.browserProfile
+  });
   log('Marked ' + next.domain + ' as Added.');
-});
-document.getElementById('stopLoopBtn').addEventListener('click', () => {
-  state.stopRequested = true;
-  log('Stopping after current site...');
 });
 
 document.getElementById('saveConfigBtn').addEventListener('click', async () => {
@@ -680,14 +1113,9 @@ document.getElementById('highlightBtn').addEventListener('click', async () => {
 document.getElementById('loadBundleBtn').addEventListener('click', async () => {
   try {
     const parsed = JSON.parse(document.getElementById('bundleInput').value);
-    state.campaign = parsed.campaign;
-    state.platform = parsed.platform;
-    state.items = parsed.items || [];
-    state.knownDomains = (parsed.knownDomains || []).map(normalizeDomain);
-    await persistQueue();
-    renderQueue();
+    await applyBridgePayload(parsed);
     document.querySelector('.tab[data-tab="runner"]').click();
-    log('Offline bundle loaded (' + state.items.length + ' sites).');
+    log('Offline bundle loaded (' + (parsed.items?.length || 0) + ' sites).');
   } catch (err) {
     log('Invalid JSON bundle: ' + err.message);
   }
@@ -700,32 +1128,35 @@ loadLocalState();
   if (window.__semitynJournalLoaded) return;
   window.__semitynJournalLoaded = true;
 
-  async function saveBridgeQueueToExtensionStorage(payload) {
+  async function forwardPayloadToBackground(payload) {
     if (!payload || !payload.campaign || !Array.isArray(payload.items)) return;
     try {
-      const stored = await chrome.storage.local.get(['sjConfig']);
-      const nextConfig = {
-        ...(stored.sjConfig || {}),
-        ...(payload.appUrl ? { appUrl: String(payload.appUrl).replace(/\\/+$/, '') } : {}),
-        ...(payload.syncToken ? { syncToken: String(payload.syncToken).trim() } : {})
-      };
-      const camp = { ...payload.campaign, _pushedAt: payload.pushedAt || Date.now() };
-      await chrome.storage.local.set({
-        sjConfig: nextConfig,
-        sjCampaign: camp,
-        sjPlatform: payload.platform || null,
-        sjItems: payload.items,
-        sjKnown: Array.isArray(payload.knownDomains) ? payload.knownDomains : []
-      });
+      await chrome.runtime.sendMessage({ type: 'BRIDGE_PUSH_QUEUE', payload });
     } catch {
-      // Ignore storage failures
+      // Fallback to direct storage if service worker is waking up
+      try {
+        const stored = await chrome.storage.local.get(['sjConfig']);
+        await chrome.storage.local.set({
+          sjConfig: {
+            ...(stored.sjConfig || {}),
+            ...(payload.appUrl ? { appUrl: String(payload.appUrl).replace(/\\/+$/, '') } : {}),
+            ...(payload.syncToken ? { syncToken: String(payload.syncToken).trim() } : {})
+          },
+          sjCampaign: { ...payload.campaign, _pushedAt: payload.pushedAt || Date.now() },
+          sjPlatform: payload.platform || null,
+          sjItems: payload.items,
+          sjKnown: Array.isArray(payload.knownDomains) ? payload.knownDomains : []
+        });
+      } catch {
+        // Ignore storage errors
+      }
     }
   }
 
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
     if (event.data.source === 'SEMITYNJOURNAL_WEB' && event.data.type === 'PUSH_QUEUE') {
-      saveBridgeQueueToExtensionStorage(event.data.payload).then(() => {
+      forwardPayloadToBackground(event.data.payload).then(() => {
         window.postMessage(
           {
             source: 'SEMITYNJOURNAL_EXT',
@@ -743,42 +1174,11 @@ loadLocalState();
     if (rawQueue) {
       const parsed = JSON.parse(rawQueue);
       if (parsed && parsed.campaign && Array.isArray(parsed.items)) {
-        saveBridgeQueueToExtensionStorage(parsed);
+        forwardPayloadToBackground(parsed);
       }
     }
   } catch {
     // Ignore localStorage access restrictions
-  }
-
-  function setNativeValue(el, value) {
-    if (!el) return false;
-    el.focus();
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'select') {
-      const target = String(value || '').toLowerCase();
-      const options = Array.from(el.options || []);
-      const exact = options.find(o => o.text.toLowerCase() === target || o.value.toLowerCase() === target);
-      const partial = exact || options.find(o => o.text.toLowerCase().includes(target) || target.includes(o.text.toLowerCase()));
-      if (partial) {
-        el.value = partial.value;
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
-        return true;
-      }
-      return false;
-    }
-
-    const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) {
-      setter.call(el, String(value ?? ''));
-    } else {
-      el.value = String(value ?? '');
-    }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    el.dispatchEvent(new Event('blur', { bubbles: true }));
-    return true;
   }
 
   function isVisible(el) {
@@ -817,31 +1217,564 @@ loadLocalState();
     ].join(' ').toLowerCase();
   }
 
-  function findField(customSelector, keywords, allowedTags) {
-    if (customSelector && customSelector.trim()) {
-      const explicit = document.querySelector(customSelector.trim());
-      if (explicit && isVisible(explicit)) return explicit;
+  function setNativeValue(el, value) {
+    if (!el) return false;
+    el.focus();
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'select') {
+      const target = String(value || '').toLowerCase().trim();
+      const options = Array.from(el.options || []).filter(o => !o.disabled);
+      const exact = options.find(o => o.text.toLowerCase().trim() === target || o.value.toLowerCase().trim() === target);
+      const partial = exact || options.find(o => target && (o.text.toLowerCase().includes(target) || target.includes(o.text.toLowerCase())));
+      if (partial) {
+        el.value = partial.value;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      }
+      return false;
     }
-    const candidates = Array.from(document.querySelectorAll(allowedTags || 'input, textarea, select')).filter(isVisible);
-    for (const kw of keywords) {
+
+    const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) {
+      setter.call(el, String(value ?? ''));
+    } else {
+      el.value = String(value ?? '');
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+
+  function waitMs(ms) {
+    return new Promise(r => setTimeout(r, ms));
+  }
+
+  function showPageToast(text, isWarning) {
+    try {
+      let box = document.getElementById('__sj_floating_toast');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = '__sj_floating_toast';
+        box.style.position = 'fixed';
+        box.style.top = '16px';
+        box.style.right = '16px';
+        box.style.zIndex = '2147483647';
+        box.style.padding = '10px 14px';
+        box.style.borderRadius = '8px';
+        box.style.fontFamily = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        box.style.fontSize = '12px';
+        box.style.fontWeight = '600';
+        box.style.boxShadow = '0 8px 24px rgba(15, 23, 42, 0.22)';
+        box.style.maxWidth = '340px';
+        box.style.lineHeight = '1.4';
+        document.body.appendChild(box);
+      }
+      box.style.background = isWarning ? '#fef3c7' : '#0f172a';
+      box.style.color = isWarning ? '#92400e' : '#f8fafc';
+      box.style.border = isWarning ? '1px solid #f59e0b' : '1px solid #334155';
+      box.textContent = 'SemitynJournal: ' + text;
+      box.style.display = 'block';
+      clearTimeout(window.__sjToastTimer);
+      window.__sjToastTimer = setTimeout(() => {
+        if (box) box.style.display = 'none';
+      }, isWarning ? 9000 : 4500);
+    } catch {
+      // Ignore DOM overlay restrictions
+    }
+  }
+
+  const SYNONYM_CLUSTERS = [
+    ['blog', 'editorial', 'publication', 'content site', 'articles', 'general blog', 'publisher'],
+    ['saas', 'software', 'web app', 'cloud', 'b2b software', 'app', 'digital tool', 'ai tools', 'tech product'],
+    ['news', 'press', 'media', 'newspaper', 'digital press', 'journal', 'magazine'],
+    ['tech', 'technology', 'it', 'information technology', 'computers', 'internet', 'software', 'ai', 'cybersecurity', 'gadgets', 'saas'],
+    ['business', 'entrepreneurship', 'startup', 'startups', 'b2b', 'corporate', 'management', 'enterprise'],
+    ['marketing', 'seo', 'digital marketing', 'advertising', 'social media', 'growth', 'ecommerce'],
+    ['finance', 'banking', 'investing', 'fintech', 'accounting', 'insurance', 'money', 'economy'],
+    ['health', 'medical', 'wellness', 'fitness', 'healthcare', 'nutrition', 'medicine', 'mental health'],
+    ['lifestyle', 'home', 'garden', 'fashion', 'beauty', 'family', 'parenting', 'living'],
+    ['travel', 'tourism', 'hospitality', 'hotels', 'vacation'],
+    ['education', 'learning', 'edtech', 'career', 'jobs', 'study', 'science'],
+    ['real estate', 'property', 'housing', 'architecture', 'construction'],
+    ['auto', 'automotive', 'cars', 'vehicles', 'motors'],
+    ['food', 'cooking', 'recipes', 'culinary', 'restaurants', 'beverage'],
+    ['sports', 'gaming', 'esports', 'fitness', 'recreation'],
+    ['crypto', 'blockchain', 'web3', 'defi', 'cryptocurrency'],
+    ['general', 'all', 'multi', 'various', 'other', 'miscellaneous']
+  ];
+
+  function expandDesiredTerms(desiredValues) {
+    const base = [];
+    for (const v of desiredValues || []) {
+      const clean = String(v || '').toLowerCase().trim();
+      if (!clean) continue;
+      base.push(clean);
+      clean.split(/[,/|&]+/).map(x => x.trim()).filter(x => x.length >= 2).forEach(tok => base.push(tok));
+    }
+    const expanded = new Set(base);
+    for (const term of base) {
+      for (const cluster of SYNONYM_CLUSTERS) {
+        if (cluster.some(c => term === c || term.includes(c) || c.includes(term))) {
+          cluster.forEach(c => expanded.add(c));
+        }
+      }
+    }
+    return { primary: Array.from(new Set(base)), expanded: Array.from(expanded) };
+  }
+
+  function scoreOptionAgainstTerms(optionText, primaryTerms, expandedTerms) {
+    const opt = String(optionText || '').toLowerCase().trim();
+    if (!opt || /^(select|choose|pick|elegir|selecc|--)/i.test(opt)) return -1;
+    let best = 0;
+    for (const p of primaryTerms) {
+      if (opt === p) return 100;
+      if (opt.includes(p) || p.includes(opt)) best = Math.max(best, 80);
+    }
+    for (const e of expandedTerms) {
+      if (opt === e) best = Math.max(best, 70);
+      else if (opt.includes(e) || e.includes(opt)) best = Math.max(best, 52);
+    }
+    const optWords = opt.split(/[^a-z0-9]+/).filter(w => w.length >= 3);
+    for (const w of optWords) {
+      if (expandedTerms.some(t => t.includes(w) || w.includes(t))) best = Math.max(best, 38);
+    }
+    return best;
+  }
+
+  async function resolveBestOptionTexts(fieldName, optionTexts, desiredValues, site, platformId) {
+    const { primary, expanded } = expandDesiredTerms(desiredValues);
+    let bestText = '';
+    let bestScore = 0;
+
+    for (const optText of optionTexts) {
+      const sc = scoreOptionAgainstTerms(optText, primary, expanded);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestText = optText;
+      }
+    }
+
+    if (bestScore >= 50 && bestText) {
+      return [bestText];
+    }
+
+    if (optionTexts.length >= 2) {
+      try {
+        const aiRes = await chrome.runtime.sendMessage({
+          type: 'MATCH_DROPDOWN_OPTIONS',
+          platformId: platformId || 'default',
+          fieldName,
+          desiredValues,
+          siteContext: {
+            domain: site.domain || '',
+            niche: site.niche || '',
+            siteType: site.siteType || '',
+            language: site.language || '',
+            country: site.country || ''
+          },
+          availableOptions: optionTexts.slice(0, 150)
+        });
+        if (aiRes && Array.isArray(aiRes.bestMatches) && aiRes.bestMatches.length > 0) {
+          return aiRes.bestMatches;
+        }
+      } catch {
+        // Offline or background unavailable: fall through to local best score
+      }
+    }
+
+    return bestScore > 0 && bestText ? [bestText] : [];
+  }
+
+  async function selectSmartOptionAsync(selectEl, fieldName, preferredValues, site, platformId, fallbackFirstValid) {
+    if (!selectEl || selectEl.tagName.toLowerCase() !== 'select') return false;
+    const opts = Array.from(selectEl.options || []).filter(o => !o.disabled && String(o.value || '').trim() !== '');
+    if (opts.length === 0) return false;
+
+    const optionTexts = opts.map(o => o.text.trim());
+    const matches = await resolveBestOptionTexts(fieldName, optionTexts, preferredValues, site, platformId);
+
+    for (const m of matches) {
+      const mLower = String(m || '').toLowerCase().trim();
+      const hit = opts.find(o => o.text.toLowerCase().trim() === mLower || o.value.toLowerCase().trim() === mLower) ||
+        opts.find(o => mLower && (o.text.toLowerCase().includes(mLower) || mLower.includes(o.text.toLowerCase())));
+      if (hit) {
+        selectEl.value = hit.value;
+        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+        selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      }
+    }
+
+    if (fallbackFirstValid) {
+      const nonPlaceholder = opts.find(o => !/select|choose|elegir|selecc|--/i.test(o.text));
+      if (nonPlaceholder) {
+        selectEl.value = nonPlaceholder.value;
+        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+        selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clickElementRealistic(el) {
+    if (!el) return;
+    try { el.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch {}
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+    el.click();
+  }
+
+  function findVisibleDropdownOptions() {
+    const selectors = [
+      '[role="listbox"] [role="option"]',
+      '[role="option"]',
+      '.select2-results__option',
+      '.ant-select-item-option',
+      '[class*="react-select"][class*="option"]',
+      '[class*="select__option"]',
+      '.MuiAutocomplete-option',
+      '.MuiMenuItem-root',
+      '.dropdown-menu.show .dropdown-item',
+      '[data-listbox] li',
+      'ul[role="menu"] li',
+      '.choices__list--dropdown .choices__item--selectable'
+    ];
+    const found = [];
+    const seen = new Set();
+    for (const sel of selectors) {
+      const els = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+      for (const el of els) {
+        const txt = (el.textContent || '').trim();
+        if (txt && txt.length < 120 && !seen.has(el)) {
+          seen.add(el);
+          found.push(el);
+        }
+      }
+      if (found.length > 0) break;
+    }
+    return found;
+  }
+
+  function findDropdownSearchInput(triggerEl) {
+    const localInput = triggerEl && triggerEl.tagName.toLowerCase() === 'input' ? triggerEl : null;
+    if (localInput) return localInput;
+    const inside = triggerEl?.querySelector?.('input[type="text"], input[type="search"], input:not([type])');
+    if (inside && isVisible(inside)) return inside;
+    const globalSearch = Array.from(
+      document.querySelectorAll('.select2-search__field, [role="listbox"] input, .dropdown-menu.show input, [class*="select__input"] input, input[aria-autocomplete="list"]')
+    ).find(isVisible);
+    return globalSearch || null;
+  }
+
+  async function selectCustomOrSearchableDropdown(triggerEl, fieldName, desiredValues, site, platformId, fallbackFirst) {
+    if (!triggerEl) return false;
+    const tag = triggerEl.tagName.toLowerCase();
+    if (tag === 'select') {
+      return await selectSmartOptionAsync(triggerEl, fieldName, desiredValues, site, platformId, fallbackFirst);
+    }
+
+    clickElementRealistic(triggerEl);
+    await waitMs(300);
+
+    let optEls = findVisibleDropdownOptions();
+    const searchInput = findDropdownSearchInput(triggerEl);
+
+    if (searchInput && optEls.length === 0) {
+      const firstToken = String(desiredValues?.[0] || '').split(/[,/|]+/)[0].trim();
+      if (firstToken) {
+        setNativeValue(searchInput, firstToken);
+        await waitMs(400);
+        optEls = findVisibleDropdownOptions();
+      }
+    }
+
+    if (optEls.length > 0) {
+      const optTexts = optEls.map(el => (el.textContent || '').trim());
+      let matches = await resolveBestOptionTexts(fieldName, optTexts, desiredValues, site, platformId);
+
+      if (matches.length === 0 && searchInput && searchInput.value) {
+        setNativeValue(searchInput, '');
+        await waitMs(350);
+        optEls = findVisibleDropdownOptions();
+        if (optEls.length > 0) {
+          matches = await resolveBestOptionTexts(
+            fieldName,
+            optEls.map(el => (el.textContent || '').trim()),
+            desiredValues,
+            site,
+            platformId
+          );
+        }
+      }
+
+      for (const m of matches) {
+        const mLower = String(m || '').toLowerCase().trim();
+        const hitEl = optEls.find(el => (el.textContent || '').toLowerCase().trim() === mLower) ||
+          optEls.find(el => mLower && (el.textContent || '').toLowerCase().includes(mLower));
+        if (hitEl) {
+          clickElementRealistic(hitEl);
+          await waitMs(220);
+          return true;
+        }
+      }
+
+      if (fallbackFirst && optEls[0]) {
+        clickElementRealistic(optEls[0]);
+        await waitMs(200);
+        return true;
+      }
+    }
+
+    if (tag === 'input' || tag === 'textarea') {
+      setNativeValue(triggerEl, String(desiredValues?.[0] || ''));
+      await waitMs(200);
+      return true;
+    }
+    return false;
+  }
+
+  function inferSiteTypeValue(site, hint) {
+    if (hint && hint.trim()) return hint.trim();
+    if (site.siteType && site.siteType.trim()) return site.siteType.trim();
+    const combined = ((site.niche || '') + ' ' + (site.domain || '') + ' ' + (site.editorialNotes || '')).toLowerCase();
+    if (/\\bsaas\\b|software|b2b app|cloud tool|api platform/i.test(combined)) return 'SaaS';
+    if (/\\bnews\\b|press|daily|times|tribune|gazette|journal/i.test(combined)) return 'News';
+    if (/\\bmagazin/i.test(combined)) return 'Magazine';
+    return 'Blog';
+  }
+
+  async function selectSiteTypeOnPage(site, targetHint, platformId) {
+    const desiredType = inferSiteTypeValue(site, targetHint);
+    const desiredList = [desiredType, desiredType === 'SaaS' ? 'Software' : 'Blog', 'Editorial', 'Website'];
+
+    const typeField = findField(
+      targetHint,
+      ['site type', 'website type', 'media type', 'typology', 'platform type', 'kind of site'],
+      'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], input'
+    );
+    if (typeField) {
+      const ok = await selectCustomOrSearchableDropdown(typeField, 'siteType', desiredList, site, platformId, true);
+      if (ok) return true;
+    }
+
+    // Check clickable pill cards / radio buttons labeled Blog, SaaS, News, Magazine
+    const clickables = Array.from(
+      document.querySelectorAll('button, label, [role="radio"], [role="button"], input[type="radio"]')
+    ).filter(isVisible);
+    const targetLower = desiredType.toLowerCase();
+    const directBtn = clickables.find(el => {
+      const txt = (el.textContent || findLabelText(el) || '').toLowerCase().trim();
+      return txt === targetLower || (txt.length < 30 && txt.includes(targetLower));
+    });
+    if (directBtn) {
+      clickElementRealistic(directBtn);
+      await waitMs(220);
+      return true;
+    }
+    return false;
+  }
+
+  function tryQuerySelector(selectorStr) {
+    if (!selectorStr || typeof selectorStr !== 'string') return null;
+    const trimmed = selectorStr.trim();
+    if (!trimmed) return null;
+    try {
+      const el = document.querySelector(trimmed);
+      if (el && isVisible(el)) return el;
+    } catch {
+      // Not a CSS selector (likely natural label text from AI step)
+    }
+    return null;
+  }
+
+  function findField(customSelector, keywords, allowedTags) {
+    const explicit = tryQuerySelector(customSelector);
+    if (explicit) return explicit;
+    const tagList = allowedTags || 'input, textarea, select, [role="combobox"], [aria-haspopup="listbox"]';
+    const candidates = Array.from(document.querySelectorAll(tagList)).filter(isVisible);
+    const kws = [...(customSelector ? [String(customSelector).toLowerCase()] : []), ...(keywords || [])];
+    for (const kw of kws) {
+      if (!kw) continue;
       const match = candidates.find(el => findLabelText(el).includes(kw));
       if (match) return match;
     }
     return null;
   }
 
-  function findSubmitButton(customSelector) {
-    if (customSelector && customSelector.trim()) {
-      const explicit = document.querySelector(customSelector.trim());
-      if (explicit && isVisible(explicit)) return explicit;
+  function findButtonByHint(selectorOrLabel) {
+    const explicit = tryQuerySelector(selectorOrLabel);
+    if (explicit) return explicit;
+    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a.btn, [role="button"]')).filter(isVisible);
+    const hint = String(selectorOrLabel || '').toLowerCase().trim();
+    if (hint) {
+      const byText = buttons.find(b => (b.textContent || b.value || b.getAttribute('aria-label') || '').toLowerCase().includes(hint));
+      if (byText) return byText;
     }
-    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a.btn')).filter(isVisible);
-    const submitKeywords = ['save', 'submit', 'add site', 'add website', 'create', 'publish', 'continuar', 'guardar', 'next'];
+    const submitKeywords = ['save', 'submit', 'add site', 'add website', 'create', 'publish', 'continuar', 'guardar', 'next', 'continue'];
     for (const kw of submitKeywords) {
       const btn = buttons.find(b => (b.textContent || b.value || '').toLowerCase().includes(kw));
       if (btn) return btn;
     }
     return buttons.find(b => b.type === 'submit') || null;
+  }
+
+  function clickToggleOrRadio(labelOrSelector, valueHint) {
+    const explicit = tryQuerySelector(labelOrSelector);
+    if (explicit) {
+      clickElementRealistic(explicit);
+      return true;
+    }
+    const targetTxt = String(valueHint || labelOrSelector || '').toLowerCase().trim();
+    const clickables = Array.from(
+      document.querySelectorAll('input[type="radio"], input[type="checkbox"], button[role="switch"], [role="radio"], label, button')
+    ).filter(isVisible);
+
+    for (const el of clickables) {
+      const nearText = (el.textContent || findLabelText(el) || '').toLowerCase().trim();
+      const box = el.closest('fieldset, .form-group, .mb-3, div');
+      const boxTxt = (box ? box.textContent : '').toLowerCase();
+      if (/casino|gambl|bet|cbd|adult|porn|crypto|forex/i.test(boxTxt)) continue;
+      if (targetTxt && nearText.includes(targetTxt)) {
+        clickElementRealistic(el);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function triggerConditionalTogglesAndDropdowns(site, platformId) {
+    const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
+    for (const sEl of selects) {
+      const lbl = findLabelText(sEl);
+      if (/typolog|site type|media type|website type/i.test(lbl)) {
+        const st = inferSiteTypeValue(site, '');
+        await selectSmartOptionAsync(sEl, 'siteType', [st, 'blog', 'newspaper', 'magazine', 'digital', 'web'], site, platformId, true);
+      } else if (/language|idioma|lang/i.test(lbl)) {
+        await selectSmartOptionAsync(sEl, 'language', [site.language || 'English', 'english', 'en'], site, platformId, true);
+      } else if (/country|país|pais|region/i.test(lbl)) {
+        await selectSmartOptionAsync(sEl, 'country', [site.country || 'United States', 'global', 'international', 'united states', 'us'], site, platformId, true);
+      } else if (/categor|niche|topic|thematic|temática/i.test(lbl)) {
+        await selectSmartOptionAsync(sEl, 'category', [site.niche || 'General', 'general', 'news', 'business', 'technology'], site, platformId, true);
+      } else if (/dofollow|follow|sponsored|accept|guest|link/i.test(lbl) && !/casino|cbd|adult|gambl|crypto|bet/i.test(lbl)) {
+        const prefer = (site.linkType || 'Dofollow').toLowerCase();
+        await selectSmartOptionAsync(sEl, 'linkType', [prefer, 'dofollow', 'do follow', 'yes', 'sí', 'true', '1'], site, platformId, false);
+      }
+    }
+
+    const wantDofollow = String(site.linkType || 'Dofollow').toLowerCase() !== 'nofollow';
+    const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(isVisible);
+    for (const inp of inputs) {
+      const groupEl = inp.closest('fieldset, .form-group, .mb-3, .mb-4, div');
+      const groupTxt = (groupEl ? groupEl.textContent : findLabelText(inp)).toLowerCase();
+      const selfTxt = findLabelText(inp);
+      if (/casino|gambl|bet|cbd|cannabis|adult|porn|crypto|forex|dating|pharma|erotic/i.test(groupTxt)) continue;
+
+      const isLinkOrSponsored = /dofollow|do follow|do-follow|follow link|sponsored|accept|guest post|link insertion|sell|publication/i.test(groupTxt);
+      if (!isLinkOrSponsored) continue;
+
+      if (inp.type === 'radio') {
+        const wantsYes = wantDofollow ? /\\byes\\b|\\bsí\\b|\\bsi\\b|dofollow|do follow|accept/i.test(selfTxt) : /nofollow|\\bno\\b/i.test(selfTxt);
+        if (wantsYes && !inp.checked) inp.click();
+      } else if (inp.type === 'checkbox') {
+        const isTermsOrConfirm = /dofollow|sponsored|accept|publish/i.test(selfTxt);
+        if (isTermsOrConfirm && wantDofollow && !inp.checked) inp.click();
+      }
+    }
+
+    const toggleBtns = Array.from(document.querySelectorAll('button[role="switch"], button[role="radio"], [role="radio"], label.btn')).filter(isVisible);
+    for (const btn of toggleBtns) {
+      const box = btn.closest('fieldset, .form-group, .mb-3, div');
+      const boxTxt = (box ? box.textContent : '').toLowerCase();
+      if (/casino|gambl|bet|cbd|adult|crypto/i.test(boxTxt)) continue;
+      if (/dofollow|do follow|sponsored|follow link/i.test(boxTxt)) {
+        const btnTxt = (btn.textContent || '').toLowerCase().trim();
+        const isOffSwitch = btn.getAttribute('role') === 'switch' && btn.getAttribute('aria-checked') === 'false';
+        const isYesOption = /^yes$|^sí$|^dofollow$/i.test(btnTxt) && btn.getAttribute('aria-checked') !== 'true';
+        if (isOffSwitch || isYesOption) btn.click();
+      }
+    }
+  }
+
+  async function executeConfiguredSteps(steps, site, sel, autoSave, platformId) {
+    let clickedSubmitInSteps = false;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i] || {};
+      const action = step.action;
+      const target = step.labelOrSelector || '';
+      const hint = step.valueHint || '';
+
+      if (action === 'wait') {
+        await waitMs(Math.min(8000, Number(step.waitMs) || 600));
+        continue;
+      }
+      if (action === 'fill_url') {
+        const el = findField(target || sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input');
+        if (el) setNativeValue(el, site.url || ('https://' + site.domain));
+      } else if (action === 'fill_gp_price') {
+        const el = findField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input');
+        if (el && Number(site.guestPostPrice) > 0) setNativeValue(el, site.guestPostPrice);
+      } else if (action === 'fill_li_price') {
+        const el = findField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
+        if (el && Number(site.linkInsertionPrice) > 0) setNativeValue(el, site.linkInsertionPrice);
+      } else if (action === 'select_site_type') {
+        await selectSiteTypeOnPage(site, target || hint, platformId);
+      } else if (action === 'select_niche') {
+        const el = findField(
+          target || sel.nicheInput,
+          ['niche', 'category', 'topic', 'categor', 'typology'],
+          'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
+        );
+        if (el) {
+          await selectCustomOrSearchableDropdown(el, 'category', [site.niche || '', hint, 'general'], site, platformId, true);
+        }
+      } else if (action === 'select_language') {
+        const el = findField(target || sel.languageInput, ['language', 'lang', 'idioma'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
+        if (el) {
+          await selectCustomOrSearchableDropdown(el, 'language', [site.language || 'English', hint, 'english'], site, platformId, true);
+        }
+      } else if (action === 'select_country') {
+        const el = findField(target, ['country', 'pais', 'geo', 'region'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
+        if (el) {
+          await selectCustomOrSearchableDropdown(el, 'country', [site.country || 'United States', hint, 'global'], site, platformId, true);
+        }
+      } else if (action === 'select_link_type') {
+        const el = findField(target, ['dofollow', 'link type', 'follow'], 'select, [role="combobox"], input');
+        if (el && (el.tagName.toLowerCase() === 'select' || el.getAttribute('role') === 'combobox')) {
+          await selectCustomOrSearchableDropdown(el, 'linkType', [site.linkType || 'Dofollow', hint, 'dofollow', 'yes'], site, platformId, false);
+        } else {
+          clickToggleOrRadio(target, hint || site.linkType || 'yes');
+        }
+      } else if (action === 'fill_notes') {
+        const el = findField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input');
+        if (el && (site.editorialNotes || hint)) setNativeValue(el, site.editorialNotes || hint);
+      } else if (action === 'click_toggle_or_radio') {
+        clickToggleOrRadio(target, hint);
+      } else if (action === 'click_button') {
+        const isLastStep = i === steps.length - 1;
+        const looksLikeFinalSave = /save|submit|finish|publish|create|guardar/i.test(target + ' ' + hint);
+        if (isLastStep && looksLikeFinalSave && !autoSave) continue;
+        const btn = findButtonByHint(target || hint || sel.submitButton);
+        if (btn) {
+          clickElementRealistic(btn);
+          if (looksLikeFinalSave && isLastStep) {
+            clickedSubmitInSteps = true;
+          } else {
+            await waitMs(850);
+          }
+        }
+      }
+
+      if (step.waitMs && Number(step.waitMs) > 0) {
+        await waitMs(Math.min(8000, Number(step.waitMs)));
+      } else {
+        await waitMs(300);
+      }
+    }
+    return clickedSubmitInSteps;
   }
 
   function extractDomains(rowSelector) {
@@ -892,10 +1825,10 @@ loadLocalState();
         findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input'),
         findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input'),
         findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion'], 'input'),
-        findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select'),
-        findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select'),
+        findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select, [role="combobox"]'),
+        findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select, [role="combobox"]'),
         findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input'),
-        findSubmitButton(sel.submitButton)
+        findButtonByHint(sel.submitButton)
       ].filter(Boolean);
 
       fields.forEach(el => {
@@ -910,181 +1843,116 @@ loadLocalState();
       (async () => {
         const site = msg.site || {};
         const sel = msg.selectors || {};
+        const platformId = msg.platformId || msg.platformSlug || 'default';
+        const steps = Array.isArray(msg.automationSteps) ? msg.automationSteps : [];
 
-        function selectSmartOption(selectEl, preferredValues, fallbackFirstValid) {
-          if (!selectEl || selectEl.tagName.toLowerCase() !== 'select') return false;
-          const opts = Array.from(selectEl.options || []).filter(o => !o.disabled && String(o.value || '').trim() !== '');
-          if (opts.length === 0) return false;
-          for (const pref of preferredValues) {
-            const p = String(pref || '').toLowerCase().trim();
-            if (!p) continue;
-            const exact = opts.find(o => o.text.toLowerCase().trim() === p || o.value.toLowerCase().trim() === p);
-            if (exact) {
-              selectEl.value = exact.value;
-              selectEl.dispatchEvent(new Event('change', { bubbles: true }));
-              selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
-              return true;
-            }
-            const partial = opts.find(o => o.text.toLowerCase().includes(p) || p.includes(o.text.toLowerCase()));
-            if (partial) {
-              selectEl.value = partial.value;
-              selectEl.dispatchEvent(new Event('change', { bubbles: true }));
-              selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
-              return true;
-            }
-          }
-          if (fallbackFirstValid) {
-            const nonPlaceholder = opts.find(o => !/select|choose|elegir|selecc|--/i.test(o.text));
-            if (nonPlaceholder) {
-              selectEl.value = nonPlaceholder.value;
-              selectEl.dispatchEvent(new Event('change', { bubbles: true }));
-              selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
-              return true;
-            }
-          }
-          return false;
+        showPageToast('Filling ' + (site.domain || 'website') + '...', false);
+
+        let clickedSubmit = false;
+        if (steps.length > 0) {
+          clickedSubmit = await executeConfiguredSteps(steps, site, sel, Boolean(msg.autoSave), platformId);
         }
 
-        function triggerConditionalTogglesAndDropdowns() {
-          // 1. Handle visible <select> elements cleanly based on label context
-          const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
-          for (const sEl of selects) {
-            const lbl = findLabelText(sEl);
-            if (/typolog|media type|type/i.test(lbl)) {
-              selectSmartOption(sEl, ['blog', 'newspaper', 'magazine', 'digital', 'web'], true);
-            } else if (/language|idioma|lang/i.test(lbl)) {
-              selectSmartOption(sEl, [site.language || 'English', 'english', 'en'], true);
-            } else if (/country|país|pais|region/i.test(lbl)) {
-              selectSmartOption(sEl, [site.country || 'United States', 'global', 'international', 'united states', 'us'], true);
-            } else if (/categor|niche|topic|thematic|temática/i.test(lbl)) {
-              selectSmartOption(sEl, [site.niche || 'General', 'general', 'news', 'business', 'technology'], true);
-            } else if (/dofollow|follow|sponsored|accept|guest|link/i.test(lbl) && !/casino|cbd|adult|gambl|crypto|bet/i.test(lbl)) {
-              const prefer = (site.linkType || 'Dofollow').toLowerCase();
-              selectSmartOption(sEl, [prefer, 'dofollow', 'do follow', 'yes', 'sí', 'true', '1'], false);
-            }
-          }
-
-          // 2. Click Yes / Dofollow radios, checkboxes, or toggle labels so conditional Price inputs appear
-          const wantDofollow = String(site.linkType || 'Dofollow').toLowerCase() !== 'nofollow';
-          const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(isVisible);
-          for (const inp of inputs) {
-            const groupEl = inp.closest('fieldset, .form-group, .mb-3, .mb-4, div');
-            const groupTxt = (groupEl ? groupEl.textContent : findLabelText(inp)).toLowerCase();
-            const selfTxt = findLabelText(inp);
-            const isSensitive = /casino|gambl|bet|cbd|cannabis|adult|porn|crypto|forex|dating|pharma|erotic/i.test(groupTxt);
-            if (isSensitive) continue;
-
-            const isLinkOrSponsored = /dofollow|do follow|do-follow|follow link|sponsored|accept|guest post|link insertion|sell|publication/i.test(groupTxt);
-            if (!isLinkOrSponsored) continue;
-
-            if (inp.type === 'radio') {
-              const wantsYes = wantDofollow ? /\\byes\\b|\\bsí\\b|\\bsi\\b|dofollow|do follow|accept/i.test(selfTxt) : /nofollow|\\bno\\b/i.test(selfTxt);
-              if (wantsYes && !inp.checked) {
-                inp.click();
-              }
-            } else if (inp.type === 'checkbox') {
-              const isTermsOrConfirm = /dofollow|sponsored|accept|publish/i.test(selfTxt);
-              if (isTermsOrConfirm && wantDofollow && !inp.checked) {
-                inp.click();
-              }
-            }
-          }
-
-          // 3. Also check button-style Yes/Dofollow toggles (e.g. headless toggle buttons)
-          const toggleBtns = Array.from(document.querySelectorAll('button[role="switch"], button[role="radio"], [role="radio"], label.btn')).filter(isVisible);
-          for (const btn of toggleBtns) {
-            const box = btn.closest('fieldset, .form-group, .mb-3, div');
-            const boxTxt = (box ? box.textContent : '').toLowerCase();
-            if (/casino|gambl|bet|cbd|adult|crypto/i.test(boxTxt)) continue;
-            if (/dofollow|do follow|sponsored|follow link/i.test(boxTxt)) {
-              const btnTxt = (btn.textContent || '').toLowerCase().trim();
-              const isOffSwitch = btn.getAttribute('role') === 'switch' && btn.getAttribute('aria-checked') === 'false';
-              const isYesOption = /^yes$|^sí$|^dofollow$/i.test(btnTxt) && btn.getAttribute('aria-checked') !== 'true';
-              if (isOffSwitch || isYesOption) {
-                btn.click();
-              }
-            }
-          }
-        }
-
+        // Smart 2-pass fallback: URL -> Site Type (Blog/SaaS) -> Conditional Toggles -> Searchable Category/Language -> Prices
         const urlField = findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site', 'portal'], 'input');
-        if (urlField) setNativeValue(urlField, site.url || ('https://' + site.domain));
+        if (urlField && !String(urlField.value || '').trim()) {
+          setNativeValue(urlField, site.url || ('https://' + site.domain));
+        }
 
-        // Pass 1: select dropdowns & toggle Dofollow/Yes so conditional Price fields appear
-        triggerConditionalTogglesAndDropdowns();
-
-        // Wait for conditional fields (e.g. Price after Dofollow = Yes) to mount
-        await new Promise(r => setTimeout(r, 500));
-
-        // Re-run dropdown helper once in case secondary dropdowns appeared
-        triggerConditionalTogglesAndDropdowns();
+        await selectSiteTypeOnPage(site, '', platformId);
+        await triggerConditionalTogglesAndDropdowns(site, platformId);
+        await waitMs(450);
+        await triggerConditionalTogglesAndDropdowns(site, platformId);
 
         const gpField = findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'sponsored post', 'price', 'precio', 'cost', 'tarifa'], 'input');
         const liField = findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
-        const nicheField = findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select');
-        const langField = findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select');
+        const nicheField = findField(
+          sel.nicheInput,
+          ['niche', 'category', 'topic', 'categor', 'typology'],
+          'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
+        );
+        const langField = findField(
+          sel.languageInput,
+          ['language', 'lang', 'idioma'],
+          'select, [role="combobox"], [aria-haspopup="listbox"], input'
+        );
         const notesField = findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description', 'rule', 'observ'], 'textarea, input');
 
-        if (!urlField && !gpField) {
+        if (!urlField && !gpField && !nicheField && !clickedSubmit) {
+          showPageToast('Open the Add Site form first (no visible URL/Price fields).', true);
           sendResponse({ ok: false, error: 'Open the platform Add Site form first (no URL/Price fields visible).' });
           return;
         }
 
-        if (gpField) setNativeValue(gpField, site.guestPostPrice);
-        if (liField) setNativeValue(liField, site.linkInsertionPrice);
-        if (nicheField && site.niche) setNativeValue(nicheField, site.niche);
-        if (langField && site.language) setNativeValue(langField, site.language);
-        if (notesField && site.editorialNotes) setNativeValue(notesField, site.editorialNotes);
-
-        // Check for missing critical fields or unfilled required inputs/selects before submitting
-        const missing = [];
-        if (!urlField || !String(urlField.value || '').trim()) missing.push('URL');
-        if (!gpField && !liField) missing.push('Price (reveal Dofollow/Price field first)');
-        else if (gpField && !String(gpField.value || '').trim()) missing.push('Price');
-
-        const emptyRequiredSelects = Array.from(document.querySelectorAll('select[required]')).filter(el => isVisible(el) && !String(el.value || '').trim());
-        if (emptyRequiredSelects.length > 0) {
-          emptyRequiredSelects.forEach(el => {
-            el.style.outline = '2px solid #d97706';
-            el.style.outlineOffset = '2px';
-          });
-          missing.push(emptyRequiredSelects.length + ' required dropdown(s)');
+        if (gpField && !String(gpField.value || '').trim() && Number(site.guestPostPrice) > 0) {
+          setNativeValue(gpField, site.guestPostPrice);
+        }
+        if (liField && !String(liField.value || '').trim() && Number(site.linkInsertionPrice) > 0) {
+          setNativeValue(liField, site.linkInsertionPrice);
+        }
+        if (nicheField && site.niche && !String(nicheField.value || '').trim()) {
+          await selectCustomOrSearchableDropdown(nicheField, 'category', [site.niche, 'general'], site, platformId, true);
+        }
+        if (langField && site.language && !String(langField.value || '').trim()) {
+          await selectCustomOrSearchableDropdown(langField, 'language', [site.language, 'english'], site, platformId, true);
+        }
+        if (notesField && site.editorialNotes && !String(notesField.value || '').trim()) {
+          setNativeValue(notesField, site.editorialNotes);
         }
 
-        if (missing.length > 0) {
-          const targetScroll = gpField || emptyRequiredSelects[0] || urlField;
-          if (targetScroll) targetScroll.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          sendResponse({
-            ok: false,
-            needsManualReview: true,
-            error: 'Needs manual selection: ' + missing.join(', ') + '. Pick remaining options on page & click Save, then click Mark Added.'
-          });
-          return;
-        }
+        if (!clickedSubmit) {
+          const missing = [];
+          if (urlField && !String(urlField.value || '').trim()) missing.push('URL');
+          if (!gpField && !liField) missing.push('Price (reveal Dofollow/Price step first)');
+          else if (gpField && !String(gpField.value || '').trim()) missing.push('Price');
 
-        let clickedSubmit = false;
-        if (msg.autoSave) {
-          const submitBtn = findSubmitButton(sel.submitButton);
-          if (submitBtn) {
-            submitBtn.click();
-            clickedSubmit = true;
-            await new Promise(r => setTimeout(r, 750));
+          const emptyRequiredSelects = Array.from(document.querySelectorAll('select[required]')).filter(el => isVisible(el) && !String(el.value || '').trim());
+          if (emptyRequiredSelects.length > 0) {
+            emptyRequiredSelects.forEach(el => {
+              el.style.outline = '2px solid #d97706';
+              el.style.outlineOffset = '2px';
+            });
+            missing.push(emptyRequiredSelects.length + ' required dropdown(s)');
+          }
 
-            const visibleErrors = Array.from(
-              document.querySelectorAll('[aria-invalid="true"], .is-invalid, .invalid-feedback, .field-error, .text-red-500, .text-danger')
-            ).filter(el => isVisible(el) && (el.textContent || el.tagName === 'INPUT' || el.tagName === 'SELECT'));
-            if (visibleErrors.length > 0) {
-              visibleErrors[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-              sendResponse({
-                ok: false,
-                needsManualReview: true,
-                error: 'Form still has required fields/dropdowns highlighted. Complete them & click Save, then click Mark Added.'
-              });
-              return;
+          if (missing.length > 0) {
+            const targetScroll = gpField || emptyRequiredSelects[0] || nicheField || urlField;
+            if (targetScroll) targetScroll.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            const reviewErr = 'Needs manual step/selection: ' + missing.join(', ') + '. Complete & click Save, or record 1-by-1 steps in Platforms.';
+            showPageToast(reviewErr, true);
+            sendResponse({
+              ok: false,
+              needsManualReview: true,
+              error: reviewErr
+            });
+            return;
+          }
+
+          if (msg.autoSave) {
+            const submitBtn = findButtonByHint(sel.submitButton);
+            if (submitBtn) {
+              clickElementRealistic(submitBtn);
+              clickedSubmit = true;
+              await waitMs(800);
+
+              const visibleErrors = Array.from(
+                document.querySelectorAll('[aria-invalid="true"], .is-invalid, .invalid-feedback, .field-error, .text-red-500, .text-danger')
+              ).filter(el => isVisible(el) && (el.textContent || el.tagName === 'INPUT' || el.tagName === 'SELECT'));
+              if (visibleErrors.length > 0) {
+                visibleErrors[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+                showPageToast('Form highlighted required field(s). Complete & click Save, then Mark Added.', true);
+                sendResponse({
+                  ok: false,
+                  needsManualReview: true,
+                  error: 'Form still has required fields/dropdowns highlighted. Complete them & click Save, then click Mark Added.'
+                });
+                return;
+              }
             }
           }
         }
 
+        showPageToast((site.domain || 'Site') + ' filled cleanly!', false);
         sendResponse({ ok: true, clickedSubmit });
       })();
       return true;
@@ -1093,8 +1961,8 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Browser Chrome Extension (v2.0.0)
-=====================================================
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.4.0)
+=========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 
 Install Steps (Free, 30 seconds):
@@ -1102,7 +1970,7 @@ Install Steps (Free, 30 seconds):
 2. Open chrome://extensions (or edge://extensions / brave://extensions).
 3. Turn ON "Developer mode" in the top-right corner.
 4. Click "Load unpacked" and select the extracted folder.
-5. Repeat on any other Chrome profile or browser where your accounts are logged in!
+5. Push campaigns for any platform from SemitynJournal, pick the platform in the Extension dropdown, and click "Start Auto".
 `;
 
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
@@ -1110,6 +1978,7 @@ Install Steps (Free, 30 seconds):
   zip.file('popup.css', popupCss);
   zip.file('popup.js', popupJs);
   zip.file('content.js', contentJs);
+  zip.file('background.js', backgroundJs);
   zip.file('README.txt', readmeTxt);
 
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });

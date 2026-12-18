@@ -1,11 +1,35 @@
-import { Download, Plus, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
-import { generateMasterCsv, normalizeDomain } from '../data/platformPresets';
+import {
+  Check,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  Link2,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  applyColumnMappingToRows,
+  generateMasterCsv,
+  normalizeDomain,
+  parseCsvRows,
+  parseSmartCsvInventory,
+  type CsvColumnMapping,
+} from '../data/platformPresets';
 import type { PublisherSite } from '../types';
 
 interface InventoryViewProps {
+  uid: string;
   sites: PublisherSite[];
   loading: boolean;
+  linkedSheetUrl?: string;
+  linkedSheetName?: string;
+  onSaveLinkedSheet: (url: string, name: string) => Promise<void>;
   onSaveSite: (
     draft: Omit<PublisherSite, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
     existingId?: string
@@ -28,6 +52,7 @@ const EMPTY_SITE: Omit<PublisherSite, 'id' | 'ownerId' | 'createdAt' | 'updatedA
   traffic: 12000,
   turnaroundDays: 3,
   linkType: 'Dofollow',
+  siteType: 'Blog',
   editorialNotes: 'No casino, CBD, crypto, or adult links. Max 2 dofollow links.',
   samplePostUrl: '',
 };
@@ -42,8 +67,12 @@ interface AiAdvice {
 }
 
 export function InventoryView({
+  uid,
   sites,
   loading,
+  linkedSheetUrl,
+  linkedSheetName,
+  onSaveLinkedSheet,
   onSaveSite,
   onBulkImport,
   onDeleteSite,
@@ -56,13 +85,208 @@ export function InventoryView({
   const [saving, setSaving] = useState(false);
 
   const [aiImportOpen, setAiImportOpen] = useState(false);
+  const [sheetUrl, setSheetUrl] = useState('');
+  const [fetchingSheet, setFetchingSheet] = useState(false);
   const [rawPaste, setRawPaste] = useState('');
   const [parsingAi, setParsingAi] = useState(false);
+  const [enriching, setEnriching] = useState(false);
   const [parsedPreview, setParsedPreview] = useState<Array<Partial<PublisherSite>>>([]);
   const [aiError, setAiError] = useState('');
 
+  // Persistent Live Google Sheet Connector (Zero Gemini / Minimal Firestore Writes)
+  const [liveSheetUrlInput, setLiveSheetUrlInput] = useState(linkedSheetUrl || '');
+  const [liveSheetNameInput, setLiveSheetNameInput] = useState(
+    linkedSheetName || 'Master Google Sheet'
+  );
+  const [editingLiveSheet, setEditingLiveSheet] = useState(!linkedSheetUrl);
+  const [savingSheetLink, setSavingSheetLink] = useState(false);
+  const [refreshingLiveSheet, setRefreshingLiveSheet] = useState(false);
+  const [liveSheetError, setLiveSheetError] = useState('');
+  const [liveSheetNotice, setLiveSheetNotice] = useState('');
+  const [liveSheetSites, setLiveSheetSites] = useState<Array<Partial<PublisherSite>>>([]);
+  const [liveLastSyncedAt, setLiveLastSyncedAt] = useState('');
+  const [viewMode, setViewMode] = useState<'saved' | 'live_sheet'>('saved');
+  const [syncingDiff, setSyncingDiff] = useState(false);
+
   const [optimizing, setOptimizing] = useState(false);
   const [aiAdvice, setAiAdvice] = useState<AiAdvice | null>(null);
+
+  useEffect(() => {
+    setLiveSheetUrlInput(linkedSheetUrl || '');
+    setLiveSheetNameInput(linkedSheetName || 'Master Google Sheet');
+    setEditingLiveSheet(!linkedSheetUrl);
+  }, [linkedSheetUrl, linkedSheetName]);
+
+  useEffect(() => {
+    if (!uid) return;
+    try {
+      const raw = localStorage.getItem(`sj_live_sheet_${uid}`);
+      if (raw) {
+        const cached = JSON.parse(raw) as {
+          rows?: Array<Partial<PublisherSite>>;
+          syncedAt?: string;
+        };
+        if (Array.isArray(cached.rows) && cached.rows.length > 0) {
+          setLiveSheetSites(cached.rows);
+          setLiveLastSyncedAt(cached.syncedAt || '');
+        }
+      }
+    } catch {
+      // Ignore invalid localStorage cache
+    }
+  }, [uid]);
+
+  function heuristicMapCsvZeroAi(csvText: string): Array<Partial<PublisherSite>> | null {
+    const direct = parseSmartCsvInventory(csvText);
+    if (direct && direct.length > 0) return direct;
+
+    // Fallback loose deterministic header detection (0 Gemini calls)
+    const rows = parseCsvRows(csvText);
+    if (rows.length < 2) return null;
+    const headers = rows[0].map((h) => h.toLowerCase().trim());
+    let urlCol = headers.findIndex((h) => /domain|website|site|url|blog|link|portal/.test(h));
+    if (urlCol === -1) {
+      // Scan first data row for a domain-looking value
+      urlCol = rows[1].findIndex((cell) => /\b[a-z0-9-]+\.[a-z]{2,}\b/i.test(cell));
+    }
+    if (urlCol === -1) return null;
+
+    const gpCol = headers.findIndex((h) => /gp|guest|post|article|content|price|rate|cost|\$/.test(h));
+    const liCol = headers.findIndex((h) => /li|insertion|niche edit|link add/.test(h));
+    const nicheIdx = headers.findIndex((h) => /niche|cat|topic|theme/.test(h));
+    const mapped = applyColumnMappingToRows(rows, {
+      urlCol,
+      gpCol: gpCol >= 0 ? gpCol : -1,
+      liCol: liCol >= 0 ? liCol : -1,
+      nicheCols: nicheIdx >= 0 ? [nicheIdx] : [],
+      daCol: headers.findIndex((h) => /\bda\b/.test(h)),
+      drCol: headers.findIndex((h) => /\bdr\b/.test(h)),
+      trafficCol: headers.findIndex((h) => /traffic|visit|ahrefs|semrush/.test(h)),
+      languageCol: headers.findIndex((h) => /lang/.test(h)),
+      countryCol: headers.findIndex((h) => /country|geo|nation/.test(h)),
+      currencyCol: headers.findIndex((h) => /curr/.test(h)),
+      notesCol: headers.findIndex((h) => /note|guideline|comment|req/.test(h)),
+    });
+    return mapped.length > 0 ? mapped : null;
+  }
+
+  async function handleSaveAndLoadLiveSheet(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    const cleanUrl = liveSheetUrlInput.trim();
+    if (!cleanUrl) return;
+    setSavingSheetLink(true);
+    setLiveSheetError('');
+    setLiveSheetNotice('');
+    try {
+      await onSaveLinkedSheet(cleanUrl, liveSheetNameInput.trim() || 'Master Google Sheet');
+      setEditingLiveSheet(false);
+      await handleRefreshLiveSheet(cleanUrl);
+    } catch (err) {
+      setLiveSheetError(err instanceof Error ? err.message : 'Failed to save sheet link');
+    } finally {
+      setSavingSheetLink(false);
+    }
+  }
+
+  async function handleRefreshLiveSheet(overrideUrl?: string) {
+    const targetUrl = (overrideUrl || liveSheetUrlInput || linkedSheetUrl || '').trim();
+    if (!targetUrl) return;
+    setRefreshingLiveSheet(true);
+    setLiveSheetError('');
+    setLiveSheetNotice('');
+    try {
+      const resp = await fetch('/api/import/google-sheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: targetUrl }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Failed to fetch live Google Sheet');
+
+      const csvText = String(data.csvText || '');
+      const parsed = heuristicMapCsvZeroAi(csvText);
+      if (!parsed || parsed.length === 0) {
+        throw new Error(
+          'Could not detect a domain/URL column automatically. Check that Row 1 has column headers like Domain or URL.'
+        );
+      }
+
+      const nowStr = new Date().toLocaleTimeString();
+      setLiveSheetSites(parsed);
+      setLiveLastSyncedAt(nowStr);
+      setViewMode('live_sheet');
+      setLiveSheetNotice(
+        `Loaded ${parsed.length} live row(s) directly from Google Sheet (0 AI calls, 0 DB writes).`
+      );
+      try {
+        localStorage.setItem(
+          `sj_live_sheet_${uid}`,
+          JSON.stringify({ rows: parsed, syncedAt: nowStr })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    } catch (err) {
+      setLiveSheetError(err instanceof Error ? err.message : 'Live Google Sheet refresh failed');
+    } finally {
+      setRefreshingLiveSheet(false);
+    }
+  }
+
+  const liveDiff = useMemo(() => {
+    const existingByDomain = new Map<string, PublisherSite>();
+    for (const s of sites) {
+      existingByDomain.set(normalizeDomain(s.domain), s);
+    }
+
+    const changedOrNewDrafts: Array<Partial<PublisherSite>> = [];
+    let newCount = 0;
+    let updatedCount = 0;
+    let unchangedCount = 0;
+
+    for (const row of liveSheetSites) {
+      const dom = normalizeDomain(row.domain || row.url || '');
+      if (!dom) continue;
+      const prev = existingByDomain.get(dom);
+      if (!prev) {
+        newCount++;
+        changedOrNewDrafts.push(row);
+      } else {
+        const gpChanged = Number(row.guestPostPrice || 0) !== Number(prev.guestPostPrice || 0);
+        const liChanged =
+          Number(row.linkInsertionPrice || 0) !== Number(prev.linkInsertionPrice || 0);
+        const drChanged = Number(row.dr || 0) > 0 && Number(row.dr) !== Number(prev.dr || 0);
+        const daChanged = Number(row.da || 0) > 0 && Number(row.da) !== Number(prev.da || 0);
+        const nicheChanged =
+          Boolean(row.niche && row.niche !== 'General') && row.niche !== prev.niche;
+        if (gpChanged || liChanged || drChanged || daChanged || nicheChanged) {
+          updatedCount++;
+          changedOrNewDrafts.push({ ...row, id: prev.id });
+        } else {
+          unchangedCount++;
+        }
+      }
+    }
+    return { newCount, updatedCount, unchangedCount, changedOrNewDrafts };
+  }, [liveSheetSites, sites]);
+
+  async function handleSyncChangesOnly() {
+    if (liveDiff.changedOrNewDrafts.length === 0) return;
+    setSyncingDiff(true);
+    setLiveSheetError('');
+    setLiveSheetNotice('');
+    try {
+      const count = await onBulkImport(liveDiff.changedOrNewDrafts);
+      setLiveSheetNotice(
+        `Saved ${count} new/updated site(s) to Master Inventory (skipped ${liveDiff.unchangedCount} unchanged rows to save database quota).`
+      );
+      setViewMode('saved');
+    } catch (err) {
+      setLiveSheetError(err instanceof Error ? err.message : 'Failed to sync changes');
+    } finally {
+      setSyncingDiff(false);
+    }
+  }
 
   const niches = useMemo(() => {
     const set = new Set(sites.map((s) => s.niche).filter(Boolean));
@@ -81,6 +305,15 @@ export function InventoryView({
       return matchesNiche && matchesQuery;
     });
   }, [sites, search, nicheFilter]);
+
+  const filteredLive = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return liveSheetSites.filter((s) => {
+      const dom = String(s.domain || '').toLowerCase();
+      const niche = String(s.niche || '').toLowerCase();
+      return !q || dom.includes(q) || niche.includes(q);
+    });
+  }, [liveSheetSites, search]);
 
   function openNewModal() {
     setEditingId(undefined);
@@ -105,6 +338,7 @@ export function InventoryView({
       traffic: site.traffic,
       turnaroundDays: site.turnaroundDays,
       linkType: site.linkType,
+      siteType: site.siteType || 'Blog',
       editorialNotes: site.editorialNotes,
       samplePostUrl: site.samplePostUrl,
     });
@@ -131,14 +365,40 @@ export function InventoryView({
     }
   }
 
-  async function handleAiParse() {
+  async function parseTextToPreview(inputText: string) {
     setParsingAi(true);
     setAiError('');
     try {
+      const directCsv = parseSmartCsvInventory(inputText);
+      if (directCsv && directCsv.length > 0) {
+        setParsedPreview(directCsv);
+        return;
+      }
+
+      const rows = parseCsvRows(inputText);
+      if (rows.length >= 2 && rows[0].length >= 2) {
+        const mapResp = await fetch('/api/ai/map-csv', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            headers: rows[0],
+            sampleRows: rows.slice(1, 6),
+          }),
+        });
+        const mapData = await mapResp.json();
+        if (mapResp.ok && typeof mapData?.urlCol === 'number' && mapData.urlCol >= 0) {
+          const mapped = applyColumnMappingToRows(rows, mapData as CsvColumnMapping);
+          if (mapped.length > 0) {
+            setParsedPreview(mapped);
+            return;
+          }
+        }
+      }
+
       const resp = await fetch('/api/ai/parse-sites', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rawText: rawPaste }),
+        body: JSON.stringify({ rawText: inputText }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'AI parse failed');
@@ -150,12 +410,130 @@ export function InventoryView({
     }
   }
 
+  async function handleAiParse() {
+    await parseTextToPreview(rawPaste);
+  }
+
+  async function handleFetchGoogleSheet() {
+    if (!sheetUrl.trim()) return;
+    setFetchingSheet(true);
+    setAiError('');
+    try {
+      const resp = await fetch('/api/import/google-sheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: sheetUrl.trim() }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Failed to fetch Google Sheet');
+      const csvText = String(data.csvText || '');
+      setRawPaste(csvText);
+      await parseTextToPreview(csvText);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Google Sheet fetch failed');
+    } finally {
+      setFetchingSheet(false);
+    }
+  }
+
+  async function handleEnrichPreviewWithAi() {
+    if (parsedPreview.length === 0) return;
+    setEnriching(true);
+    setAiError('');
+    try {
+      const next = [...parsedPreview];
+      for (let i = 0; i < next.length; i += 20) {
+        const chunk = next.slice(i, i + 20);
+        const resp = await fetch('/api/ai/enrich-sites', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sites: chunk }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'AI enrichment failed');
+        const mapByDom = new Map<string, Record<string, string>>();
+        for (const item of data.enriched || []) {
+          mapByDom.set(normalizeDomain(item.domain || ''), item);
+        }
+        for (let j = i; j < i + chunk.length; j++) {
+          const dom = normalizeDomain(next[j].domain || next[j].url || '');
+          const hit = mapByDom.get(dom);
+          if (hit) {
+            next[j] = {
+              ...next[j],
+              niche: next[j].niche && next[j].niche !== 'General' ? next[j].niche : hit.niche || 'General',
+              country: next[j].country && next[j].country !== 'US' ? next[j].country : hit.country || 'US',
+              language: next[j].language || hit.language || 'English',
+              linkType: next[j].linkType || hit.linkType || 'Dofollow',
+              editorialNotes: next[j].editorialNotes || hit.editorialNotes || '',
+            };
+          }
+        }
+      }
+      setParsedPreview(next);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI enrichment failed');
+    } finally {
+      setEnriching(false);
+    }
+  }
+
+  async function handleEnrichIncompleteInventory() {
+    const candidates = sites.filter((s) => !s.editorialNotes || s.niche === 'General').slice(0, 20);
+    if (candidates.length === 0) return;
+    setEnriching(true);
+    setAiError('');
+    try {
+      const resp = await fetch('/api/ai/enrich-sites', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sites: candidates }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'AI enrichment failed');
+      const mapByDom = new Map<string, Record<string, string>>();
+      for (const item of data.enriched || []) {
+        mapByDom.set(normalizeDomain(item.domain || ''), item);
+      }
+      for (const s of candidates) {
+        const hit = mapByDom.get(normalizeDomain(s.domain));
+        if (!hit) continue;
+        await onSaveSite(
+          {
+            domain: s.domain,
+            url: s.url,
+            niche: s.niche === 'General' ? hit.niche || s.niche : s.niche,
+            language: s.language || hit.language || 'English',
+            country: s.country || hit.country || 'US',
+            guestPostPrice: s.guestPostPrice,
+            linkInsertionPrice: s.linkInsertionPrice,
+            currency: s.currency,
+            da: s.da,
+            dr: s.dr,
+            traffic: s.traffic,
+            turnaroundDays: s.turnaroundDays,
+            linkType: s.linkType || hit.linkType || 'Dofollow',
+            siteType: s.siteType || 'Blog',
+            editorialNotes: s.editorialNotes || hit.editorialNotes || '',
+            samplePostUrl: s.samplePostUrl,
+          },
+          s.id
+        );
+      }
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI enrichment failed');
+    } finally {
+      setEnriching(false);
+    }
+  }
+
   function handleCsvFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      setRawPaste(String(reader.result || ''));
+      const txt = String(reader.result || '');
+      setRawPaste(txt);
     };
     reader.readAsText(file);
   }
@@ -167,6 +545,7 @@ export function InventoryView({
       await onBulkImport(parsedPreview);
       setParsedPreview([]);
       setRawPaste('');
+      setSheetUrl('');
       setAiImportOpen(false);
     } finally {
       setParsingAi(false);
@@ -242,6 +621,17 @@ export function InventoryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {sites.some((s) => !s.editorialNotes || s.niche === 'General') && (
+            <button
+              type="button"
+              onClick={handleEnrichIncompleteInventory}
+              disabled={enriching}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-40 whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {enriching ? 'Researching...' : 'AI Fill Missing Info'}
+            </button>
+          )}
           <button
             type="button"
             onClick={downloadMasterCsv}
@@ -261,7 +651,7 @@ export function InventoryView({
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5" />
-            AI Bulk Import
+            CSV / Sheet / AI Import
           </button>
           <button
             type="button"
@@ -274,9 +664,210 @@ export function InventoryView({
         </div>
       </div>
 
+      {/* Persistent Connected Google Sheet Card (Zero Gemini / Diff-Only DB Writes) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Connected Google Sheet (Live View · 0 AI Credits)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Link your main Google Sheet once to open it directly, browse live changes without spending Gemini or Firestore reads, and save only new or edited prices.
+              </p>
+            </div>
+          </div>
+
+          {linkedSheetUrl && !editingLiveSheet && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href={linkedSheetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+              >
+                Open Sheet <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+              <button
+                type="button"
+                onClick={() => handleRefreshLiveSheet()}
+                disabled={refreshingLiveSheet}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${refreshingLiveSheet ? 'animate-spin' : ''}`}
+                />
+                {refreshingLiveSheet ? 'Loading Sheet...' : 'Refresh Live Sheet'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingLiveSheet(true)}
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+              >
+                Change Link
+              </button>
+            </div>
+          )}
+        </div>
+
+        {editingLiveSheet ? (
+          <form onSubmit={handleSaveAndLoadLiveSheet} className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={liveSheetNameInput}
+              onChange={(e) => setLiveSheetNameInput(e.target.value)}
+              placeholder="Sheet Name (e.g. Master Sites)"
+              className="w-44 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-600"
+            />
+            <div className="relative flex-1 min-w-[240px]">
+              <Link2 className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="url"
+                required
+                value={liveSheetUrlInput}
+                onChange={(e) => setLiveSheetUrlInput(e.target.value)}
+                placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=0"
+                className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-blue-600"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingSheetLink || !liveSheetUrlInput.trim()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+            >
+              <Check className="w-3.5 h-3.5" />
+              {savingSheetLink ? 'Connecting...' : 'Connect & Load Live'}
+            </button>
+            {linkedSheetUrl && (
+              <button
+                type="button"
+                onClick={() => setEditingLiveSheet(false)}
+                className="px-3 py-2 text-xs text-slate-600 hover:text-slate-900"
+              >
+                Cancel
+              </button>
+            )}
+          </form>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+            <div className="text-slate-600 truncate max-w-2xl">
+              <span className="font-semibold text-slate-900">{linkedSheetName || 'Master Google Sheet'}</span>
+              <span className="mx-2 text-slate-300">·</span>
+              <span className="font-mono text-slate-500">{linkedSheetUrl}</span>
+              {liveLastSyncedAt && (
+                <>
+                  <span className="mx-2 text-slate-300">·</span>
+                  <span>Last loaded {liveLastSyncedAt}</span>
+                </>
+              )}
+            </div>
+
+            {liveSheetSites.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('saved')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                      viewMode === 'saved'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Saved Inventory ({sites.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('live_sheet')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                      viewMode === 'live_sheet'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Live Sheet ({liveSheetSites.length})
+                  </button>
+                </div>
+
+                {liveDiff.changedOrNewDrafts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSyncChangesOnly}
+                    disabled={syncingDiff}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {syncingDiff
+                      ? 'Saving...'
+                      : `Save ${liveDiff.newCount} New + ${liveDiff.updatedCount} Updated`}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {liveSheetError && <div className="text-xs text-red-600">{liveSheetError}</div>}
+        {liveSheetNotice && <div className="text-xs text-emerald-700 font-medium">{liveSheetNotice}</div>}
+      </div>
+
       {/* Data Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        {loading ? (
+        {viewMode === 'live_sheet' && liveSheetSites.length > 0 ? (
+          <div className="overflow-x-auto">
+            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span>
+                Showing live Google Sheet rows in memory (0 Firestore reads).{' '}
+                <strong>{liveDiff.newCount}</strong> new, <strong>{liveDiff.updatedCount}</strong> price/metric updates,{' '}
+                <strong>{liveDiff.unchangedCount}</strong> unchanged.
+              </span>
+            </div>
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
+                  <th className="py-2.5 px-4">Domain</th>
+                  <th className="py-2.5 px-4">Niche &amp; Locale</th>
+                  <th className="py-2.5 px-4 text-right">GP Price</th>
+                  <th className="py-2.5 px-4 text-right">LI Price</th>
+                  <th className="py-2.5 px-4 text-right">DA / DR</th>
+                  <th className="py-2.5 px-4 text-right">Traffic</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {filteredLive.map((row, idx) => (
+                  <tr key={`${row.domain}-${idx}`} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="py-2.5 px-4">
+                      <div className="font-mono text-xs font-semibold text-slate-900">
+                        {row.domain}
+                      </div>
+                      <div className="text-xs text-slate-500 truncate max-w-[220px]">
+                        {row.linkType || 'Dofollow'} · {row.url}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-4 text-xs text-slate-700">
+                      <div>{row.niche || 'General'}</div>
+                      <div className="text-slate-500">
+                        {row.language || 'English'} · {row.country || 'US'}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs font-semibold text-slate-900">
+                      {row.currency || 'USD'} {row.guestPostPrice || 0}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700">
+                      {row.currency || 'USD'} {row.linkInsertionPrice || 0}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700">
+                      {row.da || 0} / {row.dr || 0}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700">
+                      {Number(row.traffic || 0).toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : loading ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3, 4].map((row) => (
               <div key={row} className="h-10 bg-slate-100 rounded animate-pulse" />
@@ -510,7 +1101,7 @@ export function InventoryView({
                     />
                   </label>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <label className="block text-xs font-medium text-slate-700">
                     Monthly Traffic
                     <input
@@ -531,6 +1122,21 @@ export function InventoryView({
                       <option value="Dofollow">Dofollow</option>
                       <option value="Nofollow">Nofollow</option>
                       <option value="Sponsored">Sponsored</option>
+                    </select>
+                  </label>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Site Type
+                    <select
+                      value={form.siteType || 'Blog'}
+                      onChange={(e) => setForm({ ...form, siteType: e.target.value })}
+                      className="mt-1 w-full px-2.5 py-2 border border-slate-200 rounded-lg text-sm bg-white"
+                    >
+                      <option value="Blog">Blog</option>
+                      <option value="SaaS">SaaS</option>
+                      <option value="News">News / Media</option>
+                      <option value="Magazine">Magazine</option>
+                      <option value="Business">Business</option>
+                      <option value="Ecommerce">Ecommerce</option>
                     </select>
                   </label>
                 </div>
@@ -637,10 +1243,40 @@ export function InventoryView({
             </div>
 
             <div className="mt-4 space-y-4">
+              {/* Google Sheets Link Fetch */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <label className="block text-xs font-semibold text-slate-800">
+                  Import Directly from Google Sheets URL
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Link2 className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="url"
+                      value={sheetUrl}
+                      onChange={(e) => setSheetUrl(e.target.value)}
+                      placeholder="https://docs.google.com/spreadsheets/d/..."
+                      className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleFetchGoogleSheet}
+                    disabled={fetchingSheet || !sheetUrl.trim()}
+                    className="px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {fetchingSheet ? 'Fetching...' : 'Fetch Sheet'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Set Google Sheet share access to &ldquo;Anyone with the link can view&rdquo;. Exact prices and currencies are locked cleanly without rounding errors.
+                </p>
+              </div>
+
               <div className="flex items-center justify-between gap-3">
                 <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-100">
                   <Upload className="w-3.5 h-3.5" />
-                  Load .CSV / .TXT File
+                  Load .CSV / .TSV / .TXT File
                   <input
                     type="file"
                     accept=".csv,.txt,.tsv"
@@ -655,15 +1291,15 @@ export function InventoryView({
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-40"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  {parsingAi ? 'Extracting...' : 'Parse with AI'}
+                  {parsingAi ? 'Mapping Sheet...' : 'Parse Sheet / AI'}
                 </button>
               </div>
 
               <textarea
-                rows={6}
+                rows={5}
                 value={rawPaste}
                 onChange={(e) => setRawPaste(e.target.value)}
-                placeholder={'Example:\ntechcrunchclone.io - GP $80, LI $50, DA 55, Tech\nhealthdaily.net | $65 guest post | DR 42 | English'}
+                placeholder={'Upload any random CSV/Google Sheet or paste site rows here...\ntechjournal.com, 80, 50, Tech\nhealthdaily.net | $65 guest post | DR 42 | English'}
                 className="w-full p-3 border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-blue-600"
               />
 
@@ -671,18 +1307,29 @@ export function InventoryView({
 
               {parsedPreview.length > 0 && (
                 <div className="border border-slate-200 rounded-lg overflow-hidden">
-                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-800">
-                      Extracted {parsedPreview.length} Sites — Review Before Import
+                      Extracted {parsedPreview.length} Unique Sites — Prices Locked
                     </span>
-                    <button
-                      type="button"
-                      onClick={handleConfirmBulkImport}
-                      disabled={parsingAi}
-                      className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800"
-                    >
-                      Import All {parsedPreview.length} Sites
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleEnrichPreviewWithAi}
+                        disabled={enriching || parsingAi}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 disabled:opacity-40"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        {enriching ? 'Researching...' : 'Auto-Fill Missing Info (AI)'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleConfirmBulkImport}
+                        disabled={parsingAi || enriching}
+                        className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800"
+                      >
+                        Import All {parsedPreview.length} Sites
+                      </button>
+                    </div>
                   </div>
                   <div className="max-h-56 overflow-y-auto">
                     <table className="w-full text-left text-xs">

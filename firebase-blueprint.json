@@ -19,6 +19,14 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "linkedSheetUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "linkedSheetName": {
+          "type": "string",
+          "maxLength": 120
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -32,7 +40,7 @@
     },
     "UserIntegrationSecrets": {
       "title": "UserIntegrationSecrets",
-      "description": "Private user-owned platform API keys for server-side proxy calls.",
+      "description": "Private user-owned platform API keys and MCP endpoints for server-side proxy calls.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -51,6 +59,13 @@
         "collaboratorApiKey": {
           "type": "string",
           "maxLength": 256
+        },
+        "linkwatcherApiKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "customLookupApis": {
+          "type": "array"
         },
         "updatedAt": {
           "type": "string",
@@ -114,6 +129,10 @@
         "linkType": {
           "type": "string",
           "maxLength": 30
+        },
+        "siteType": {
+          "type": "string",
+          "maxLength": 40
         },
         "editorialNotes": {
           "type": "string",
@@ -206,6 +225,13 @@
         },
         "selectors": {
           "type": "object"
+        },
+        "setupNotes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "automationSteps": {
+          "type": "array"
         },
         "knownExistingDomainsCount": {
           "type": "number"

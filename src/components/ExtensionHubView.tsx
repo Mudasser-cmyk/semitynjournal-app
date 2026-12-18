@@ -6,11 +6,16 @@ interface ExtensionHubViewProps {
   workspaceName: string;
   syncToken: string;
   secrets: UserIntegrationSecrets;
+  downloadingExt: boolean;
+  downloadError: string;
+  onDownloadExtension: () => Promise<void>;
   onRegenerateToken: () => Promise<string>;
   onSaveSecrets: (secrets: {
     growwerApiKey: string;
     linkioApiKey: string;
     collaboratorApiKey: string;
+    linkwatcherApiKey?: string;
+    customLookupApis?: UserIntegrationSecrets['customLookupApis'];
   }) => Promise<void>;
 }
 
@@ -18,6 +23,9 @@ export function ExtensionHubView({
   workspaceName,
   syncToken,
   secrets,
+  downloadingExt,
+  downloadError,
+  onDownloadExtension,
   onRegenerateToken,
   onSaveSecrets,
 }: ExtensionHubViewProps) {
@@ -34,10 +42,6 @@ export function ExtensionHubView({
     setLinkioKey(secrets.linkioApiKey || '');
     setCollabKey(secrets.collaboratorApiKey || '');
   }, [secrets]);
-
-  const downloadUrl = `/api/extension/download?token=${encodeURIComponent(
-    syncToken
-  )}&workspace=${encodeURIComponent(workspaceName)}`;
 
   function copyToken() {
     navigator.clipboard.writeText(syncToken);
@@ -63,6 +67,8 @@ export function ExtensionHubView({
         growwerApiKey: growwerKey,
         linkioApiKey: linkioKey,
         collaboratorApiKey: collabKey,
+        linkwatcherApiKey: secrets.linkwatcherApiKey || '',
+        customLookupApis: secrets.customLookupApis || [],
       });
       setSavedNotice('API keys saved securely in your private workspace.');
     } finally {
@@ -77,26 +83,33 @@ export function ExtensionHubView({
         <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Multi-Browser Chrome Extension (v2.0)
+              Multi-Browser Chrome Extension (v2.4)
             </h2>
             <p className="text-xs text-slate-500 mt-1 max-w-lg">
-              Install this exact ZIP in any Chrome profile, Edge, Brave, Opera, or AdsPower/Dolphin Anty browser. Each browser keeps its own logged-in accounts and syncs 1-by-1 queues from SemitynJournal.
+              Workspace: <span className="font-medium text-slate-700">{workspaceName}</span>. Install this ZIP in Chrome, Edge, Brave, Opera, or AdsPower/Dolphin Anty to run 1-by-1 multi-platform queues automatically in the background.
             </p>
           </div>
           {syncToken ? (
-            <a
-              href={downloadUrl}
-              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={onDownloadExtension}
+              disabled={downloadingExt}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Download className="w-4 h-4" />
-              Download Extension (.zip)
-            </a>
+              {downloadingExt ? 'Packaging ZIP...' : 'Download Extension (.zip)'}
+            </button>
           ) : (
             <span className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-400 bg-slate-100 rounded-lg whitespace-nowrap shrink-0">
               Loading token...
             </span>
           )}
         </div>
+        {downloadError && (
+          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+            {downloadError}
+          </div>
+        )}
 
         <div className="space-y-2">
           <label className="block text-xs font-medium text-slate-700">

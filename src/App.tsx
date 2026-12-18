@@ -18,10 +18,12 @@ import {
   Menu,
   Play,
   Puzzle,
+  ScanSearch,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { CampaignsView } from './components/CampaignsView';
+import { CheckPlatformView } from './components/CheckPlatformView';
 import { ExtensionHubView } from './components/ExtensionHubView';
 import { InventoryView } from './components/InventoryView';
 import { PlatformsView } from './components/PlatformsView';
@@ -40,6 +42,7 @@ import {
   regenerateSyncToken,
   removePlatform,
   removeSite,
+  saveLinkedSheetConfig,
   savePlatform,
   savePrivateSecrets,
   updateCampaignItemAndTotals,
@@ -48,6 +51,7 @@ import {
 import type {
   CampaignQueueItem,
   CampaignRun,
+  CustomLookupApiConfig,
   OfferingType,
   PlatformConfig,
   PlatformKnownSite,
@@ -57,7 +61,7 @@ import type {
   UserProfile,
 } from './types';
 
-type NavSection = 'inventory' | 'platforms' | 'campaigns' | 'extension';
+type NavSection = 'inventory' | 'check' | 'platforms' | 'campaigns' | 'extension';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -74,12 +78,16 @@ export default function App() {
     growwerApiKey: '',
     linkioApiKey: '',
     collaboratorApiKey: '',
+    linkwatcherApiKey: '',
+    customLookupApis: [],
   });
   const [sites, setSites] = useState<PublisherSite[]>([]);
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
   const [knownSites, setKnownSites] = useState<PlatformKnownSite[]>([]);
   const [campaigns, setCampaigns] = useState<CampaignRun[]>([]);
   const [loadingData, setLoadingData] = useState(false);
+  const [downloadingExt, setDownloadingExt] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
 
   const loadWorkspaceData = useCallback(async (uid: string, displayName: string) => {
     setLoadingData(true);
@@ -239,10 +247,20 @@ export default function App() {
     growwerApiKey: string;
     linkioApiKey: string;
     collaboratorApiKey: string;
+    linkwatcherApiKey?: string;
+    customLookupApis?: CustomLookupApiConfig[];
   }) {
     if (!user) return;
     await savePrivateSecrets(user.uid, next);
     setSecrets(await getPrivateSecrets(user.uid));
+  }
+
+  async function handleSaveLinkedSheet(linkedSheetUrl: string, linkedSheetName: string) {
+    if (!user) return;
+    await saveLinkedSheetConfig(user.uid, linkedSheetUrl, linkedSheetName);
+    setProfile((prev) =>
+      prev ? { ...prev, linkedSheetUrl, linkedSheetName } : prev
+    );
   }
 
   if (!authReady) {
@@ -292,6 +310,7 @@ export default function App() {
 
   const navItems: Array<{ id: NavSection; label: string; icon: typeof Layers }> = [
     { id: 'inventory', label: 'Master Inventory', icon: Layers },
+    { id: 'check', label: 'Check From Platform', icon: ScanSearch },
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
     { id: 'extension', label: 'Extension & Keys', icon: Puzzle },
@@ -299,6 +318,7 @@ export default function App() {
 
   const sectionTitle: Record<NavSection, string> = {
     inventory: 'Master Inventory',
+    check: 'Check From Platform',
     platforms: 'Platforms & Duplicate Rules',
     campaigns: 'Campaign Runner',
     extension: 'Multi-Browser Extension & Keys',
@@ -308,6 +328,38 @@ export default function App() {
   const extensionZipHref = `/api/extension/download?token=${encodeURIComponent(
     syncToken
   )}&workspace=${encodeURIComponent(profile?.displayName || 'SemitynJournal')}`;
+
+  async function handleDownloadExtensionZip() {
+    if (!syncToken || downloadingExt) return;
+    setDownloadingExt(true);
+    setDownloadError('');
+    try {
+      const resp = await fetch(extensionZipHref);
+      if (!resp.ok) {
+        let msg = `Download failed (HTTP ${resp.status})`;
+        try {
+          const errJson = (await resp.json()) as { error?: string };
+          if (errJson?.error) msg = errJson.error;
+        } catch {
+          // Keep HTTP status message
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = 'semitynjournal-extension.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : 'Failed to download extension ZIP');
+    } finally {
+      setDownloadingExt(false);
+    }
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex">
@@ -425,14 +477,19 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            {downloadError && (
+              <span className="text-xs text-red-600 max-w-[220px] truncate">{downloadError}</span>
+            )}
             {syncToken ? (
-              <a
-                href={extensionZipHref}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 whitespace-nowrap"
+              <button
+                type="button"
+                onClick={handleDownloadExtensionZip}
+                disabled={downloadingExt}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Extension
-              </a>
+                {downloadingExt ? 'Downloading ZIP...' : 'Download Extension'}
+              </button>
             ) : (
               <span className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-400 bg-slate-100 rounded-lg whitespace-nowrap">
                 Loading Extension...
@@ -472,11 +529,24 @@ export default function App() {
 
           {section === 'inventory' && (
             <InventoryView
+              uid={user.uid}
               sites={sites}
               loading={loadingData}
+              linkedSheetUrl={profile?.linkedSheetUrl}
+              linkedSheetName={profile?.linkedSheetName}
+              onSaveLinkedSheet={handleSaveLinkedSheet}
               onSaveSite={handleSaveSite}
               onBulkImport={handleBulkImport}
               onDeleteSite={handleDeleteSite}
+            />
+          )}
+
+          {section === 'check' && (
+            <CheckPlatformView
+              secrets={secrets}
+              sites={sites}
+              onSaveSecrets={handleSaveSecrets}
+              onSaveSite={handleSaveSite}
             />
           )}
 
@@ -511,6 +581,9 @@ export default function App() {
               workspaceName={profile?.displayName || 'SemitynJournal'}
               syncToken={syncToken}
               secrets={secrets}
+              downloadingExt={downloadingExt}
+              downloadError={downloadError}
+              onDownloadExtension={handleDownloadExtensionZip}
               onRegenerateToken={handleRegenerateToken}
               onSaveSecrets={handleSaveSecrets}
             />

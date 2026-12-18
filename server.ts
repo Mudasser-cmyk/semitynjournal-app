@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { buildChromeExtensionZip } from './server/extensionBuilder.ts';
+import { runMultiPlatformCheck, testCollaboratorToken } from './server/platformChecker.ts';
 
 dotenv.config();
 
@@ -35,11 +36,20 @@ interface BridgeScan {
   scannedAt: string;
 }
 
+interface PlatformQueueSlice {
+  campaign: Record<string, unknown>;
+  platform: Record<string, unknown>;
+  items: Array<Record<string, unknown>>;
+  knownDomains: string[];
+  updatedAt: string;
+}
+
 interface BridgeWorkspaceState {
   campaign: Record<string, unknown> | null;
   platform: Record<string, unknown> | null;
   items: Array<Record<string, unknown>>;
   knownDomains: string[];
+  queuesByPlatform?: Record<string, PlatformQueueSlice>;
   reports: BridgeReport[];
   scans: BridgeScan[];
   updatedAt: string;
@@ -129,7 +139,7 @@ function extractDomainsFromUnknown(payload: unknown, depth = 0): string[] {
 async function createApp() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // Scoped CORS exclusively for browser extension bridge endpoints (authenticated via syncToken)
   app.use('/api/extension', (req, res, next) => {
@@ -183,22 +193,37 @@ async function createApp() {
       return;
     }
 
+    const cleanKnown = Array.isArray(knownDomains) ? knownDomains.map(normalizeDomain) : [];
+    const nowIso = new Date().toISOString();
     const existing = bridgeStore.get(syncToken);
+    const platKey = String((platform as { id?: string; slug?: string }).id || (platform as { slug?: string }).slug || 'default');
+    const queuesByPlatform: Record<string, PlatformQueueSlice> = {
+      ...(existing?.queuesByPlatform || {}),
+      [platKey]: {
+        campaign,
+        platform,
+        items,
+        knownDomains: cleanKnown,
+        updatedAt: nowIso,
+      },
+    };
+
     bridgeStore.set(syncToken, {
       campaign,
       platform,
       items,
-      knownDomains: Array.isArray(knownDomains) ? knownDomains.map(normalizeDomain) : [],
+      knownDomains: cleanKnown,
+      queuesByPlatform,
       reports: existing?.reports || [],
       scans: existing?.scans || [],
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     });
     saveBridgeStore();
 
-    res.json({ ok: true, queuedCount: items.length });
+    res.json({ ok: true, queuedCount: items.length, platformId: platKey });
   });
 
-  // 3. Chrome Extension -> Pull Active Queue
+  // 3. Chrome Extension -> Pull Active & Per-Platform Queues
   app.get('/api/extension/queue', (req, res) => {
     const token = req.headers['x-sync-token'] || req.query.token;
     if (!isValidToken(token)) {
@@ -207,7 +232,13 @@ async function createApp() {
     }
     const workspace = bridgeStore.get(token);
     if (!workspace) {
-      res.json({ campaign: null, platform: null, items: [], knownDomains: [] });
+      res.json({
+        campaign: null,
+        platform: null,
+        items: [],
+        knownDomains: [],
+        queuesByPlatform: {},
+      });
       return;
     }
     res.json({
@@ -215,6 +246,7 @@ async function createApp() {
       platform: workspace.platform,
       items: workspace.items,
       knownDomains: workspace.knownDomains,
+      queuesByPlatform: workspace.queuesByPlatform || {},
       updatedAt: workspace.updatedAt,
     });
   });
@@ -244,25 +276,38 @@ async function createApp() {
       return;
     }
 
+    const msgSlice = String(message || '').slice(0, 400);
     workspace.items = workspace.items.map((it) =>
-      it.id === itemId ? { ...it, status, message: String(message || '').slice(0, 400) } : it
+      it.id === itemId ? { ...it, status, message: msgSlice } : it
     );
 
-    if ((status === 'added' || status === 'updated') && domain) {
-      const norm = normalizeDomain(domain);
-      if (norm && !workspace.knownDomains.includes(norm)) {
+    const norm = domain ? normalizeDomain(String(domain)) : '';
+    if ((status === 'added' || status === 'updated') && norm) {
+      if (!workspace.knownDomains.includes(norm)) {
         workspace.knownDomains.push(norm);
       }
+    }
+
+    const platKey = String(platformId || '');
+    if (platKey && workspace.queuesByPlatform?.[platKey]) {
+      const slice = workspace.queuesByPlatform[platKey];
+      slice.items = slice.items.map((it) =>
+        it.id === itemId ? { ...it, status, message: msgSlice } : it
+      );
+      if ((status === 'added' || status === 'updated') && norm && !slice.knownDomains.includes(norm)) {
+        slice.knownDomains.push(norm);
+      }
+      slice.updatedAt = new Date().toISOString();
     }
 
     workspace.reports.push({
       id: crypto.randomUUID(),
       campaignId: String(campaignId),
-      platformId: String(platformId || ''),
+      platformId: platKey,
       itemId: String(itemId),
-      domain: normalizeDomain(String(domain || '')),
+      domain: norm,
       status,
-      message: String(message || '').slice(0, 400),
+      message: msgSlice,
       browserProfile: String(browserProfile || 'Chrome Extension').slice(0, 100),
       reportedAt: new Date().toISOString(),
     });
@@ -294,15 +339,23 @@ async function createApp() {
       platform: null,
       items: [],
       knownDomains: [],
+      queuesByPlatform: {},
       reports: [],
       scans: [],
       updatedAt: new Date().toISOString(),
     };
 
     workspace.knownDomains = Array.from(new Set([...workspace.knownDomains, ...cleanDomains]));
+    const platKey = String(platformId);
+    if (workspace.queuesByPlatform?.[platKey]) {
+      workspace.queuesByPlatform[platKey].knownDomains = Array.from(
+        new Set([...workspace.queuesByPlatform[platKey].knownDomains, ...cleanDomains])
+      );
+      workspace.queuesByPlatform[platKey].updatedAt = new Date().toISOString();
+    }
     workspace.scans.push({
       id: crypto.randomUUID(),
-      platformId: String(platformId),
+      platformId: platKey,
       domains: cleanDomains,
       browserProfile: String(browserProfile || 'Browser Tab').slice(0, 100),
       scannedAt: new Date().toISOString(),
@@ -491,10 +544,16 @@ async function createApp() {
         }
 
         const baseGp = Number(s.guestPostPrice) || 0;
-        const computedGpMajor = Math.max(1, Math.round(baseGp * (1 + markupPct / 100) + flatAdd));
+        const computedGpCents = Math.max(
+          100,
+          Math.round((baseGp * (1 + markupPct / 100) + flatAdd) * 100)
+        );
+        const computedGpMajor = Math.round(computedGpCents) / 100;
         const baseLi = Number(s.linkInsertionPrice) || 0;
-        const computedLiMajor =
-          baseLi > 0 ? Math.max(1, Math.round(baseLi * (1 + markupPct / 100) + flatAdd)) : 0;
+        const computedLiCents =
+          baseLi > 0
+            ? Math.max(100, Math.round((baseLi * (1 + markupPct / 100) + flatAdd) * 100))
+            : 0;
 
         const rawLinkType = String(s.linkType || 'dofollow').toLowerCase();
         const linkType = rawLinkType.includes('nofollow') ? 'nofollow' : 'dofollow';
@@ -508,8 +567,8 @@ async function createApp() {
           pricingOptions: [
             {
               linkType,
-              feeWhenSellerWritesPost: { amount: computedGpMajor * 100, currency: 'EUR' },
-              feeWhenSellerDoesNotWritePost: { amount: computedGpMajor * 100, currency: 'EUR' },
+              feeWhenSellerWritesPost: { amount: computedGpCents, currency: 'EUR' },
+              feeWhenSellerDoesNotWritePost: { amount: computedGpCents, currency: 'EUR' },
             },
           ],
           maximumLinks: 2,
@@ -517,12 +576,12 @@ async function createApp() {
         };
 
         const linkAdditionOffer =
-          computedLiMajor > 0
+          computedLiCents > 0
             ? {
                 pricingOptions: [
                   {
                     linkType,
-                    fee: { amount: computedLiMajor * 100, currency: 'EUR' },
+                    fee: { amount: computedLiCents, currency: 'EUR' },
                   },
                 ],
               }
@@ -976,6 +1035,435 @@ async function createApp() {
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'AI selector mapping failed';
       res.status(500).json({ error: msg });
+    }
+  });
+
+  // 12. Google Sheets Public CSV Export Proxy (supports sheet URL + optional gid tab)
+  app.post('/api/import/google-sheet', async (req, res) => {
+    try {
+      const { url } = req.body || {};
+      if (typeof url !== 'string' || !url.includes('docs.google.com/spreadsheets')) {
+        res.status(400).json({ error: 'Provide a valid Google Sheets link (docs.google.com/spreadsheets/d/...).' });
+        return;
+      }
+
+      const idMatch = url.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+      if (!idMatch) {
+        res.status(400).json({ error: 'Could not extract Google Sheet ID from link.' });
+        return;
+      }
+
+      const sheetId = idMatch[1];
+      const gidMatch = url.match(/[#&?]gid=([0-9]+)/);
+      const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${
+        gidMatch ? `&gid=${gidMatch[1]}` : ''
+      }`;
+
+      const sheetResp = await fetch(exportUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'User-Agent': 'SemitynJournal/1.0' },
+      });
+
+      const csvText = await sheetResp.text();
+      if (!sheetResp.ok) {
+        res.status(400).json({
+          error: `Google Sheet returned HTTP ${sheetResp.status}. Ensure sharing is "Anyone with the link can view".`,
+        });
+        return;
+      }
+
+      if (/^\s*<!doctype\s+html/i.test(csvText) || /<html/i.test(csvText.slice(0, 300))) {
+        res.status(400).json({
+          error: 'Google Sheet is private (returned sign-in HTML). Set Share -> "Anyone with the link" -> Viewer.',
+        });
+        return;
+      }
+
+      res.json({ ok: true, csvText });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to fetch Google Sheet';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // 13. Gemini AI: Smart Column Mapper for Arbitrary CSV/TSV Sheets (preserves exact numeric prices)
+  app.post('/api/ai/map-csv', async (req, res) => {
+    try {
+      const { headers, sampleRows } = req.body || {};
+      if (!Array.isArray(headers) || headers.length === 0) {
+        res.status(400).json({ error: 'CSV headers array is required.' });
+        return;
+      }
+
+      const indexedHeaders = headers.map((h, i) => `[${i}] ${String(h || '')}`).join('\n');
+      const samplePreview = Array.isArray(sampleRows)
+        ? sampleRows.slice(0, 5).map((r) => JSON.stringify(r)).join('\n')
+        : '';
+
+      const ai = getAiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        system_instruction:
+          'You map 0-based column indexes of an arbitrary publisher SEO spreadsheet into SemitynJournal fields. Be strictly accurate about pricing columns: never map DA, DR, traffic, or TAT as prices. Use -1 when a single-value column does not exist, and [] when array columns (nicheCols, bannedCols) do not exist.',
+        input: `Headers:\n${indexedHeaders}\n\nSample Rows:\n${samplePreview}`,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              urlCol: { type: 'integer' },
+              gpCol: { type: 'integer' },
+              gpAltCol: { type: 'integer' },
+              liCol: { type: 'integer' },
+              currencyCol: { type: 'integer' },
+              nicheCols: { type: 'array', items: { type: 'integer' } },
+              bannedCols: { type: 'array', items: { type: 'integer' } },
+              languageCol: { type: 'integer' },
+              countryCol: { type: 'integer' },
+              daCol: { type: 'integer' },
+              drCol: { type: 'integer' },
+              trafficCol: { type: 'integer' },
+              tatCol: { type: 'integer' },
+              linkTypeCol: { type: 'integer' },
+              notesCol: { type: 'integer' },
+            },
+            required: [
+              'urlCol',
+              'gpCol',
+              'gpAltCol',
+              'liCol',
+              'currencyCol',
+              'nicheCols',
+              'bannedCols',
+              'languageCol',
+              'countryCol',
+              'daCol',
+              'drCol',
+              'trafficCol',
+              'tatCol',
+              'linkTypeCol',
+              'notesCol',
+            ],
+          },
+        },
+      });
+
+      const text = interaction.output_text?.trim() || '{}';
+      res.json(JSON.parse(text));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'AI CSV column mapping failed';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 14. Gemini AI: Research Missing Metadata for Imported Sites via Google Search (NEVER alters prices)
+  app.post('/api/ai/enrich-sites', async (req, res) => {
+    try {
+      const { sites } = req.body || {};
+      if (!Array.isArray(sites) || sites.length === 0) {
+        res.status(400).json({ error: 'sites array is required.' });
+        return;
+      }
+
+      const batch = sites.slice(0, 20).map((s: Record<string, unknown>) => ({
+        domain: normalizeDomain(String(s.domain || s.url || '')),
+        niche: s.niche || '',
+        language: s.language || '',
+        country: s.country || '',
+        linkType: s.linkType || '',
+        editorialNotes: s.editorialNotes || '',
+      }));
+
+      const schema = {
+        type: 'object',
+        properties: {
+          enriched: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                domain: { type: 'string' },
+                niche: { type: 'string' },
+                country: { type: 'string' },
+                language: { type: 'string' },
+                linkType: { type: 'string' },
+                editorialNotes: { type: 'string' },
+              },
+              required: ['domain', 'niche', 'country', 'language', 'linkType', 'editorialNotes'],
+            },
+          },
+        },
+        required: ['enriched'],
+      };
+
+      const ai = getAiClient();
+      let rawText = '';
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction:
+            'Research each publisher domain using Google Search and fill accurate SEO metadata: primary niche/topics (comma-separated, max 3), primary country 2-letter ISO code (e.g. US, GB, ES, DE, PK), primary language name (e.g. English, Spanish), standard linkType (Dofollow, Nofollow, or Sponsored), and concise 1-sentence editorial guest-post guidelines. Return ONLY valid JSON matching the schema.',
+          input: JSON.stringify(batch),
+          tools: [{ type: 'google_search' }],
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+        });
+        rawText = interaction.output_text?.trim() || '';
+      } catch {
+        const fallback = await ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction:
+            'Research or infer accurate SEO publisher metadata for each domain: primary niche/topics (max 3), 2-letter ISO country code, language name, linkType (Dofollow/Nofollow/Sponsored), and 1-sentence editorial guidelines. Keep prices completely untouched.',
+          input: JSON.stringify(batch),
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+        });
+        rawText = fallback.output_text?.trim() || '';
+      }
+
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { enriched: [] };
+      res.json(parsed);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'AI enrichment failed';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 15. Gemini AI Multimodal: Auto-Setup Any Platform from Screenshots + 1-by-1 Steps + Optional HTML
+  app.post('/api/ai/setup-platform', async (req, res) => {
+    try {
+      const { platformName, addSiteUrl, mySitesUrl, stepsText, htmlSnippet, screenshots } = req.body || {};
+      const imgList = Array.isArray(screenshots) ? screenshots.slice(0, 4) : [];
+      const hasText = typeof stepsText === 'string' && stepsText.trim().length > 3;
+      const hasHtml = typeof htmlSnippet === 'string' && htmlSnippet.trim().length > 10;
+
+      if (!hasText && !hasHtml && imgList.length === 0) {
+        res.status(400).json({
+          error: 'Upload at least 1 screenshot or write the 1-by-1 Add Site steps first.',
+        });
+        return;
+      }
+
+      const inputBlocks: Array<
+        | { type: 'image'; mime_type: string; data: string }
+        | { type: 'text'; text: string }
+      > = [];
+
+      for (const shot of imgList) {
+        if (shot && typeof shot.data === 'string' && shot.data.length > 20) {
+          const cleanB64 = shot.data.replace(/^data:[^;]+;base64,/, '');
+          const mimeType =
+            typeof shot.mimeType === 'string' && shot.mimeType.startsWith('image/')
+              ? shot.mimeType
+              : 'image/jpeg';
+          inputBlocks.push({
+            type: 'image',
+            mime_type: mimeType,
+            data: cleanB64,
+          });
+        }
+      }
+
+      inputBlocks.push({
+        type: 'text',
+        text: [
+          `Platform Name: ${platformName || 'Custom Platform'}`,
+          addSiteUrl ? `Add Site URL: ${addSiteUrl}` : '',
+          mySitesUrl ? `My Sites URL: ${mySitesUrl}` : '',
+          hasText ? `\nUser 1-by-1 Add Site Steps:\n${String(stepsText).slice(0, 6000)}` : '',
+          hasHtml ? `\nOptional Form HTML Snippet:\n${String(htmlSnippet).slice(0, 10000)}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+
+      const ai = getAiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        system_instruction:
+          'You configure an automated Chrome Extension form-filler for a link-building marketplace from screenshots and/or step-by-step instructions. Inspect the visible UI flow including: Site Type choices (Blog, SaaS, News, Magazine), searchable category/niche dropdowns, multi-step Next/Continue wizards, conditional toggles (like Dofollow -> Yes -> Price appears), and Save/Submit buttons. Return: (1) CSS selectors or keyword hints in `selectors`, (2) ordered `automationSteps` (max 15 steps) using `select_site_type` for Blog/SaaS type pickers, `select_niche` for category/niche dropdowns/search boxes, `click_toggle_or_radio`, `click_button` (e.g. "Next", "Save"), etc., where `labelOrSelector` is either a CSS selector OR the exact visible field label/button text, and (3) `recommendedMode`, `delaySeconds` (3-8), and a short `setupSummary`.',
+        input: inputBlocks,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              selectors: {
+                type: 'object',
+                properties: {
+                  urlInput: { type: 'string' },
+                  gpPriceInput: { type: 'string' },
+                  liPriceInput: { type: 'string' },
+                  nicheInput: { type: 'string' },
+                  languageInput: { type: 'string' },
+                  notesInput: { type: 'string' },
+                  submitButton: { type: 'string' },
+                  existingDomainRow: { type: 'string' },
+                },
+                required: [
+                  'urlInput',
+                  'gpPriceInput',
+                  'liPriceInput',
+                  'nicheInput',
+                  'languageInput',
+                  'notesInput',
+                  'submitButton',
+                  'existingDomainRow',
+                ],
+              },
+              automationSteps: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    action: {
+                      type: 'string',
+                      enum: [
+                        'fill_url',
+                        'fill_gp_price',
+                        'fill_li_price',
+                        'select_niche',
+                        'select_site_type',
+                        'select_language',
+                        'select_country',
+                        'select_link_type',
+                        'fill_notes',
+                        'click_toggle_or_radio',
+                        'click_button',
+                        'wait',
+                      ],
+                    },
+                    labelOrSelector: { type: 'string' },
+                    valueHint: { type: 'string' },
+                    waitMs: { type: 'integer' },
+                  },
+                  required: ['id', 'action', 'labelOrSelector'],
+                },
+              },
+              recommendedMode: {
+                type: 'string',
+                enum: ['extension', 'csv_extension', 'api'],
+              },
+              delaySeconds: { type: 'integer' },
+              setupSummary: { type: 'string' },
+            },
+            required: ['selectors', 'automationSteps', 'recommendedMode', 'delaySeconds', 'setupSummary'],
+          },
+        },
+      });
+
+      const text = interaction.output_text?.trim() || '{}';
+      res.json(JSON.parse(text));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'AI platform setup failed';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 16. Chrome Extension -> Gemini AI Closest Relevant Category / Dropdown Option Matcher
+  app.post('/api/extension/match-option', async (req, res) => {
+    try {
+      const token = req.headers['x-sync-token'] || req.body?.syncToken;
+      if (!isValidToken(token)) {
+        res.status(401).json({ error: 'Missing or invalid syncToken.' });
+        return;
+      }
+
+      const { fieldName, desiredValues, siteContext, availableOptions } = req.body || {};
+      if (!Array.isArray(availableOptions) || availableOptions.length === 0) {
+        res.status(400).json({ error: 'availableOptions array is required.' });
+        return;
+      }
+
+      const cleanOptions = availableOptions
+        .map((o) => String(o || '').trim())
+        .filter(Boolean)
+        .slice(0, 150);
+
+      const ai = getAiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        system_instruction:
+          'You match a publisher website attribute (such as niche/category, site type like Blog vs SaaS, language, or country) to the closest RELEVANT option(s) inside a marketplace dropdown list. Choose ONLY strings copied verbatim from `availableOptions`. If exact name is missing, pick the semantically closest valid option(s) (e.g. "SaaS" -> "Software" or "Technology", "Tech" -> "Computers & Internet" or "IT"). Avoid picking generic placeholders like "Select..." or unrelated banned niches.',
+        input: JSON.stringify({
+          fieldName: String(fieldName || 'category'),
+          desiredValues: Array.isArray(desiredValues) ? desiredValues.slice(0, 6) : [String(desiredValues || '')],
+          siteContext: siteContext || {},
+          availableOptions: cleanOptions,
+        }),
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              bestMatches: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              reason: { type: 'string' },
+            },
+            required: ['bestMatches', 'reason'],
+          },
+        },
+      });
+
+      const text = interaction.output_text?.trim() || '{"bestMatches":[],"reason":""}';
+      res.json(JSON.parse(text));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'AI option match failed';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 17. Collaborator.pro API v2 Quick Token Verification (Zero Gemini / Zero Firestore)
+  app.post('/api/platforms/collaborator/test', async (req, res) => {
+    try {
+      const { apiKey } = req.body || {};
+      if (typeof apiKey !== 'string' || apiKey.trim().length < 8) {
+        res.status(400).json({ ok: false, error: 'Collaborator.pro API key is required.' });
+        return;
+      }
+      const result = await testCollaboratorToken(apiKey);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Collaborator test failed';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  // 18. Multi-Platform Site Availability & Price Comparison Lookup (Zero Gemini / Zero Firestore)
+  app.post('/api/platforms/check-site', async (req, res) => {
+    try {
+      const { query, secrets } = req.body || {};
+      if (typeof query !== 'string' || query.trim().length < 2) {
+        res.status(400).json({ error: 'Enter at least one website domain or search term.' });
+        return;
+      }
+      const result = await runMultiPlatformCheck({
+        rawQuery: query,
+        secrets: (secrets && typeof secrets === 'object' ? secrets : {}) as Record<string, never>,
+      });
+      res.json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Multi-platform check failed';
+      res.status(502).json({ error: msg });
     }
   });
 

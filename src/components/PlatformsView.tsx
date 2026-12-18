@@ -70,9 +70,20 @@ export function PlatformsView({
   const [selectors, setSelectors] = useState<PlatformSelectors>(EMPTY_SELECTORS);
   const [saving, setSaving] = useState(false);
 
+  interface StepGuideDraft {
+    id: string;
+    instruction: string;
+    screenshot: { name: string; mimeType: string; data: string } | null;
+  }
+
+  const makeInitialStepGuides = (): StepGuideDraft[] => [
+    { id: 'sg_1', instruction: '', screenshot: null },
+    { id: 'sg_2', instruction: '', screenshot: null },
+  ];
+
   const [setupNotes, setSetupNotes] = useState('');
+  const [stepGuides, setStepGuides] = useState<StepGuideDraft[]>(makeInitialStepGuides);
   const [automationSteps, setAutomationSteps] = useState<AutomationStep[]>([]);
-  const [screenshots, setScreenshots] = useState<Array<{ name: string; mimeType: string; data: string }>>([]);
   const [aiSetupSummary, setAiSetupSummary] = useState('');
   const [htmlSnippet, setHtmlSnippet] = useState('');
   const [mappingAi, setMappingAi] = useState(false);
@@ -94,8 +105,8 @@ export function PlatformsView({
     setDelaySeconds(4);
     setSelectors(EMPTY_SELECTORS);
     setSetupNotes('');
+    setStepGuides(makeInitialStepGuides());
     setAutomationSteps([]);
-    setScreenshots([]);
     setAiSetupSummary('');
     setHtmlSnippet('');
     setModalOpen(true);
@@ -115,9 +126,24 @@ export function PlatformsView({
     setAutoSaveEnabled(p.autoSaveEnabled);
     setDelaySeconds(p.delaySeconds);
     setSelectors(p.selectors || EMPTY_SELECTORS);
-    setSetupNotes(p.setupNotes || '');
+    const savedNotes = p.setupNotes || '';
+    setSetupNotes(savedNotes);
+    const parsedLines = savedNotes
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^Step\s*\d+\s*[:.-]\s*/i, '').trim())
+      .filter(Boolean);
+    if (parsedLines.length > 0) {
+      setStepGuides(
+        parsedLines.slice(0, 10).map((instr, idx) => ({
+          id: `sg_${idx + 1}`,
+          instruction: instr,
+          screenshot: null,
+        }))
+      );
+    } else {
+      setStepGuides(makeInitialStepGuides());
+    }
     setAutomationSteps(Array.isArray(p.automationSteps) ? p.automationSteps : []);
-    setScreenshots([]);
     setAiSetupSummary('');
     setHtmlSnippet('');
     setModalOpen(true);
@@ -157,16 +183,32 @@ export function PlatformsView({
     });
   }
 
-  async function handleScreenshotUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files || []).slice(0, Math.max(0, 4 - screenshots.length));
-    if (files.length === 0) return;
+  async function handleStepScreenshotUpload(
+    guideIndex: number,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) {
+    const file = e.target.files?.[0];
+    if (!file) return;
     try {
-      const compressed = await Promise.all(files.map(compressScreenshotToBase64));
-      setScreenshots((prev) => [...prev, ...compressed].slice(0, 4));
+      const compressed = await compressScreenshotToBase64(file);
+      setStepGuides((prev) =>
+        prev.map((g, idx) => (idx === guideIndex ? { ...g, screenshot: compressed } : g))
+      );
     } catch (err) {
       setSyncMessage(err instanceof Error ? err.message : 'Screenshot processing error');
     }
     e.target.value = '';
+  }
+
+  function buildCombinedSetupNotes(): string {
+    const stepSummary = stepGuides
+      .map((g, idx) =>
+        g.instruction.trim() ? `Step ${idx + 1}: ${g.instruction.trim()}` : ''
+      )
+      .filter(Boolean)
+      .join('\n');
+    const combined = stepSummary || setupNotes.trim();
+    return combined.slice(0, 1000);
   }
 
   async function handleSave(e: React.FormEvent) {
@@ -187,7 +229,7 @@ export function PlatformsView({
           autoSaveEnabled,
           delaySeconds,
           selectors,
-          setupNotes,
+          setupNotes: buildCombinedSetupNotes(),
           automationSteps,
         },
         editingId
@@ -222,13 +264,18 @@ export function PlatformsView({
     );
   }
 
+  const hasAnyStepGuideInput = stepGuides.some(
+    (g) => g.instruction.trim().length > 0 || Boolean(g.screenshot)
+  );
+
   async function handleAiAutoSetupPlatform() {
-    if (screenshots.length === 0 && setupNotes.trim().length < 4 && htmlSnippet.trim().length < 10) {
+    if (!hasAnyStepGuideInput && setupNotes.trim().length < 4 && htmlSnippet.trim().length < 10) {
       return;
     }
     setMappingAi(true);
     setAiSetupSummary('');
     try {
+      const combinedNotes = buildCombinedSetupNotes();
       const resp = await fetch('/api/ai/setup-platform', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -236,9 +283,17 @@ export function PlatformsView({
           platformName: name || 'Custom Platform',
           addSiteUrl,
           mySitesUrl,
-          stepsText: setupNotes,
+          stepsText: combinedNotes,
           htmlSnippet,
-          screenshots: screenshots.map((s) => ({ mimeType: s.mimeType, data: s.data })),
+          stepGuides: stepGuides
+            .filter((g) => g.instruction.trim() || g.screenshot)
+            .map((g, idx) => ({
+              stepNumber: idx + 1,
+              instruction: g.instruction.trim(),
+              screenshot: g.screenshot
+                ? { mimeType: g.screenshot.mimeType, data: g.screenshot.data }
+                : undefined,
+            })),
         }),
       });
       const data = await resp.json();
@@ -638,15 +693,15 @@ export function PlatformsView({
                 </label>
               </div>
 
-              {/* AI Screenshot + 1-by-1 Steps Auto-Setup */}
+              {/* AI Step-by-Step Screenshot + Instruction Auto-Setup */}
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-semibold text-slate-800">
-                      AI Auto-Setup (Screenshots + 1-by-1 Steps)
+                      AI Step-by-Step Visual Setup (Step 1, Step 2, Step 3...)
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      Upload 1–4 screenshots of the Add Site form or type the 1-by-1 steps—AI configures selectors and multi-step clicks automatically.
+                      Har step ka screenshot upload karein aur saamne likhein ke us step mein kya karna hai—AI poora extension flow bana dega.
                     </p>
                   </div>
                   <button
@@ -654,60 +709,118 @@ export function PlatformsView({
                     onClick={handleAiAutoSetupPlatform}
                     disabled={
                       mappingAi ||
-                      (screenshots.length === 0 &&
+                      (!hasAnyStepGuideInput &&
                         setupNotes.trim().length < 4 &&
                         htmlSnippet.trim().length < 10)
                     }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-40 whitespace-nowrap"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    {mappingAi ? 'Analyzing Flow...' : 'Auto-Setup Platform with AI'}
+                    {mappingAi ? 'Analyzing Steps...' : 'Analyze Steps with AI'}
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md cursor-pointer hover:bg-slate-100">
-                    <ImagePlus className="w-3.5 h-3.5" />
-                    Add Screenshots ({screenshots.length}/4)
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      multiple
-                      disabled={screenshots.length >= 4}
-                      onChange={handleScreenshotUpload}
-                      className="hidden"
-                    />
-                  </label>
-                  {screenshots.map((shot, idx) => (
+                <div className="space-y-2.5">
+                  {stepGuides.map((guide, gIdx) => (
                     <div
-                      key={`${shot.name}-${idx}`}
-                      className="inline-flex items-center gap-1.5 px-2 py-1 bg-white border border-slate-200 rounded text-[11px] text-slate-700"
+                      key={guide.id}
+                      className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-2"
                     >
-                      <span className="truncate max-w-[110px]">{shot.name}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setScreenshots((prev) => prev.filter((_, sIdx) => sIdx !== idx))
-                        }
-                        className="text-slate-400 hover:text-red-600"
-                        aria-label={`Remove ${shot.name}`}
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Step {gIdx + 1}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <label className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded cursor-pointer hover:bg-slate-100">
+                            <ImagePlus className="w-3 h-3" />
+                            {guide.screenshot ? 'Replace Screenshot' : `Step ${gIdx + 1} Screenshot`}
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              onChange={(e) => handleStepScreenshotUpload(gIdx, e)}
+                              className="hidden"
+                            />
+                          </label>
+                          {stepGuides.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setStepGuides((prev) => prev.filter((_, idx) => idx !== gIdx))
+                              }
+                              className="text-slate-400 hover:text-red-600"
+                              aria-label={`Remove Step ${gIdx + 1}`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2.5 items-start">
+                        {guide.screenshot && (
+                          <div className="relative shrink-0 border border-slate-200 rounded overflow-hidden bg-slate-50">
+                            <img
+                              src={`data:${guide.screenshot.mimeType};base64,${guide.screenshot.data}`}
+                              alt={`Step ${gIdx + 1}`}
+                              className="w-28 h-20 object-cover"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setStepGuides((prev) =>
+                                  prev.map((item, idx) =>
+                                    idx === gIdx ? { ...item, screenshot: null } : item
+                                  )
+                                )
+                              }
+                              className="absolute top-1 right-1 p-0.5 bg-slate-900/75 text-white rounded"
+                              aria-label={`Remove Step ${gIdx + 1} image`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                        <textarea
+                          rows={2}
+                          value={guide.instruction}
+                          onChange={(e) =>
+                            setStepGuides((prev) =>
+                              prev.map((item, idx) =>
+                                idx === gIdx ? { ...item, instruction: e.target.value } : item
+                              )
+                            )
+                          }
+                          placeholder={
+                            gIdx === 0
+                              ? 'Step 1 instruction: e.g. Enter website URL, pick Blog or SaaS type, click Next'
+                              : `Step ${gIdx + 1} instruction: e.g. Search & select closest Category, click Dofollow -> Yes, fill GP Price & click Save`
+                          }
+                          className="flex-1 w-full p-2 bg-white border border-slate-200 rounded text-xs focus:outline-none focus:border-blue-600"
+                        />
+                      </div>
                     </div>
                   ))}
-                </div>
 
-                <label className="block text-xs font-medium text-slate-700">
-                  1-by-1 Add Site Steps on This Platform
-                  <textarea
-                    rows={3}
-                    value={setupNotes}
-                    onChange={(e) => setSetupNotes(e.target.value)}
-                    placeholder={'Example (Linkio / WhitePress / Linkwatcher):\n1. Enter Root URL\n2. Select Site Type (Blog or SaaS)\n3. Search & pick closest relevant Category / Niche\n4. Click Dofollow -> Yes (Price box appears) & enter GP/LI Price\n5. Click Next / Save'}
-                    className="mt-1 w-full p-2 bg-white border border-slate-200 rounded text-xs"
-                  />
-                </label>
+                  {stepGuides.length < 10 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStepGuides((prev) => [
+                          ...prev,
+                          {
+                            id: `sg_${Date.now()}_${prev.length + 1}`,
+                            instruction: '',
+                            screenshot: null,
+                          },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 rounded-md hover:bg-blue-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Next Step (Step {stepGuides.length + 1})
+                    </button>
+                  )}
+                </div>
 
                 <details className="text-xs">
                   <summary className="cursor-pointer text-slate-500 hover:text-slate-800">

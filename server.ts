@@ -1241,17 +1241,24 @@ async function createApp() {
     }
   });
 
-  // 15. Gemini AI Multimodal: Auto-Setup Any Platform from Screenshots + 1-by-1 Steps + Optional HTML
+  // 15. Gemini AI Multimodal: Auto-Setup Any Platform from Ordered Step Screenshots + Instructions + Optional HTML
   app.post('/api/ai/setup-platform', async (req, res) => {
     try {
-      const { platformName, addSiteUrl, mySitesUrl, stepsText, htmlSnippet, screenshots } = req.body || {};
-      const imgList = Array.isArray(screenshots) ? screenshots.slice(0, 4) : [];
+      const { platformName, addSiteUrl, mySitesUrl, stepsText, htmlSnippet, screenshots, stepGuides } =
+        req.body || {};
+      const imgList = Array.isArray(screenshots) ? screenshots.slice(0, 6) : [];
+      const guides = Array.isArray(stepGuides) ? stepGuides.slice(0, 10) : [];
       const hasText = typeof stepsText === 'string' && stepsText.trim().length > 3;
       const hasHtml = typeof htmlSnippet === 'string' && htmlSnippet.trim().length > 10;
+      const hasGuides = guides.some(
+        (g: { instruction?: string; screenshot?: { data?: string } }) =>
+          (g?.instruction && g.instruction.trim().length > 0) ||
+          (g?.screenshot?.data && g.screenshot.data.length > 20)
+      );
 
-      if (!hasText && !hasHtml && imgList.length === 0) {
+      if (!hasText && !hasHtml && imgList.length === 0 && !hasGuides) {
         res.status(400).json({
-          error: 'Upload at least 1 screenshot or write the 1-by-1 Add Site steps first.',
+          error: 'Add at least 1 step screenshot or write the 1-by-1 Add Site steps first.',
         });
         return;
       }
@@ -1261,33 +1268,61 @@ async function createApp() {
         | { type: 'text'; text: string }
       > = [];
 
-      for (const shot of imgList) {
-        if (shot && typeof shot.data === 'string' && shot.data.length > 20) {
-          const cleanB64 = shot.data.replace(/^data:[^;]+;base64,/, '');
-          const mimeType =
-            typeof shot.mimeType === 'string' && shot.mimeType.startsWith('image/')
-              ? shot.mimeType
-              : 'image/jpeg';
-          inputBlocks.push({
-            type: 'image',
-            mime_type: mimeType,
-            data: cleanB64,
-          });
-        }
-      }
-
       inputBlocks.push({
         type: 'text',
         text: [
           `Platform Name: ${platformName || 'Custom Platform'}`,
           addSiteUrl ? `Add Site URL: ${addSiteUrl}` : '',
           mySitesUrl ? `My Sites URL: ${mySitesUrl}` : '',
-          hasText ? `\nUser 1-by-1 Add Site Steps:\n${String(stepsText).slice(0, 6000)}` : '',
+          hasText ? `\nOverall Add Site Notes:\n${String(stepsText).slice(0, 6000)}` : '',
           hasHtml ? `\nOptional Form HTML Snippet:\n${String(htmlSnippet).slice(0, 10000)}` : '',
         ]
           .filter(Boolean)
           .join('\n'),
       });
+
+      if (hasGuides) {
+        guides.forEach(
+          (
+            g: { stepNumber?: number; instruction?: string; screenshot?: { mimeType?: string; data?: string } },
+            idx: number
+          ) => {
+            const num = g?.stepNumber || idx + 1;
+            const instr = typeof g?.instruction === 'string' ? g.instruction.trim() : '';
+            inputBlocks.push({
+              type: 'text',
+              text: `\n=== STEP ${num} ===\nUser Instruction for Step ${num}: ${instr || '(Follow visual screenshot below)'}`,
+            });
+            if (g?.screenshot?.data && g.screenshot.data.length > 20) {
+              const cleanB64 = g.screenshot.data.replace(/^data:[^;]+;base64,/, '');
+              const mimeType =
+                typeof g.screenshot.mimeType === 'string' && g.screenshot.mimeType.startsWith('image/')
+                  ? g.screenshot.mimeType
+                  : 'image/jpeg';
+              inputBlocks.push({
+                type: 'image',
+                mime_type: mimeType,
+                data: cleanB64,
+              });
+            }
+          }
+        );
+      } else {
+        for (const shot of imgList) {
+          if (shot && typeof shot.data === 'string' && shot.data.length > 20) {
+            const cleanB64 = shot.data.replace(/^data:[^;]+;base64,/, '');
+            const mimeType =
+              typeof shot.mimeType === 'string' && shot.mimeType.startsWith('image/')
+                ? shot.mimeType
+                : 'image/jpeg';
+            inputBlocks.push({
+              type: 'image',
+              mime_type: mimeType,
+              data: cleanB64,
+            });
+          }
+        }
+      }
 
       const ai = getAiClient();
       const interaction = await ai.interactions.create({
@@ -1451,13 +1486,45 @@ async function createApp() {
   // 18. Multi-Platform Site Availability & Price Comparison Lookup (Zero Gemini / Zero Firestore)
   app.post('/api/platforms/check-site', async (req, res) => {
     try {
-      const { query, secrets } = req.body || {};
-      if (typeof query !== 'string' || query.trim().length < 2) {
-        res.status(400).json({ error: 'Enter at least one website domain or search term.' });
+      const {
+        query,
+        category,
+        country,
+        minDr,
+        maxPrice,
+        minTraffic,
+        trafficSource,
+        selectedPlatforms,
+        secrets,
+      } = req.body || {};
+      const hasQuery = typeof query === 'string' && query.trim().length >= 2;
+      const hasCategory = typeof category === 'string' && category.trim().length >= 2;
+      const hasCountry = typeof country === 'string' && country.trim().length >= 2;
+      const hasNumeric =
+        Number(minDr) > 0 || Number(maxPrice) > 0 || Number(minTraffic) > 0;
+
+      if (!hasQuery && !hasCategory && !hasCountry && !hasNumeric) {
+        res.status(400).json({
+          error: 'Enter at least a domain, category, country, DR, max price, or min traffic filter.',
+        });
         return;
       }
+      const validSource =
+        trafficSource === 'similarweb' || trafficSource === 'ahrefs' ? trafficSource : 'any';
+
       const result = await runMultiPlatformCheck({
-        rawQuery: query,
+        filters: {
+          rawQuery: typeof query === 'string' ? query : '',
+          category: typeof category === 'string' ? category : '',
+          country: typeof country === 'string' ? country : '',
+          minDr: Number(minDr) || undefined,
+          maxPrice: Number(maxPrice) || undefined,
+          minTraffic: Number(minTraffic) || undefined,
+          trafficSource: validSource,
+          selectedPlatforms: Array.isArray(selectedPlatforms)
+            ? selectedPlatforms.map(String)
+            : undefined,
+        },
         secrets: (secrets && typeof secrets === 'object' ? secrets : {}) as Record<string, never>,
       });
       res.json(result);

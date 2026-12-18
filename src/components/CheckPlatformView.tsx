@@ -1,5 +1,6 @@
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   KeyRound,
   Plus,
@@ -44,6 +45,14 @@ export function CheckPlatformView({
 }: CheckPlatformViewProps) {
   const [batchMode, setBatchMode] = useState(false);
   const [queryInput, setQueryInput] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [countryFilter, setCountryFilter] = useState('');
+  const [minDrFilter, setMinDrFilter] = useState('');
+  const [maxPriceFilter, setMaxPriceFilter] = useState('');
+  const [minTrafficFilter, setMinTrafficFilter] = useState('');
+  const [trafficSource, setTrafficSource] = useState<'any' | 'similarweb' | 'ahrefs'>('any');
+  const [searchScope, setSearchScope] = useState<'all' | 'selected'>('all');
+  const [selectedPlatformIds, setSelectedPlatformIds] = useState<string[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
 
@@ -100,17 +109,28 @@ export function CheckPlatformView({
     setCustomApis(secrets.customLookupApis || []);
   }, [secrets]);
 
-  const activePlatformNames = useMemo(() => {
-    const list: string[] = [];
-    if (collabKey.trim()) list.push('Collaborator.pro');
-    if (linkioKey.trim()) list.push('Linkio MCP');
-    if (growwerKey.trim()) list.push('Growwer');
-    if (linkwatcherKey.trim()) list.push('Linkwatcher');
+  const activePlatforms = useMemo(() => {
+    const list: Array<{ id: string; name: string }> = [];
+    if (collabKey.trim()) list.push({ id: 'collaborator', name: 'Collaborator.pro' });
+    if (linkioKey.trim()) list.push({ id: 'linkio', name: 'Linkio MCP' });
+    if (growwerKey.trim()) list.push({ id: 'growwer', name: 'Growwer' });
+    if (linkwatcherKey.trim()) list.push({ id: 'linkwatcher', name: 'Linkwatcher' });
     for (const c of customApis) {
-      if (c.enabled && c.endpointUrl.trim()) list.push(c.name);
+      if (c.enabled && c.endpointUrl.trim()) list.push({ id: c.id, name: c.name });
     }
     return list;
   }, [collabKey, linkioKey, growwerKey, linkwatcherKey, customApis]);
+
+  const activePlatformNames = useMemo(
+    () => activePlatforms.map((p) => p.name),
+    [activePlatforms]
+  );
+
+  function togglePlatformSelection(id: string) {
+    setSelectedPlatformIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
 
   const existingSiteByDomain = useMemo(() => {
     const map = new Map<string, PublisherSite>();
@@ -181,12 +201,25 @@ export function CheckPlatformView({
     }
   }
 
+  const canRunSearch = Boolean(
+    queryInput.trim() ||
+      categoryFilter.trim() ||
+      countryFilter.trim() ||
+      Number(minDrFilter) > 0 ||
+      Number(maxPriceFilter) > 0 ||
+      Number(minTrafficFilter) > 0
+  );
+
   async function handleSearch(e: React.FormEvent) {
     e.preventDefault();
-    if (!queryInput.trim()) return;
+    if (!canRunSearch) return;
     if (activePlatformNames.length === 0) {
       setConfigOpen(true);
       setSearchError('Add at least one platform Read API or MCP key below first.');
+      return;
+    }
+    if (searchScope === 'selected' && selectedPlatformIds.length === 0) {
+      setSearchError('Select at least one platform or switch scope to "All Platforms".');
       return;
     }
 
@@ -199,6 +232,13 @@ export function CheckPlatformView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: queryInput.trim(),
+          category: categoryFilter.trim(),
+          country: countryFilter.trim(),
+          minDr: Number(minDrFilter) || undefined,
+          maxPrice: Number(maxPriceFilter) || undefined,
+          minTraffic: Number(minTrafficFilter) || undefined,
+          trafficSource,
+          selectedPlatforms: searchScope === 'selected' ? selectedPlatformIds : undefined,
           secrets: {
             collaboratorApiKey: collabKey.trim(),
             linkioApiKey: linkioKey.trim(),
@@ -222,11 +262,11 @@ export function CheckPlatformView({
       setDiagnostics(nextDiagnostics);
       setHasSearched(true);
 
-      // Automatically open multi-platform price comparison popup when matched on >= 2 platforms (or exact match on >= 2)
+      // Automatically open multi-platform price comparison popup when matched on >= 2 platforms
       const multiMatch = nextComparisons.find((c) => c.offers.length >= 2);
       if (multiMatch) {
         setSelectedComparison(multiMatch);
-      } else if (!batchMode && nextComparisons.length === 1) {
+      } else if (!batchMode && queryInput.trim() && nextComparisons.length === 1) {
         setSelectedComparison(nextComparisons[0]);
       }
     } catch (err) {
@@ -234,6 +274,66 @@ export function CheckPlatformView({
     } finally {
       setSearching(false);
     }
+  }
+
+  function handleExportResultsCsv() {
+    if (comparisons.length === 0) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'Domain',
+      'Platform',
+      'Guest Post Price',
+      'Link Insertion Price',
+      'Writing Fee',
+      'Currency',
+      'DR',
+      'DA',
+      'Traffic (Picked)',
+      'Similarweb Traffic',
+      'Ahrefs Traffic',
+      'Category / Niche',
+      'Country',
+      'Language',
+      'Link Type',
+      'TAT Days',
+      'Listing URL',
+    ];
+    const rows: string[] = [];
+    for (const comp of comparisons) {
+      for (const offer of comp.offers) {
+        rows.push(
+          [
+            comp.domain,
+            offer.platformName,
+            offer.guestPostPrice || '',
+            offer.linkInsertionPrice || '',
+            offer.writingPrice || '',
+            offer.currency,
+            offer.dr || '',
+            offer.da || '',
+            offer.traffic || '',
+            offer.similarwebTraffic || '',
+            offer.ahrefsTraffic || '',
+            offer.niche || '',
+            offer.country || '',
+            offer.language || '',
+            offer.linkType || '',
+            offer.turnaroundDays || '',
+            offer.listingUrl || '',
+          ]
+            .map(esc)
+            .join(',')
+        );
+      }
+    }
+    const csv = [headers.join(','), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'platform-availability-export.csv';
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   async function handleSaveOfferToInventory(comp: DomainPlatformComparison, offer: PlatformOfferMatch) {
@@ -328,8 +428,135 @@ export function CheckPlatformView({
           </div>
         </div>
 
-        {/* Search Form */}
-        <form onSubmit={handleSearch} className="space-y-3">
+        {/* Search & Filter Form */}
+        <form onSubmit={handleSearch} className="space-y-4">
+          {/* Platform Scope Selector: All Platforms vs Select Specific Platforms */}
+          {activePlatforms.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-slate-700">Search Scope:</span>
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setSearchScope('all')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                      searchScope === 'all'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All Connected ({activePlatforms.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSearchScope('selected')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                      searchScope === 'selected'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Select Platforms
+                  </button>
+                </div>
+              </div>
+
+              {searchScope === 'selected' && (
+                <div className="flex flex-wrap items-center gap-3">
+                  {activePlatforms.map((p) => {
+                    const checked = selectedPlatformIds.includes(p.id);
+                    return (
+                      <label
+                        key={p.id}
+                        className="inline-flex items-center gap-1.5 cursor-pointer text-xs text-slate-700"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => togglePlatformSelection(p.id)}
+                          className="rounded border-slate-300 text-slate-900"
+                        />
+                        <span>{p.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Category, Country, DR, Traffic & Max Price Filters */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+            <label className="block text-xs font-medium text-slate-700">
+              Category / Niche (Optional)
+              <input
+                type="text"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                placeholder="e.g. Technology, Business"
+                className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600"
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-700">
+              Country (Optional)
+              <input
+                type="text"
+                value={countryFilter}
+                onChange={(e) => setCountryFilter(e.target.value)}
+                placeholder="e.g. United States, UK"
+                className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600"
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-700">
+              Min DR (Optional)
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={minDrFilter}
+                onChange={(e) => setMinDrFilter(e.target.value)}
+                placeholder="e.g. 30"
+                className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono tabular-nums text-slate-900 focus:outline-none focus:border-blue-600"
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-700">
+              Min Traffic / mo (Optional)
+              <input
+                type="number"
+                min={0}
+                value={minTrafficFilter}
+                onChange={(e) => setMinTrafficFilter(e.target.value)}
+                placeholder="e.g. 5000"
+                className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono tabular-nums text-slate-900 focus:outline-none focus:border-blue-600"
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-700">
+              Traffic Metric
+              <select
+                value={trafficSource}
+                onChange={(e) =>
+                  setTrafficSource(e.target.value as 'any' | 'similarweb' | 'ahrefs')
+                }
+                className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-blue-600"
+              >
+                <option value="any">Any (Similarweb or Ahrefs)</option>
+                <option value="similarweb">Similarweb Only</option>
+                <option value="ahrefs">Ahrefs Organic Only</option>
+              </select>
+            </label>
+            <label className="block text-xs font-medium text-slate-700">
+              Max GP Price (Optional)
+              <input
+                type="number"
+                min={0}
+                value={maxPriceFilter}
+                onChange={(e) => setMaxPriceFilter(e.target.value)}
+                placeholder="e.g. 150"
+                className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono tabular-nums text-slate-900 focus:outline-none focus:border-blue-600"
+              />
+            </label>
+          </div>
+
           {!batchMode ? (
             <div className="flex flex-wrap items-center gap-3">
               <div className="relative flex-1 min-w-[260px]">
@@ -338,16 +565,16 @@ export function CheckPlatformView({
                   type="text"
                   value={queryInput}
                   onChange={(e) => setQueryInput(e.target.value)}
-                  placeholder="Enter domain or keyword (e.g. forbesposts.com, techcrunch.com)"
+                  placeholder="Domain or keyword (leave blank to search by Category / Country)"
                   className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-lg text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
                 />
               </div>
               <button
                 type="submit"
-                disabled={searching || !queryInput.trim()}
+                disabled={searching || !canRunSearch}
                 className="px-5 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
               >
-                {searching ? 'Checking Platforms...' : 'Check Platforms'}
+                {searching ? 'Searching Platforms...' : 'Search Platforms'}
               </button>
             </div>
           ) : (
@@ -361,11 +588,11 @@ export function CheckPlatformView({
               />
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs text-slate-500">
-                  Checks up to 15 domains across all connected platforms in parallel.
+                  Checks up to 15 domains across selected platforms in parallel.
                 </span>
                 <button
                   type="submit"
-                  disabled={searching || !queryInput.trim()}
+                  disabled={searching || !canRunSearch}
                   className="px-5 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
                 >
                   {searching ? 'Checking Batch...' : 'Check All Domains'}
@@ -658,6 +885,20 @@ export function CheckPlatformView({
           </div>
         ) : (
           <div className="overflow-x-auto">
+            <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs font-medium text-slate-700">
+                Found <strong className="font-mono tabular-nums">{comparisons.length}</strong>{' '}
+                website(s) matching your query &amp; filters
+              </span>
+              <button
+                type="button"
+                onClick={handleExportResultsCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export CSV ({comparisons.length})
+              </button>
+            </div>
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
@@ -703,7 +944,14 @@ export function CheckPlatformView({
                         {comp.dr} / {comp.da}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-700">
-                        {comp.traffic > 0 ? comp.traffic.toLocaleString() : '—'}
+                        <div>{comp.traffic > 0 ? comp.traffic.toLocaleString() : '—'}</div>
+                        {(comp.similarwebTraffic || comp.ahrefsTraffic) && (
+                          <div className="text-[11px] text-slate-400">
+                            {comp.similarwebTraffic ? `SW ${comp.similarwebTraffic.toLocaleString()}` : ''}
+                            {comp.similarwebTraffic && comp.ahrefsTraffic ? ' · ' : ''}
+                            {comp.ahrefsTraffic ? `AH ${comp.ahrefsTraffic.toLocaleString()}` : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <button

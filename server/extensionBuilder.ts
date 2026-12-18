@@ -14,9 +14,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.4.0',
+    version: '2.5.0',
     description:
-      'Multi-platform 1-by-1 publisher auto-uploader with searchable dropdowns, AI category matching, and background step runner.',
+      'Multi-platform 1-by-1 publisher auto-uploader with multi-page wizard resume, searchable dropdowns, AI category matching, and background step runner.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
@@ -309,6 +309,7 @@ body {
 
 let stopRequested = false;
 let isLoopRunning = false;
+const wizardCheckpoints = new Map();
 
 function normalizeDomain(url) {
   return String(url || '')
@@ -545,16 +546,45 @@ async function processNextForPlatform(platformId, tabId, autoSave) {
   await ensureAddSiteFormReady(tabId, slice.platform);
 
   const cfg = await getConfig();
+  const steps = Array.isArray(slice.platform?.automationSteps) ? slice.platform.automationSteps : [];
+  let startStepIndex = 0;
+  let result = null;
+  let hopCount = 0;
+
   try {
-    const result = await sendMessageToTabSafe(tabId, {
-      type: 'FILL_SITE',
-      platformId,
-      platformSlug: slice.platform?.slug || '',
-      site: next,
-      selectors: slice.platform?.selectors || {},
-      automationSteps: Array.isArray(slice.platform?.automationSteps) ? slice.platform.automationSteps : [],
-      autoSave
-    });
+    wizardCheckpoints.delete(tabId);
+    while (hopCount < 6) {
+      hopCount += 1;
+      try {
+        result = await sendMessageToTabSafe(tabId, {
+          type: 'FILL_SITE',
+          platformId,
+          platformSlug: slice.platform?.slug || '',
+          site: next,
+          selectors: slice.platform?.selectors || {},
+          automationSteps: steps,
+          startStepIndex,
+          autoSave
+        });
+        wizardCheckpoints.delete(tabId);
+        break;
+      } catch (hopErr) {
+        const cp = wizardCheckpoints.get(tabId);
+        const hopMsg = String(hopErr?.message || '');
+        const likelyNavigation = /port closed|receiving end|back\/forward|navigat|frame/i.test(hopMsg);
+        if (cp && cp.itemId === next.id && cp.nextStepIndex > startStepIndex && cp.nextStepIndex < steps.length && likelyNavigation) {
+          startStepIndex = cp.nextStepIndex;
+          wizardCheckpoints.delete(tabId);
+          await setAutoRunState({
+            currentDomain: dom,
+            statusText: 'Continuing ' + dom + ' on Step ' + (startStepIndex + 1) + '...'
+          });
+          await waitForTabComplete(tabId, 12000);
+          continue;
+        }
+        throw hopErr;
+      }
+    }
 
     if (!result || !result.ok) {
       if (result?.needsManualReview) {
@@ -591,6 +621,7 @@ async function processNextForPlatform(platformId, tabId, autoSave) {
     });
     return { continueLoop: true };
   } catch (err) {
+    wizardCheckpoints.delete(tabId);
     const errMsg = err?.message || 'Tab execution error';
     await updateItemStatusInStorage(platformId, next.id, next.domain, 'failed', errMsg);
     await setAutoRunState({ currentDomain: dom, statusText: 'Error ' + dom + ': ' + errMsg });
@@ -640,8 +671,27 @@ async function runAutoLoop(platformId, tabId, delaySeconds, autoSave) {
   }
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
+
+  if (msg.type === 'SJ_STEP_CHECKPOINT') {
+    const tId = sender?.tab?.id;
+    if (tId) {
+      wizardCheckpoints.set(tId, {
+        itemId: msg.itemId || '',
+        nextStepIndex: Number(msg.nextStepIndex) || 0,
+      });
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (msg.type === 'SJ_CLEAR_CHECKPOINT') {
+    const tId = sender?.tab?.id;
+    if (tId) wizardCheckpoints.delete(tId);
+    sendResponse({ ok: true });
+    return true;
+  }
 
   if (msg.type === 'BRIDGE_PUSH_QUEUE') {
     saveIncomingPayload(msg.payload).then(ok => sendResponse({ ok }));
@@ -1699,9 +1749,19 @@ loadLocalState();
     }
   }
 
-  async function executeConfiguredSteps(steps, site, sel, autoSave, platformId) {
+  async function waitForField(customSelector, keywords, allowedTags, timeoutMs = 2400) {
+    const deadline = Date.now() + timeoutMs;
+    let found = findField(customSelector, keywords, allowedTags);
+    while (!found && Date.now() < deadline) {
+      await waitMs(200);
+      found = findField(customSelector, keywords, allowedTags);
+    }
+    return found;
+  }
+
+  async function executeConfiguredSteps(steps, site, sel, autoSave, platformId, startStepIndex = 0) {
     let clickedSubmitInSteps = false;
-    for (let i = 0; i < steps.length; i++) {
+    for (let i = Math.max(0, startStepIndex); i < steps.length; i++) {
       const step = steps[i] || {};
       const action = step.action;
       const target = step.labelOrSelector || '';
@@ -1712,18 +1772,18 @@ loadLocalState();
         continue;
       }
       if (action === 'fill_url') {
-        const el = findField(target || sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input');
+        const el = await waitForField(target || sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input');
         if (el) setNativeValue(el, site.url || ('https://' + site.domain));
       } else if (action === 'fill_gp_price') {
-        const el = findField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input');
+        const el = await waitForField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input');
         if (el && Number(site.guestPostPrice) > 0) setNativeValue(el, site.guestPostPrice);
       } else if (action === 'fill_li_price') {
-        const el = findField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
+        const el = await waitForField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
         if (el && Number(site.linkInsertionPrice) > 0) setNativeValue(el, site.linkInsertionPrice);
       } else if (action === 'select_site_type') {
         await selectSiteTypeOnPage(site, target || hint, platformId);
       } else if (action === 'select_niche') {
-        const el = findField(
+        const el = await waitForField(
           target || sel.nicheInput,
           ['niche', 'category', 'topic', 'categor', 'typology'],
           'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
@@ -1732,24 +1792,24 @@ loadLocalState();
           await selectCustomOrSearchableDropdown(el, 'category', [site.niche || '', hint, 'general'], site, platformId, true);
         }
       } else if (action === 'select_language') {
-        const el = findField(target || sel.languageInput, ['language', 'lang', 'idioma'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
+        const el = await waitForField(target || sel.languageInput, ['language', 'lang', 'idioma'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
         if (el) {
           await selectCustomOrSearchableDropdown(el, 'language', [site.language || 'English', hint, 'english'], site, platformId, true);
         }
       } else if (action === 'select_country') {
-        const el = findField(target, ['country', 'pais', 'geo', 'region'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
+        const el = await waitForField(target, ['country', 'pais', 'geo', 'region'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
         if (el) {
           await selectCustomOrSearchableDropdown(el, 'country', [site.country || 'United States', hint, 'global'], site, platformId, true);
         }
       } else if (action === 'select_link_type') {
-        const el = findField(target, ['dofollow', 'link type', 'follow'], 'select, [role="combobox"], input');
+        const el = await waitForField(target, ['dofollow', 'link type', 'follow'], 'select, [role="combobox"], input');
         if (el && (el.tagName.toLowerCase() === 'select' || el.getAttribute('role') === 'combobox')) {
           await selectCustomOrSearchableDropdown(el, 'linkType', [site.linkType || 'Dofollow', hint, 'dofollow', 'yes'], site, platformId, false);
         } else {
           clickToggleOrRadio(target, hint || site.linkType || 'yes');
         }
       } else if (action === 'fill_notes') {
-        const el = findField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input');
+        const el = await waitForField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input');
         if (el && (site.editorialNotes || hint)) setNativeValue(el, site.editorialNotes || hint);
       } else if (action === 'click_toggle_or_radio') {
         clickToggleOrRadio(target, hint);
@@ -1759,11 +1819,23 @@ loadLocalState();
         if (isLastStep && looksLikeFinalSave && !autoSave) continue;
         const btn = findButtonByHint(target || hint || sel.submitButton);
         if (btn) {
+          if (!isLastStep) {
+            try {
+              await chrome.runtime.sendMessage({
+                type: 'SJ_STEP_CHECKPOINT',
+                itemId: site.id || '',
+                nextStepIndex: i + 1,
+              });
+            } catch {}
+          }
           clickElementRealistic(btn);
           if (looksLikeFinalSave && isLastStep) {
             clickedSubmitInSteps = true;
           } else {
-            await waitMs(850);
+            await waitMs(1100);
+            try {
+              await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
+            } catch {}
           }
         }
       }
@@ -1850,7 +1922,14 @@ loadLocalState();
 
         let clickedSubmit = false;
         if (steps.length > 0) {
-          clickedSubmit = await executeConfiguredSteps(steps, site, sel, Boolean(msg.autoSave), platformId);
+          clickedSubmit = await executeConfiguredSteps(
+            steps,
+            site,
+            sel,
+            Boolean(msg.autoSave),
+            platformId,
+            Number(msg.startStepIndex) || 0
+          );
         }
 
         // Smart 2-pass fallback: URL -> Site Type (Blog/SaaS) -> Conditional Toggles -> Searchable Category/Language -> Prices
@@ -1961,7 +2040,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.4.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.5.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

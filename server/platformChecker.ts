@@ -5,6 +5,19 @@ import type {
   PlatformOfferMatch,
 } from '../src/types';
 
+export type TrafficSourceFilter = 'any' | 'similarweb' | 'ahrefs';
+
+export interface PlatformSearchFilters {
+  rawQuery?: string;
+  category?: string;
+  country?: string;
+  minDr?: number;
+  maxPrice?: number;
+  minTraffic?: number;
+  trafficSource?: TrafficSourceFilter;
+  selectedPlatforms?: string[];
+}
+
 function normalizeDomain(input: string): string {
   return String(input || '')
     .trim()
@@ -31,7 +44,12 @@ export function isSafePublicHttpUrl(rawUrl: string): boolean {
     ) {
       return false;
     }
-    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+    if (
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
       return false;
     }
     if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
@@ -49,7 +67,6 @@ function parseJsonOrSse(text: string): unknown {
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Handle text/event-stream MCP responses ("event: message\ndata: {...}")
     const dataLines = trimmed
       .split(/\r?\n/)
       .filter((line) => line.startsWith('data:'))
@@ -94,11 +111,58 @@ function toNumber(val: unknown): number {
     return Number.isFinite(n) ? n : 0;
   }
   if (val && typeof val === 'object' && 'amount' in val) {
-    const raw = (val as { amount?: unknown }).amount;
-    const n = toNumber(raw);
-    return n;
+    return toNumber((val as { amount?: unknown }).amount);
   }
   return 0;
+}
+
+const COUNTRY_ALIASES: Record<string, string[]> = {
+  usa: ['united states', 'us'],
+  us: ['united states', 'usa'],
+  uk: ['united kingdom', 'great britain', 'gb'],
+  gb: ['united kingdom', 'uk'],
+  uae: ['united arab emirates'],
+  pk: ['pakistan'],
+  in: ['india'],
+  ca: ['canada'],
+  au: ['australia'],
+  de: ['germany'],
+  es: ['spain'],
+  fr: ['france'],
+  it: ['italy'],
+  nl: ['netherlands'],
+  br: ['brazil'],
+};
+
+function textMatchesFilter(value: string | undefined, filterQuery: string | undefined): boolean {
+  const q = (filterQuery || '').trim().toLowerCase();
+  if (!q) return true;
+  if (!value) return true; // Keep if source omits field so pre-filtered API responses aren't dropped
+  const v = value.toLowerCase();
+  const terms = q
+    .split(/[,/|]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  for (const t of terms) {
+    if (v.includes(t)) return true;
+    const aliases = COUNTRY_ALIASES[t];
+    if (aliases && aliases.some((a) => v.includes(a))) return true;
+  }
+  return false;
+}
+
+function resolveEffectiveTraffic(params: {
+  similarweb?: number;
+  ahrefs?: number;
+  semrush?: number;
+  source?: TrafficSourceFilter;
+}): number {
+  const sw = Math.max(0, Number(params.similarweb || 0));
+  const ah = Math.max(0, Number(params.ahrefs || 0));
+  const sr = Math.max(0, Number(params.semrush || 0));
+  if (params.source === 'similarweb') return sw;
+  if (params.source === 'ahrefs') return ah;
+  return Math.max(sw, ah, sr);
 }
 
 function extractGenericOffers(
@@ -106,6 +170,14 @@ function extractGenericOffers(
   platformId: string,
   platformName: string,
   searchTerms: string[],
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  },
   depth = 0
 ): PlatformOfferMatch[] {
   if (depth > 5 || payload == null) return [];
@@ -152,16 +224,45 @@ function extractGenericOffers(
 
     const dr = toNumber(obj.dr) || toNumber(obj.ahrefs_dr) || 0;
     const da = toNumber(obj.da) || toNumber(obj.da_moz) || toNumber(obj.moz_da) || 0;
-    const traffic =
-      toNumber(obj.traffic) ||
-      toNumber(obj.organic_traffic) ||
+    const similarwebTraffic =
+      toNumber(obj.similarweb_traffic) ||
+      toNumber(obj.similarwebTraffic) ||
       toNumber(obj.monthly_traffic) ||
-      toNumber(obj.semrush_org_traffic) ||
+      toNumber(obj.traffic) ||
       0;
+    const ahrefsTraffic =
+      toNumber(obj.ahrefs_traffic) ||
+      toNumber(obj.ahrefsTraffic) ||
+      toNumber(obj.organic_traffic) ||
+      toNumber(obj.ahrefs_organic_traffic) ||
+      0;
+    const semrushTraffic = toNumber(obj.semrush_org_traffic) || 0;
+    const traffic = resolveEffectiveTraffic({
+      similarweb: similarwebTraffic,
+      ahrefs: ahrefsTraffic,
+      semrush: semrushTraffic,
+      source: filters.trafficSource,
+    });
     const currency =
       typeof obj.currency === 'string' && obj.currency.trim()
         ? obj.currency.trim().toUpperCase().slice(0, 6)
         : 'USD';
+
+    const niche =
+      typeof obj.niche === 'string'
+        ? obj.niche
+        : typeof obj.category === 'string'
+          ? obj.category
+          : typeof obj.categories === 'string'
+            ? obj.categories
+            : undefined;
+    const country = typeof obj.country === 'string' ? obj.country : undefined;
+
+    if (filters.minDr && dr > 0 && dr < filters.minDr) return;
+    if (filters.maxPrice && gp > 0 && gp > filters.maxPrice) return;
+    if (filters.minTraffic && filters.minTraffic > 0 && traffic > 0 && traffic < filters.minTraffic) return;
+    if (filters.category && niche && !textMatchesFilter(niche, filters.category)) return;
+    if (filters.country && country && !textMatchesFilter(country, filters.country)) return;
 
     results.push({
       platformId,
@@ -174,10 +275,17 @@ function extractGenericOffers(
       dr,
       da,
       traffic,
-      linkType: typeof obj.link_type === 'string' ? obj.link_type : typeof obj.linkType === 'string' ? obj.linkType : 'dofollow',
-      niche: typeof obj.niche === 'string' ? obj.niche : typeof obj.category === 'string' ? obj.category : undefined,
+      similarwebTraffic: similarwebTraffic > 0 ? similarwebTraffic : undefined,
+      ahrefsTraffic: ahrefsTraffic > 0 ? ahrefsTraffic : undefined,
+      linkType:
+        typeof obj.link_type === 'string'
+          ? obj.link_type
+          : typeof obj.linkType === 'string'
+            ? obj.linkType
+            : 'dofollow',
+      niche,
       language: typeof obj.language === 'string' ? obj.language : undefined,
-      country: typeof obj.country === 'string' ? obj.country : undefined,
+      country,
       listingUrl: typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url) ? obj.url : undefined,
     });
   };
@@ -187,19 +295,22 @@ function extractGenericOffers(
       if (item && typeof item === 'object' && !Array.isArray(item)) {
         handleRecord(item as Record<string, unknown>);
       }
-      results.push(...extractGenericOffers(item, platformId, platformName, searchTerms, depth + 1));
+      results.push(
+        ...extractGenericOffers(item, platformId, platformName, searchTerms, filters, depth + 1)
+      );
     }
   } else if (typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
     handleRecord(obj);
     for (const val of Object.values(obj)) {
       if (val && typeof val === 'object') {
-        results.push(...extractGenericOffers(val, platformId, platformName, searchTerms, depth + 1));
+        results.push(
+          ...extractGenericOffers(val, platformId, platformName, searchTerms, filters, depth + 1)
+        );
       }
     }
   }
 
-  // Deduplicate within same platform by domain
   const dedup = new Map<string, PlatformOfferMatch>();
   for (const r of results) {
     const existing = dedup.get(r.domain);
@@ -208,6 +319,61 @@ function extractGenericOffers(
     }
   }
   return Array.from(dedup.values());
+}
+
+// Cached Collaborator.pro dictionaries to avoid repeated requests
+let collabDictCache: {
+  categories: Array<{ id: number; name: string }>;
+  countries: Array<{ id: number; name: string }>;
+  fetchedAt: number;
+} | null = null;
+
+async function getCollaboratorDictionaries(apiKey: string) {
+  const now = Date.now();
+  if (collabDictCache && now - collabDictCache.fetchedAt < 30 * 60 * 1000) {
+    return collabDictCache;
+  }
+  const headers = {
+    'X-Api-Key': apiKey.trim(),
+    Accept: 'application/json',
+  };
+  const [catsRes, ctryRes] = await Promise.all([
+    fetch('https://collaborator.pro/api/v2/public/dictionary/categories', { headers }),
+    fetch('https://collaborator.pro/api/v2/public/dictionary/countries', { headers }),
+  ]);
+  const catsJson = catsRes.ok ? ((await catsRes.json()) as { items?: Array<{ id: number; name: string }> }) : { items: [] };
+  const ctryJson = ctryRes.ok ? ((await ctryRes.json()) as { items?: Array<{ id: number; name: string }> }) : { items: [] };
+
+  collabDictCache = {
+    categories: Array.isArray(catsJson.items) ? catsJson.items : [],
+    countries: Array.isArray(ctryJson.items) ? ctryJson.items : [],
+    fetchedAt: now,
+  };
+  return collabDictCache;
+}
+
+function resolveDictionaryIds(
+  query: string | undefined,
+  items: Array<{ id: number; name: string }>
+): number[] {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return [];
+  const tokens = q
+    .split(/[,/|]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const matched = new Set<number>();
+  for (const tok of tokens) {
+    const candidates = [tok, ...(COUNTRY_ALIASES[tok] || [])];
+    for (const item of items) {
+      const name = item.name.toLowerCase();
+      if (candidates.some((c) => name === c || name.includes(c) || (c.length >= 4 && c.includes(name)))) {
+        matched.add(item.id);
+      }
+    }
+  }
+  return Array.from(matched).slice(0, 10);
 }
 
 export async function testCollaboratorToken(apiKey: string): Promise<{
@@ -258,17 +424,62 @@ export async function testCollaboratorToken(apiKey: string): Promise<{
 
 async function searchCollaboratorCatalog(
   apiKey: string,
-  searchTerms: string[]
+  searchTerms: string[],
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  }
 ): Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }> {
   const offers: PlatformOfferMatch[] = [];
-  const terms = searchTerms.slice(0, 10);
 
   try {
+    let categoryIds: number[] = [];
+    let countryIds: number[] = [];
+    if (filters.category || filters.country) {
+      const dicts = await getCollaboratorDictionaries(apiKey);
+      categoryIds = resolveDictionaryIds(filters.category, dicts.categories);
+      countryIds = resolveDictionaryIds(filters.country, dicts.countries);
+    }
+
+    const queriesToRun = searchTerms.length > 0 ? searchTerms.slice(0, 10) : [''];
     const seenIds = new Set<string>();
-    for (const term of terms) {
+
+    // Determine traffic modes to query on Collaborator v2:
+    // - `traffic` is Similarweb monthly visits in THOUSANDS (e.g. 50 => 50,000)
+    // - `ahrefs_traffic_min` is exact Ahrefs organic_traffic
+    // For "any" (Similarweb OR Ahrefs), run both passes when no domain search term is fixed so sites matching either are returned!
+    const trafficModes: Array<'none' | 'similarweb' | 'ahrefs'> =
+      filters.minTraffic && filters.minTraffic > 0 && searchTerms.length === 0
+        ? filters.trafficSource === 'similarweb'
+          ? ['similarweb']
+          : filters.trafficSource === 'ahrefs'
+            ? ['ahrefs']
+            : ['similarweb', 'ahrefs']
+        : ['none'];
+
+    const fetchPage = async (term: string, tMode: 'none' | 'similarweb' | 'ahrefs') => {
       const url = new URL('https://collaborator.pro/api/v2/public/creator/list');
-      url.searchParams.set('per_page', '20');
-      url.searchParams.set('url', term);
+      url.searchParams.set('per_page', searchTerms.length === 0 ? '40' : '20');
+      if (term) url.searchParams.set('url', term);
+      for (const cid of categoryIds) url.searchParams.append('categories[]', String(cid));
+      for (const cy of countryIds) url.searchParams.append('country_ids[]', String(cy));
+      if (filters.minDr && filters.minDr > 0) url.searchParams.set('ahrefs_dr_min', String(filters.minDr));
+      if (filters.maxPrice && filters.maxPrice > 0) url.searchParams.set('price_max', String(filters.maxPrice));
+
+      if (tMode === 'similarweb' && filters.minTraffic && filters.minTraffic > 0) {
+        const thousands = Math.max(0.1, Number((filters.minTraffic / 1000).toFixed(2)));
+        url.searchParams.set('traffic', String(thousands));
+      } else if (tMode === 'ahrefs' && filters.minTraffic && filters.minTraffic > 0) {
+        url.searchParams.set('ahrefs_traffic_min', String(Math.round(filters.minTraffic)));
+      }
+
+      if (filters.category && categoryIds.length === 0) {
+        url.searchParams.append('keywords[]', filters.category.trim());
+      }
 
       const resp = await fetch(url.toString(), {
         method: 'GET',
@@ -278,87 +489,119 @@ async function searchCollaboratorCatalog(
         },
       });
       const text = await resp.text();
-      if (!resp.ok) {
-        const errJson = parseJsonOrSse(text) as { detail?: string; title?: string } | null;
-        return {
-          offers,
-          diagnostic: {
+      return { resp, text };
+    };
+
+    for (const term of queriesToRun) {
+      const responses = await Promise.all(trafficModes.map((m) => fetchPage(term, m)));
+      for (const { resp, text } of responses) {
+        if (!resp.ok) {
+          const errJson = parseJsonOrSse(text) as { detail?: string; title?: string } | null;
+          if (responses.every((r) => !r.resp.ok)) {
+            return {
+              offers,
+              diagnostic: {
+                platformId: 'collaborator',
+                platformName: 'Collaborator.pro',
+                ok: false,
+                matchCount: offers.length,
+                message: errJson?.detail || errJson?.title || `HTTP ${resp.status}`,
+              },
+            };
+          }
+          continue;
+        }
+
+        const json = parseJsonOrSse(text) as {
+          items?: Array<{
+            id?: number;
+            name?: string;
+            is_domain_visible?: boolean;
+            url?: string;
+            dr?: number | null;
+            da_moz?: number | null;
+            traffic?: number | null;
+            organic_traffic?: number | null;
+            semrush_org_traffic?: number | null;
+            placement_speed?: number | null;
+            categories?: Array<{ name?: string }>;
+            country?: Array<{ name?: string }>;
+            site_languages?: Array<{ name?: string }>;
+            prices?: Array<{
+              name?: string;
+              format_id?: number;
+              price_publication?: { amount?: string; currency?: string } | null;
+              price_spelling?: { amount?: string; currency?: string } | null;
+              price_total?: { amount?: string; currency?: string } | null;
+              link_type?: string | null;
+            }>;
+          }>;
+        } | null;
+
+        for (const item of json?.items || []) {
+          const visible = item.is_domain_visible !== false;
+          const dom = visible
+            ? normalizeDomain(item.name || '')
+            : term
+              ? `${term} (Hidden #${item.id})`
+              : `hidden-site-${item.id}.collaborator`;
+          const dedupKey = `${item.id}_${dom}`;
+          if (!dom || seenIds.has(dedupKey)) continue;
+
+          const similarwebTraffic = Number(item.traffic || 0);
+          const ahrefsTraffic = Number(item.organic_traffic || 0);
+          const semrushTraffic = Number(item.semrush_org_traffic || 0);
+          const effectiveTraffic = resolveEffectiveTraffic({
+            similarweb: similarwebTraffic,
+            ahrefs: ahrefsTraffic,
+            semrush: semrushTraffic,
+            source: filters.trafficSource,
+          });
+
+          if (filters.minTraffic && filters.minTraffic > 0 && effectiveTraffic < filters.minTraffic) {
+            continue;
+          }
+
+          seenIds.add(dedupKey);
+
+          const articlePrice = (item.prices || []).find(
+            (p) => p.format_id === 1 || /article/i.test(p.name || '')
+          );
+          const liPrice = (item.prices || []).find(
+            (p) => p.format_id === 8 || /insertion/i.test(p.name || '')
+          );
+          const gpAmount = toNumber(articlePrice?.price_publication?.amount);
+          const liAmount = toNumber(liPrice?.price_publication?.amount);
+          const writingAmount = toNumber(articlePrice?.price_spelling?.amount);
+          const totalAmount = toNumber(articlePrice?.price_total?.amount);
+          const currency =
+            articlePrice?.price_publication?.currency ||
+            liPrice?.price_publication?.currency ||
+            'USD';
+
+          offers.push({
             platformId: 'collaborator',
             platformName: 'Collaborator.pro',
-            ok: false,
-            matchCount: offers.length,
-            message: errJson?.detail || errJson?.title || `HTTP ${resp.status}`,
-          },
-        };
-      }
-
-      const json = parseJsonOrSse(text) as {
-        items?: Array<{
-          id?: number;
-          name?: string;
-          is_domain_visible?: boolean;
-          url?: string;
-          dr?: number | null;
-          da_moz?: number | null;
-          traffic?: number | null;
-          organic_traffic?: number | null;
-          placement_speed?: number | null;
-          categories?: Array<{ name?: string }>;
-          country?: Array<{ name?: string }>;
-          site_languages?: Array<{ name?: string }>;
-          prices?: Array<{
-            name?: string;
-            format_id?: number;
-            price_publication?: { amount?: string; currency?: string } | null;
-            price_spelling?: { amount?: string; currency?: string } | null;
-            price_total?: { amount?: string; currency?: string } | null;
-            link_type?: string | null;
-          }>;
-        }>;
-      } | null;
-
-      for (const item of json?.items || []) {
-        const visible = item.is_domain_visible !== false;
-        const dom = visible ? normalizeDomain(item.name || '') : `${term} (Hidden ID #${item.id})`;
-        const dedupKey = `${item.id}_${dom}`;
-        if (!dom || seenIds.has(dedupKey)) continue;
-        seenIds.add(dedupKey);
-
-        const articlePrice = (item.prices || []).find(
-          (p) => p.format_id === 1 || /article/i.test(p.name || '')
-        );
-        const liPrice = (item.prices || []).find(
-          (p) => p.format_id === 8 || /insertion/i.test(p.name || '')
-        );
-        const gpAmount = toNumber(articlePrice?.price_publication?.amount);
-        const liAmount = toNumber(liPrice?.price_publication?.amount);
-        const writingAmount = toNumber(articlePrice?.price_spelling?.amount);
-        const totalAmount = toNumber(articlePrice?.price_total?.amount);
-        const currency =
-          articlePrice?.price_publication?.currency ||
-          liPrice?.price_publication?.currency ||
-          'USD';
-
-        offers.push({
-          platformId: 'collaborator',
-          platformName: 'Collaborator.pro',
-          domain: dom,
-          domainVisible: visible,
-          guestPostPrice: gpAmount,
-          linkInsertionPrice: liAmount,
-          writingPrice: writingAmount > 0 ? writingAmount : undefined,
-          totalPrice: totalAmount > 0 ? totalAmount : undefined,
-          currency,
-          dr: Number(item.dr || 0),
-          da: Number(item.da_moz || 0),
-          traffic: Number(item.traffic ?? item.organic_traffic ?? 0),
-          linkType: articlePrice?.link_type || liPrice?.link_type || 'dofollow',
-          turnaroundDays: item.placement_speed ? Number(item.placement_speed) : undefined,
-          niche: (item.categories || []).map((c) => c.name).filter(Boolean).slice(0, 3).join(', '),
-          language: (item.site_languages || []).map((l) => l.name).filter(Boolean).join(', '),
-          country: (item.country || []).map((c) => c.name).filter(Boolean).join(', '),
-          listingUrl: item.url || undefined,
-        });
+            domain: dom,
+            domainVisible: visible,
+            guestPostPrice: gpAmount,
+            linkInsertionPrice: liAmount,
+            writingPrice: writingAmount > 0 ? writingAmount : undefined,
+            totalPrice: totalAmount > 0 ? totalAmount : undefined,
+            currency,
+            dr: Number(item.dr || 0),
+            da: Number(item.da_moz || 0),
+            traffic: effectiveTraffic,
+            similarwebTraffic: similarwebTraffic > 0 ? similarwebTraffic : undefined,
+            ahrefsTraffic: ahrefsTraffic > 0 ? ahrefsTraffic : undefined,
+            linkType: articlePrice?.link_type || liPrice?.link_type || 'dofollow',
+            turnaroundDays: item.placement_speed ? Number(item.placement_speed) : undefined,
+            niche: (item.categories || []).map((c) => c.name).filter(Boolean).slice(0, 3).join(', '),
+            language: (item.site_languages || []).map((l) => l.name).filter(Boolean).join(', '),
+            country: (item.country || []).map((c) => c.name).filter(Boolean).join(', '),
+            listingUrl: item.url || undefined,
+          });
+        }
       }
     }
 
@@ -369,7 +612,7 @@ async function searchCollaboratorCatalog(
         platformName: 'Collaborator.pro',
         ok: true,
         matchCount: offers.length,
-        message: offers.length > 0 ? `Found ${offers.length} match(es)` : 'Connected (no matches for query)',
+        message: offers.length > 0 ? `Found ${offers.length} site(s)` : 'Connected (0 matches)',
       },
     };
   } catch (error) {
@@ -393,8 +636,16 @@ async function queryMcpCatalogEndpoint(params: {
   apiKey: string;
   authScheme: 'bearer' | 'x_api_key';
   searchTerms: string[];
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  };
 }): Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }> {
-  const { platformId, platformName, endpointUrl, apiKey, authScheme, searchTerms } = params;
+  const { platformId, platformName, endpointUrl, apiKey, authScheme, searchTerms, filters } = params;
   if (!isSafePublicHttpUrl(endpointUrl)) {
     return {
       offers: [],
@@ -457,7 +708,9 @@ async function queryMcpCatalogEndpoint(params: {
 
     const tools = listJson?.result?.tools || [];
     const preferredTool =
-      tools.find((t) => /search_catalog|search_publisher|search_site|search_website|find_site/i.test(t.name)) ||
+      tools.find((t) =>
+        /search_catalog|search_publisher|search_site|search_website|find_site/i.test(t.name)
+      ) ||
       tools.find((t) => /search|catalog|website|site|offering|media|list/i.test(t.name)) ||
       tools[0];
 
@@ -476,18 +729,39 @@ async function queryMcpCatalogEndpoint(params: {
 
     const propKeys = Object.keys(preferredTool.inputSchema?.properties || {});
     const allOffers: PlatformOfferMatch[] = [];
+    const termsToRun = searchTerms.length > 0 ? searchTerms.slice(0, 5) : [''];
 
-    for (const term of searchTerms.slice(0, 5)) {
+    for (const term of termsToRun) {
       const args: Record<string, unknown> = {};
-      if (propKeys.includes('domain')) args.domain = term;
-      else if (propKeys.includes('url')) args.url = term;
-      else if (propKeys.includes('query')) args.query = term;
-      else if (propKeys.includes('search')) args.search = term;
-      else if (propKeys.includes('keyword')) args.keyword = term;
-      else if (propKeys.includes('q')) args.q = term;
-      else if (propKeys.length === 0) {
-        args.query = term;
-        args.domain = term;
+      if (term) {
+        if (propKeys.includes('domain')) args.domain = term;
+        else if (propKeys.includes('url')) args.url = term;
+        else if (propKeys.includes('query')) args.query = term;
+        else if (propKeys.includes('search')) args.search = term;
+        else if (propKeys.includes('keyword')) args.keyword = term;
+        else if (propKeys.includes('q')) args.q = term;
+      }
+      if (filters.category) {
+        if (propKeys.includes('category')) args.category = filters.category;
+        else if (propKeys.includes('niche')) args.niche = filters.category;
+        else if (propKeys.includes('topic')) args.topic = filters.category;
+      }
+      if (filters.country) {
+        if (propKeys.includes('country')) args.country = filters.country;
+        else if (propKeys.includes('language')) args.language = filters.country;
+      }
+      if (filters.minDr && filters.minDr > 0) {
+        if (propKeys.includes('dr_min')) args.dr_min = filters.minDr;
+        else if (propKeys.includes('min_dr')) args.min_dr = filters.minDr;
+      }
+      if (filters.maxPrice && filters.maxPrice > 0) {
+        if (propKeys.includes('price_max')) args.price_max = filters.maxPrice;
+        else if (propKeys.includes('max_price')) args.max_price = filters.maxPrice;
+      }
+      if (filters.minTraffic && filters.minTraffic > 0) {
+        if (propKeys.includes('traffic_min')) args.traffic_min = filters.minTraffic;
+        else if (propKeys.includes('min_traffic')) args.min_traffic = filters.minTraffic;
+        else if (propKeys.includes('ahrefs_traffic_min')) args.ahrefs_traffic_min = filters.minTraffic;
       }
 
       const callResp = await fetch(endpointUrl, {
@@ -504,7 +778,9 @@ async function queryMcpCatalogEndpoint(params: {
       if (!callResp.ok) continue;
       const rpcJson = parseJsonOrSse(callText);
       const unwrapped = extractMcpTextPayload(rpcJson);
-      allOffers.push(...extractGenericOffers(unwrapped, platformId, platformName, searchTerms));
+      allOffers.push(
+        ...extractGenericOffers(unwrapped, platformId, platformName, searchTerms, filters)
+      );
     }
 
     const dedup = new Map<string, PlatformOfferMatch>();
@@ -518,7 +794,7 @@ async function queryMcpCatalogEndpoint(params: {
         platformName,
         ok: true,
         matchCount: finalOffers.length,
-        message: `Connected (${preferredTool.name}) · ${finalOffers.length} match(es)`,
+        message: `Connected (${preferredTool.name}) · ${finalOffers.length} site(s)`,
       },
     };
   } catch (error) {
@@ -537,7 +813,15 @@ async function queryMcpCatalogEndpoint(params: {
 
 async function searchGrowwerCatalog(
   apiKey: string,
-  searchTerms: string[]
+  searchTerms: string[],
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  }
 ): Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }> {
   const headers = {
     Authorization: `Bearer ${apiKey.trim()}`,
@@ -565,36 +849,64 @@ async function searchGrowwerCatalog(
     }
 
     const sellerJson = (await sellerResp.json()) as {
-      items?: Array<{
-        id?: string;
-        rootUrl?: string;
-        domain?: string;
-        country?: string;
-        language?: string;
-        postOffer?: {
-          pricingOptions?: Array<{
-            linkType?: string;
-            feeWhenSellerWritesPost?: { amount?: number; currency?: string };
-          }>;
-        };
-        linkAdditionOffer?: {
-          pricingOptions?: Array<{
-            fee?: { amount?: number; currency?: string };
-          }>;
-        };
-      }>;
+      items?: Array<Record<string, unknown>>;
     };
 
-    const parseGrowwerMedia = (item: NonNullable<typeof sellerJson.items>[number] & Record<string, unknown>) => {
+    const parseGrowwerMedia = (item: Record<string, unknown>) => {
       const dom = normalizeDomain(String(item.rootUrl || item.domain || item.url || ''));
-      if (!dom || !searchTerms.some((t) => dom.includes(t) || t.includes(dom))) return;
+      if (!dom) return;
+      if (searchTerms.length > 0 && !searchTerms.some((t) => dom.includes(t) || t.includes(dom))) {
+        return;
+      }
 
-      const gpCents = Number(item.postOffer?.pricingOptions?.[0]?.feeWhenSellerWritesPost?.amount || 0);
-      const liCents = Number(item.linkAdditionOffer?.pricingOptions?.[0]?.fee?.amount || 0);
+      const postOffer = item.postOffer as
+        | {
+            pricingOptions?: Array<{
+              linkType?: string;
+              feeWhenSellerWritesPost?: { amount?: number; currency?: string };
+            }>;
+          }
+        | undefined;
+      const linkAdditionOffer = item.linkAdditionOffer as
+        | {
+            pricingOptions?: Array<{
+              fee?: { amount?: number; currency?: string };
+            }>;
+          }
+        | undefined;
+
+      const gpCents = Number(postOffer?.pricingOptions?.[0]?.feeWhenSellerWritesPost?.amount || 0);
+      const liCents = Number(linkAdditionOffer?.pricingOptions?.[0]?.fee?.amount || 0);
       const gpMajor = gpCents > 0 ? Math.round(gpCents) / 100 : toNumber(item.price);
       const liMajor = liCents > 0 ? Math.round(liCents) / 100 : 0;
-      const currency =
-        item.postOffer?.pricingOptions?.[0]?.feeWhenSellerWritesPost?.currency || 'EUR';
+      const currency = postOffer?.pricingOptions?.[0]?.feeWhenSellerWritesPost?.currency || 'EUR';
+
+      const dr = toNumber(item.dr);
+      const da = toNumber(item.da);
+      const similarwebTraffic =
+        toNumber(item.similarwebTraffic) || toNumber(item.similarweb_traffic) || toNumber(item.traffic);
+      const ahrefsTraffic =
+        toNumber(item.ahrefsTraffic) || toNumber(item.ahrefs_traffic) || toNumber(item.organicTraffic) || toNumber(item.organic_traffic);
+      const traffic = resolveEffectiveTraffic({
+        similarweb: similarwebTraffic,
+        ahrefs: ahrefsTraffic,
+        source: filters.trafficSource,
+      });
+      const countryStr = typeof item.country === 'string' ? item.country : undefined;
+      const topicsRaw = Array.isArray(item.topics)
+        ? item.topics
+            .map((t) => (typeof t === 'string' ? t : (t as { name?: string })?.name || ''))
+            .filter(Boolean)
+            .join(', ')
+        : typeof item.niche === 'string'
+          ? item.niche
+          : undefined;
+
+      if (filters.minDr && dr > 0 && dr < filters.minDr) return;
+      if (filters.maxPrice && gpMajor > 0 && gpMajor > filters.maxPrice) return;
+      if (filters.minTraffic && filters.minTraffic > 0 && traffic > 0 && traffic < filters.minTraffic) return;
+      if (filters.category && topicsRaw && !textMatchesFilter(topicsRaw, filters.category)) return;
+      if (filters.country && countryStr && !textMatchesFilter(countryStr, filters.country)) return;
 
       offers.push({
         platformId: 'growwer',
@@ -604,37 +916,47 @@ async function searchGrowwerCatalog(
         guestPostPrice: gpMajor,
         linkInsertionPrice: liMajor,
         currency,
-        dr: toNumber(item.dr),
-        da: toNumber(item.da),
-        traffic: toNumber(item.traffic),
-        linkType: item.postOffer?.pricingOptions?.[0]?.linkType || 'dofollow',
-        country: typeof item.country === 'string' ? item.country : undefined,
+        dr,
+        da,
+        traffic,
+        similarwebTraffic: similarwebTraffic > 0 ? similarwebTraffic : undefined,
+        ahrefsTraffic: ahrefsTraffic > 0 ? ahrefsTraffic : undefined,
+        linkType: postOffer?.pricingOptions?.[0]?.linkType || 'dofollow',
+        niche: topicsRaw,
+        country: countryStr,
         language: typeof item.language === 'string' ? item.language : undefined,
-        listingUrl: `https://tool.growwer.com`,
+        listingUrl: 'https://tool.growwer.com',
       });
     };
 
     for (const item of sellerJson.items || []) {
-      parseGrowwerMedia(item as NonNullable<typeof sellerJson.items>[number] & Record<string, unknown>);
+      parseGrowwerMedia(item);
     }
 
-    // Also inspect first buyer project catalog if available on this Growwer key
     try {
-      const projResp = await fetch('https://tool.growwer.com/api/v1/projects', { method: 'GET', headers });
+      const projResp = await fetch('https://tool.growwer.com/api/v1/projects', {
+        method: 'GET',
+        headers,
+      });
       if (projResp.ok) {
         const projJson = (await projResp.json()) as { items?: Array<{ id?: string }> };
         const firstProjectId = projJson?.items?.[0]?.id;
         if (firstProjectId) {
-          const buyerResp = await fetch(
-            `https://tool.growwer.com/api/v1/projects/${encodeURIComponent(firstProjectId)}/medias?perPage=100`,
-            { method: 'GET', headers }
+          const buyerUrl = new URL(
+            `https://tool.growwer.com/api/v1/projects/${encodeURIComponent(firstProjectId)}/medias`
           );
+          buyerUrl.searchParams.set('perPage', '100');
+          if (filters.minDr && filters.minDr > 0) buyerUrl.searchParams.set('minDr', String(filters.minDr));
+          if (filters.maxPrice && filters.maxPrice > 0) {
+            buyerUrl.searchParams.set('maxPrice', String(filters.maxPrice));
+          }
+          const buyerResp = await fetch(buyerUrl.toString(), { method: 'GET', headers });
           if (buyerResp.ok) {
             const buyerJson = (await buyerResp.json()) as {
               items?: Array<Record<string, unknown>>;
             };
             for (const item of buyerJson.items || []) {
-              parseGrowwerMedia(item as NonNullable<typeof sellerJson.items>[number] & Record<string, unknown>);
+              parseGrowwerMedia(item);
             }
           }
         }
@@ -654,7 +976,7 @@ async function searchGrowwerCatalog(
         platformName: 'Growwer',
         ok: true,
         matchCount: finalOffers.length,
-        message: `Connected · ${finalOffers.length} match(es)`,
+        message: `Connected · ${finalOffers.length} site(s)`,
       },
     };
   } catch (error) {
@@ -673,7 +995,15 @@ async function searchGrowwerCatalog(
 
 async function searchLinkwatcherCatalog(
   apiKey: string,
-  searchTerms: string[]
+  searchTerms: string[],
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  }
 ): Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }> {
   const cleanKey = apiKey.trim();
   const headers = {
@@ -681,21 +1011,37 @@ async function searchLinkwatcherCatalog(
     Accept: 'application/json',
   };
 
-  // Try Linkwatcher Partner REST catalog first, then MCP fallback
   try {
     const firstTerm = searchTerms[0] || '';
     const candidateUrls = [
-      `https://app.linkwatcher.io/api/v1/catalog?search=${encodeURIComponent(firstTerm)}`,
-      `https://api.linkwatcher.io/v1/catalog?search=${encodeURIComponent(firstTerm)}`,
+      'https://app.linkwatcher.io/api/v1/catalog',
+      'https://api.linkwatcher.io/v1/catalog',
     ];
 
-    for (const url of candidateUrls) {
+    for (const base of candidateUrls) {
       try {
-        const resp = await fetch(url, { method: 'GET', headers });
+        const u = new URL(base);
+        if (firstTerm) u.searchParams.set('search', firstTerm);
+        if (filters.category) u.searchParams.set('category', filters.category);
+        if (filters.country) u.searchParams.set('country', filters.country);
+        if (filters.minDr && filters.minDr > 0) u.searchParams.set('min_dr', String(filters.minDr));
+        if (filters.maxPrice && filters.maxPrice > 0) {
+          u.searchParams.set('max_price', String(filters.maxPrice));
+        }
+        if (filters.minTraffic && filters.minTraffic > 0) {
+          u.searchParams.set('min_traffic', String(filters.minTraffic));
+        }
+        const resp = await fetch(u.toString(), { method: 'GET', headers });
         if (resp.ok) {
           const text = await resp.text();
           const json = parseJsonOrSse(text);
-          const offers = extractGenericOffers(json, 'linkwatcher', 'Linkwatcher', searchTerms);
+          const offers = extractGenericOffers(
+            json,
+            'linkwatcher',
+            'Linkwatcher',
+            searchTerms,
+            filters
+          );
           return {
             offers,
             diagnostic: {
@@ -703,7 +1049,7 @@ async function searchLinkwatcherCatalog(
               platformName: 'Linkwatcher',
               ok: true,
               matchCount: offers.length,
-              message: `Connected API · ${offers.length} match(es)`,
+              message: `Connected API · ${offers.length} site(s)`,
             },
           };
         }
@@ -719,6 +1065,7 @@ async function searchLinkwatcherCatalog(
       apiKey: cleanKey,
       authScheme: 'bearer',
       searchTerms,
+      filters,
     });
   } catch (error) {
     return {
@@ -736,7 +1083,15 @@ async function searchLinkwatcherCatalog(
 
 async function searchCustomRestEndpoint(
   cfg: CustomLookupApiConfig,
-  searchTerms: string[]
+  searchTerms: string[],
+  filters: {
+    category?: string;
+    country?: string;
+    minDr?: number;
+    maxPrice?: number;
+    minTraffic?: number;
+    trafficSource?: TrafficSourceFilter;
+  }
 ): Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }> {
   if (!isSafePublicHttpUrl(cfg.endpointUrl)) {
     return {
@@ -759,15 +1114,26 @@ async function searchCustomRestEndpoint(
 
   try {
     const offers: PlatformOfferMatch[] = [];
-    for (const term of searchTerms.slice(0, 5)) {
+    const termsToRun = searchTerms.length > 0 ? searchTerms.slice(0, 5) : [''];
+
+    for (const term of termsToRun) {
       let targetUrl = cfg.endpointUrl.trim();
       if (targetUrl.includes('{domain}')) {
         targetUrl = targetUrl.replace(/\{domain\}/g, encodeURIComponent(term));
       } else {
         const u = new URL(targetUrl);
-        if (!u.searchParams.has('domain') && !u.searchParams.has('q') && !u.searchParams.has('url')) {
+        if (term) {
           u.searchParams.set('domain', term);
           u.searchParams.set('q', term);
+        }
+        if (filters.category) u.searchParams.set('category', filters.category);
+        if (filters.country) u.searchParams.set('country', filters.country);
+        if (filters.minDr && filters.minDr > 0) u.searchParams.set('min_dr', String(filters.minDr));
+        if (filters.maxPrice && filters.maxPrice > 0) {
+          u.searchParams.set('max_price', String(filters.maxPrice));
+        }
+        if (filters.minTraffic && filters.minTraffic > 0) {
+          u.searchParams.set('min_traffic', String(filters.minTraffic));
         }
         targetUrl = u.toString();
       }
@@ -788,7 +1154,7 @@ async function searchCustomRestEndpoint(
       }
       const txt = await resp.text();
       const json = parseJsonOrSse(txt);
-      offers.push(...extractGenericOffers(json, cfg.id, cfg.name, searchTerms));
+      offers.push(...extractGenericOffers(json, cfg.id, cfg.name, searchTerms, filters));
     }
 
     const dedup = new Map<string, PlatformOfferMatch>();
@@ -802,7 +1168,7 @@ async function searchCustomRestEndpoint(
         platformName: cfg.name,
         ok: true,
         matchCount: finalOffers.length,
-        message: `Connected REST · ${finalOffers.length} match(es)`,
+        message: `Connected REST · ${finalOffers.length} site(s)`,
       },
     };
   } catch (error) {
@@ -820,7 +1186,7 @@ async function searchCustomRestEndpoint(
 }
 
 export async function runMultiPlatformCheck(params: {
-  rawQuery: string;
+  filters: PlatformSearchFilters;
   secrets: {
     collaboratorApiKey?: string;
     linkioApiKey?: string;
@@ -833,46 +1199,78 @@ export async function runMultiPlatformCheck(params: {
   comparisons: DomainPlatformComparison[];
   diagnostics: PlatformCheckDiagnostic[];
 }> {
+  const { filters, secrets } = params;
   const searchTerms = Array.from(
     new Set(
-      params.rawQuery
+      (filters.rawQuery || '')
         .split(/[\n,;]+/)
         .map((s) => normalizeDomain(s))
         .filter((s) => s.length >= 2)
     )
   ).slice(0, 15);
 
-  if (searchTerms.length === 0) {
+  const hasFilters = Boolean(
+    searchTerms.length > 0 ||
+      filters.category?.trim() ||
+      filters.country?.trim() ||
+      (filters.minDr && filters.minDr > 0) ||
+      (filters.maxPrice && filters.maxPrice > 0) ||
+      (filters.minTraffic && filters.minTraffic > 0)
+  );
+  if (!hasFilters) {
     return { searchTerms: [], comparisons: [], diagnostics: [] };
   }
 
-  const tasks: Array<Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }>> = [];
+  const selectedSet =
+    Array.isArray(filters.selectedPlatforms) && filters.selectedPlatforms.length > 0
+      ? new Set(filters.selectedPlatforms)
+      : null;
 
-  if (params.secrets.collaboratorApiKey?.trim()) {
-    tasks.push(searchCollaboratorCatalog(params.secrets.collaboratorApiKey, searchTerms));
+  const isSelected = (id: string) => !selectedSet || selectedSet.has(id);
+
+  const cleanFilters = {
+    category: filters.category?.trim() || undefined,
+    country: filters.country?.trim() || undefined,
+    minDr: filters.minDr && Number.isFinite(filters.minDr) ? Number(filters.minDr) : undefined,
+    maxPrice:
+      filters.maxPrice && Number.isFinite(filters.maxPrice) ? Number(filters.maxPrice) : undefined,
+    minTraffic:
+      filters.minTraffic && Number.isFinite(filters.minTraffic)
+        ? Number(filters.minTraffic)
+        : undefined,
+    trafficSource: (filters.trafficSource || 'any') as TrafficSourceFilter,
+  };
+
+  const tasks: Array<
+    Promise<{ offers: PlatformOfferMatch[]; diagnostic: PlatformCheckDiagnostic }>
+  > = [];
+
+  if (secrets.collaboratorApiKey?.trim() && isSelected('collaborator')) {
+    tasks.push(searchCollaboratorCatalog(secrets.collaboratorApiKey, searchTerms, cleanFilters));
   }
-  if (params.secrets.linkioApiKey?.trim()) {
+  if (secrets.linkioApiKey?.trim() && isSelected('linkio')) {
     tasks.push(
       queryMcpCatalogEndpoint({
         platformId: 'linkio',
         platformName: 'Linkio',
         endpointUrl: 'https://mcp.linkio.com/mcp',
-        apiKey: params.secrets.linkioApiKey,
+        apiKey: secrets.linkioApiKey,
         authScheme: 'bearer',
         searchTerms,
+        filters: cleanFilters,
       })
     );
   }
-  if (params.secrets.growwerApiKey?.trim()) {
-    tasks.push(searchGrowwerCatalog(params.secrets.growwerApiKey, searchTerms));
+  if (secrets.growwerApiKey?.trim() && isSelected('growwer')) {
+    tasks.push(searchGrowwerCatalog(secrets.growwerApiKey, searchTerms, cleanFilters));
   }
-  if (params.secrets.linkwatcherApiKey?.trim()) {
-    tasks.push(searchLinkwatcherCatalog(params.secrets.linkwatcherApiKey, searchTerms));
+  if (secrets.linkwatcherApiKey?.trim() && isSelected('linkwatcher')) {
+    tasks.push(searchLinkwatcherCatalog(secrets.linkwatcherApiKey, searchTerms, cleanFilters));
   }
-  for (const cfg of params.secrets.customLookupApis || []) {
-    if (!cfg.enabled || !cfg.endpointUrl?.trim()) continue;
+  for (const cfg of secrets.customLookupApis || []) {
+    if (!cfg.enabled || !cfg.endpointUrl?.trim() || !isSelected(cfg.id)) continue;
     if (cfg.protocol === 'rest_get') {
-      tasks.push(searchCustomRestEndpoint(cfg, searchTerms));
+      tasks.push(searchCustomRestEndpoint(cfg, searchTerms, cleanFilters));
     } else {
       tasks.push(
         queryMcpCatalogEndpoint({
@@ -882,6 +1280,7 @@ export async function runMultiPlatformCheck(params: {
           apiKey: cfg.apiKey,
           authScheme: cfg.authScheme || 'bearer',
           searchTerms,
+          filters: cleanFilters,
         })
       );
     }
@@ -913,6 +1312,8 @@ export async function runMultiPlatformCheck(params: {
     });
     const gpPrices = sortedOffers.map((o) => o.guestPostPrice).filter((p) => p > 0);
     const liPrices = sortedOffers.map((o) => o.linkInsertionPrice).filter((p) => p > 0);
+    const swMax = Math.max(...sortedOffers.map((o) => o.similarwebTraffic || 0), 0);
+    const ahMax = Math.max(...sortedOffers.map((o) => o.ahrefsTraffic || 0), 0);
 
     comparisons.push({
       domain,
@@ -924,6 +1325,8 @@ export async function runMultiPlatformCheck(params: {
       dr: Math.max(...sortedOffers.map((o) => o.dr || 0), 0),
       da: Math.max(...sortedOffers.map((o) => o.da || 0), 0),
       traffic: Math.max(...sortedOffers.map((o) => o.traffic || 0), 0),
+      similarwebTraffic: swMax > 0 ? swMax : undefined,
+      ahrefsTraffic: ahMax > 0 ? ahMax : undefined,
     });
   }
 

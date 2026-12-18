@@ -175,6 +175,8 @@ export interface PlatformOfferMatch {
   dr: number;
   da: number;
   traffic: number;
+  similarwebTraffic?: number;
+  ahrefsTraffic?: number;
   linkType: string;
   turnaroundDays?: number;
   niche?: string;
@@ -201,4 +203,6 @@ export interface DomainPlatformComparison {
   dr: number;
   da: number;
   traffic: number;
+  similarwebTraffic?: number;
+  ahrefsTraffic?: number;
 }

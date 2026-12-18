@@ -12,7 +12,9 @@ import {
   setWorkspaceGeminiKeys,
   type UserGeminiKeyEntry,
 } from './server/geminiPool.ts';
+import { placeMultiPlatformOrders } from './server/orderPlacer.ts';
 import { runMultiPlatformCheck, testCollaboratorToken } from './server/platformChecker.ts';
+import type { OrderBrief, OrderCartItem } from './src/types';
 
 dotenv.config();
 
@@ -1756,6 +1758,49 @@ async function createApp() {
     }
   });
 
+  // 20. Multi-Platform Direct Order Placement (Collaborator.pro API v2, Growwer API v1, Linkio & Custom MCPs)
+  app.post('/api/platforms/place-orders', async (req, res) => {
+    try {
+      const { brief, items, secrets } = req.body || {};
+      if (!brief || typeof brief !== 'object') {
+        res.status(400).json({ error: 'Order brief is required.' });
+        return;
+      }
+      if (!Array.isArray(items) || items.length === 0) {
+        res.status(400).json({ error: 'Add at least one website to your order cart.' });
+        return;
+      }
+      const cleanBrief: OrderBrief = {
+        targetUrl: String(brief.targetUrl || '').trim(),
+        anchorText: String(brief.anchorText || '').trim(),
+        articleTitle: String(brief.articleTitle || '').trim(),
+        articleHtml: String(brief.articleHtml || ''),
+        writingMode: brief.writingMode === 'supply_article' ? 'supply_article' : 'platform_writes',
+        linkingFromUrl: String(brief.linkingFromUrl || '').trim(),
+        notes: String(brief.notes || '').trim(),
+        completeCheckout: Boolean(brief.completeCheckout),
+      };
+      if (!cleanBrief.targetUrl || !cleanBrief.anchorText) {
+        res.status(400).json({ error: 'Target URL and Anchor Text are required.' });
+        return;
+      }
+
+      const results = await placeMultiPlatformOrders({
+        brief: cleanBrief,
+        items: items as OrderCartItem[],
+        secrets: (secrets && typeof secrets === 'object' ? secrets : {}) as Record<string, never>,
+      });
+      res.json({ ok: true, results });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Multi-platform order placement failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1775,6 +1820,14 @@ async function createApp() {
     console.log(`SemitynJournal server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Promise Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
 
 createApp().catch((err) => {
   console.error('Fatal server startup error:', err);

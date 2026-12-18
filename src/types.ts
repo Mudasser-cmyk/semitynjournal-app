@@ -192,6 +192,8 @@ export interface PlatformOfferMatch {
   language?: string;
   country?: string;
   listingUrl?: string;
+  remoteSiteId?: string;
+  remoteProjectId?: string;
 }
 
 export interface PlatformCheckDiagnostic {
@@ -215,3 +217,66 @@ export interface DomainPlatformComparison {
   similarwebTraffic?: number;
   ahrefsTraffic?: number;
 }
+
+export interface OrderCartItem {
+  id: string;
+  domain: string;
+  platformId: string;
+  platformName: string;
+  orderType: 'guest_post' | 'link_insertion';
+  price: number;
+  currency: string;
+  dr: number;
+  da: number;
+  traffic: number;
+  listingUrl?: string;
+  remoteSiteId?: string;
+  remoteProjectId?: string;
+}
+
+export interface OrderBrief {
+  targetUrl: string;
+  anchorText: string;
+  articleTitle: string;
+  articleHtml: string;
+  writingMode: 'platform_writes' | 'supply_article';
+  linkingFromUrl: string;
+  notes: string;
+  completeCheckout: boolean;
+}
+
+export type PlatformOrderItemStatus =
+  | 'submitted'
+  | 'in_cart'
+  | 'estimated'
+  | 'manual_checkout'
+  | 'failed';
+
+export interface PlatformOrderItemResult {
+  cartItemId: string;
+  domain: string;
+  platformId: string;
+  platformName: string;
+  orderType: 'guest_post' | 'link_insertion';
+  price: number;
+  currency: string;
+  status: PlatformOrderItemStatus;
+  externalOrderId?: string;
+  message: string;
+  checkoutUrl?: string;
+}
+
+export interface MarketplaceOrderBatch {
+  id: string;
+  ownerId: string;
+  targetUrl: string;
+  anchorText: string;
+  completeCheckout: boolean;
+  totalItems: number;
+  submittedCount: number;
+  totalEstimatedSpend: number;
+  currency: string;
+  results: PlatformOrderItemResult[];
+  createdAt?: unknown;
+}
+

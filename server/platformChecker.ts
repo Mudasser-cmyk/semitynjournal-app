@@ -287,6 +287,8 @@ function extractGenericOffers(
       language: typeof obj.language === 'string' ? obj.language : undefined,
       country,
       listingUrl: typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url) ? obj.url : undefined,
+      remoteSiteId:
+        obj.id != null ? String(obj.id) : obj.mediaId != null ? String(obj.mediaId) : undefined,
     });
   };
 
@@ -600,6 +602,7 @@ async function searchCollaboratorCatalog(
             language: (item.site_languages || []).map((l) => l.name).filter(Boolean).join(', '),
             country: (item.country || []).map((c) => c.name).filter(Boolean).join(', '),
             listingUrl: item.url || undefined,
+            remoteSiteId: item.id != null ? String(item.id) : undefined,
           });
         }
       }
@@ -852,7 +855,7 @@ async function searchGrowwerCatalog(
       items?: Array<Record<string, unknown>>;
     };
 
-    const parseGrowwerMedia = (item: Record<string, unknown>) => {
+    const parseGrowwerMedia = (item: Record<string, unknown>, projectId?: string) => {
       const dom = normalizeDomain(String(item.rootUrl || item.domain || item.url || ''));
       if (!dom) return;
       if (searchTerms.length > 0 && !searchTerms.some((t) => dom.includes(t) || t.includes(dom))) {
@@ -926,6 +929,8 @@ async function searchGrowwerCatalog(
         country: countryStr,
         language: typeof item.language === 'string' ? item.language : undefined,
         listingUrl: 'https://tool.growwer.com',
+        remoteSiteId: item.id != null ? String(item.id) : undefined,
+        remoteProjectId: projectId,
       });
     };
 
@@ -956,7 +961,7 @@ async function searchGrowwerCatalog(
               items?: Array<Record<string, unknown>>;
             };
             for (const item of buyerJson.items || []) {
-              parseGrowwerMedia(item);
+              parseGrowwerMedia(item, firstProjectId);
             }
           }
         }

@@ -20,6 +20,7 @@ import {
   Play,
   Puzzle,
   ScanSearch,
+  ShoppingBag,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -28,6 +29,7 @@ import { CampaignsView } from './components/CampaignsView';
 import { CheckPlatformView } from './components/CheckPlatformView';
 import { ExtensionHubView } from './components/ExtensionHubView';
 import { InventoryView } from './components/InventoryView';
+import { OrdersView } from './components/OrdersView';
 import { PlatformsView } from './components/PlatformsView';
 import { auth } from './firebase';
 import {
@@ -37,6 +39,7 @@ import {
   fetchCampaignItems,
   fetchCampaigns,
   fetchKnownPlatformSites,
+  fetchOrderBatches,
   fetchPlatforms,
   fetchSites,
   getPrivateSecrets,
@@ -45,6 +48,7 @@ import {
   removePlatform,
   removeSite,
   saveLinkedSheetConfig,
+  saveOrderBatch,
   savePlatform,
   savePrivateSecrets,
   updateCampaignItemAndTotals,
@@ -56,9 +60,12 @@ import type {
   CampaignRun,
   CustomLookupApiConfig,
   GeminiApiKeyConfig,
+  MarketplaceOrderBatch,
   OfferingType,
+  OrderCartItem,
   PlatformConfig,
   PlatformKnownSite,
+  PlatformOrderItemResult,
   PlatformSelectors,
   PublisherSite,
   QueueItemStatus,
@@ -69,6 +76,7 @@ import type {
 type NavSection =
   | 'inventory'
   | 'check'
+  | 'orders'
   | 'platforms'
   | 'campaigns'
   | 'api'
@@ -97,6 +105,8 @@ export default function App() {
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
   const [knownSites, setKnownSites] = useState<PlatformKnownSite[]>([]);
   const [campaigns, setCampaigns] = useState<CampaignRun[]>([]);
+  const [orderCartItems, setOrderCartItems] = useState<OrderCartItem[]>([]);
+  const [orderBatches, setOrderBatches] = useState<MarketplaceOrderBatch[]>([]);
   const [loadingData, setLoadingData] = useState(false);
   const [downloadingExt, setDownloadingExt] = useState(false);
   const [downloadError, setDownloadError] = useState('');
@@ -108,18 +118,21 @@ export default function App() {
     try {
       const wsProfile = await ensureUserWorkspace(uid, displayName);
       setProfile(wsProfile);
-      const [userSecrets, siteList, platformList, knownList, campaignList] = await Promise.all([
-        getPrivateSecrets(uid),
-        fetchSites(uid),
-        fetchPlatforms(uid),
-        fetchKnownPlatformSites(uid),
-        fetchCampaigns(uid),
-      ]);
+      const [userSecrets, siteList, platformList, knownList, campaignList, batchList] =
+        await Promise.all([
+          getPrivateSecrets(uid),
+          fetchSites(uid),
+          fetchPlatforms(uid),
+          fetchKnownPlatformSites(uid),
+          fetchCampaigns(uid),
+          fetchOrderBatches(uid),
+        ]);
       setSecrets(userSecrets);
       setSites(siteList);
       setPlatforms(platformList);
       setKnownSites(knownList);
       setCampaigns(campaignList);
+      setOrderBatches(batchList);
     } finally {
       setLoadingData(false);
     }
@@ -139,6 +152,7 @@ export default function App() {
         setPlatforms([]);
         setKnownSites([]);
         setCampaigns([]);
+        setOrderBatches([]);
       }
     });
     return unsub;
@@ -489,6 +503,11 @@ export default function App() {
   const navItems: Array<{ id: NavSection; label: string; icon: typeof Layers }> = [
     { id: 'inventory', label: 'Master Inventory', icon: Layers },
     { id: 'check', label: 'Check From Platform', icon: ScanSearch },
+    {
+      id: 'orders',
+      label: orderCartItems.length > 0 ? `Orders & Checkout (${orderCartItems.length})` : 'Orders & Checkout',
+      icon: ShoppingBag,
+    },
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
     { id: 'api', label: 'API & Quotas', icon: Activity },
@@ -498,11 +517,32 @@ export default function App() {
   const sectionTitle: Record<NavSection, string> = {
     inventory: 'Master Inventory',
     check: 'Check From Platform',
+    orders: 'Multi-Platform Orders & Checkout',
     platforms: 'Platforms & Duplicate Rules',
     campaigns: 'Campaign Runner',
     api: 'API & Daily Quotas',
     extension: 'Multi-Browser Extension & Keys',
   };
+
+  function handleAddToOrderCart(item: OrderCartItem) {
+    setOrderCartItems((prev) => {
+      const exists = prev.some((x) => x.id === item.id);
+      if (exists) return prev.filter((x) => x.id !== item.id);
+      return [...prev, item].slice(0, 50);
+    });
+  }
+
+  async function handleSaveOrderBatch(params: {
+    targetUrl: string;
+    anchorText: string;
+    completeCheckout: boolean;
+    results: PlatformOrderItemResult[];
+  }) {
+    if (!user) throw new Error('Not signed in');
+    const saved = await saveOrderBatch(user.uid, params);
+    setOrderBatches((prev) => [saved, ...prev]);
+    return saved;
+  }
 
   const syncToken = profile?.syncToken || '';
   const extensionZipHref = `/api/extension/download?token=${encodeURIComponent(
@@ -726,8 +766,30 @@ export default function App() {
             <CheckPlatformView
               secrets={secrets}
               sites={sites}
+              orderCartItems={orderCartItems}
+              onAddToOrderCart={handleAddToOrderCart}
+              onOpenOrders={() => setSection('orders')}
               onSaveSecrets={handleSaveSecrets}
               onSaveSite={handleSaveSite}
+            />
+          )}
+
+          {section === 'orders' && (
+            <OrdersView
+              cartItems={orderCartItems}
+              secrets={secrets}
+              orderBatches={orderBatches}
+              onRemoveCartItem={(id) =>
+                setOrderCartItems((prev) => prev.filter((x) => x.id !== id))
+              }
+              onUpdateCartItemType={(id, orderType) =>
+                setOrderCartItems((prev) =>
+                  prev.map((x) => (x.id === id ? { ...x, orderType } : x))
+                )
+              }
+              onClearCart={() => setOrderCartItems([])}
+              onSaveOrderBatch={handleSaveOrderBatch}
+              onGoToCheckPlatforms={() => setSection('check')}
             />
           )}
 

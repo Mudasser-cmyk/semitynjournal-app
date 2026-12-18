@@ -19,8 +19,10 @@ import type {
   CampaignRun,
   CustomLookupApiConfig,
   GeminiApiKeyConfig,
+  MarketplaceOrderBatch,
   PlatformConfig,
   PlatformKnownSite,
+  PlatformOrderItemResult,
   PlatformSelectors,
   PublisherSite,
   QueueItemStatus,
@@ -836,3 +838,86 @@ export async function markCampaignStatus(
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
+
+export async function fetchOrderBatches(uid: string): Promise<MarketplaceOrderBatch[]> {
+  const path = `users/${uid}/orders`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'orders'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<MarketplaceOrderBatch, 'id'>),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveOrderBatch(
+  uid: string,
+  params: {
+    targetUrl: string;
+    anchorText: string;
+    completeCheckout: boolean;
+    results: PlatformOrderItemResult[];
+  }
+): Promise<MarketplaceOrderBatch> {
+  const orderId = makeDocId('ord');
+  const path = `users/${uid}/orders/${orderId}`;
+  try {
+    const cleanResults = params.results.slice(0, 50).map((r) => ({
+      cartItemId: clampStr(r.cartItemId, 64),
+      domain: clampStr(r.domain, 200),
+      platformId: clampStr(r.platformId, 80),
+      platformName: clampStr(r.platformName, 100),
+      orderType: r.orderType === 'link_insertion' ? 'link_insertion' : 'guest_post',
+      price: clampNum(r.price, 0, 1000000),
+      currency: clampStr(r.currency || 'USD', 10) || 'USD',
+      status: r.status,
+      externalOrderId: clampStr(r.externalOrderId || '', 120),
+      message: clampStr(r.message, 400),
+      checkoutUrl: clampStr(r.checkoutUrl || '', 500),
+    }));
+    const submittedCount = cleanResults.filter(
+      (r) => r.status === 'submitted' || r.status === 'in_cart'
+    ).length;
+    const totalEstimatedSpend =
+      Math.round(cleanResults.reduce((acc, r) => acc + r.price, 0) * 100) / 100;
+    const currency = cleanResults[0]?.currency || 'USD';
+
+    await setDoc(doc(db, 'users', uid, 'orders', orderId), {
+      ownerId: uid,
+      targetUrl: clampStr(params.targetUrl, 500),
+      anchorText: clampStr(params.anchorText, 255),
+      completeCheckout: Boolean(params.completeCheckout),
+      totalItems: Math.max(1, cleanResults.length),
+      submittedCount,
+      totalEstimatedSpend,
+      currency,
+      results: cleanResults,
+      createdAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'other');
+
+    return {
+      id: orderId,
+      ownerId: uid,
+      targetUrl: clampStr(params.targetUrl, 500),
+      anchorText: clampStr(params.anchorText, 255),
+      completeCheckout: Boolean(params.completeCheckout),
+      totalItems: Math.max(1, cleanResults.length),
+      submittedCount,
+      totalEstimatedSpend,
+      currency,
+      results: cleanResults as PlatformOrderItemResult[],
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+

@@ -455,6 +455,61 @@
         }
       },
       "required": ["ownerId", "platformId", "domain", "listedPrice", "source", "lastCheckedAt"]
+    },
+    "MarketplaceOrderBatch": {
+      "title": "MarketplaceOrderBatch",
+      "description": "Multi-platform link-building order batch placed across Collaborator, Growwer, Linkio MCP, and other platforms.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "anchorText": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "completeCheckout": {
+          "type": "boolean"
+        },
+        "totalItems": {
+          "type": "number"
+        },
+        "submittedCount": {
+          "type": "number"
+        },
+        "totalEstimatedSpend": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "results": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "targetUrl",
+        "anchorText",
+        "completeCheckout",
+        "totalItems",
+        "submittedCount",
+        "totalEstimatedSpend",
+        "currency",
+        "results",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -485,6 +540,10 @@
     "/users/{userId}/platformSites/{recordId}": {
       "schema": { "$ref": "#/entities/PlatformKnownSite" },
       "description": "Registry of domains already known to exist on each platform."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/MarketplaceOrderBatch" },
+      "description": "Multi-platform buyer order batches and execution statuses."
     }
   }
 }

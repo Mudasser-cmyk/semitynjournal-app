@@ -236,6 +236,31 @@ service cloud.firestore {
         && data.lastCheckedAt is timestamp;
     }
 
+    function isValidOrderBatch(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'targetUrl', 'anchorText', 'completeCheckout',
+          'totalItems', 'submittedCount', 'totalEstimatedSpend',
+          'currency', 'results', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'targetUrl', 'anchorText', 'completeCheckout',
+          'totalItems', 'submittedCount', 'totalEstimatedSpend',
+          'currency', 'results', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.targetUrl is string && data.targetUrl.size() >= 4 && data.targetUrl.size() <= 500
+        && data.anchorText is string && data.anchorText.size() >= 1 && data.anchorText.size() <= 255
+        && data.completeCheckout is bool
+        && (data.totalItems is int || data.totalItems is float) && data.totalItems >= 1 && data.totalItems <= 50
+        && (data.submittedCount is int || data.submittedCount is float) && data.submittedCount >= 0
+        && (data.totalEstimatedSpend is int || data.totalEstimatedSpend is float) && data.totalEstimatedSpend >= 0
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.results is list && data.results.size() <= 50 && (data.results.size() == 0 || data.results[0] is map)
+        && data.createdAt is timestamp;
+    }
+
     // User profile workspace
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -405,6 +430,19 @@ service cloud.firestore {
           && incoming().lastCheckedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['listedPrice', 'source', 'lastCheckedAt']);
         allow delete: if isOwner(userId) && isValidId(recordId);
+      }
+
+      // Multi-Platform Buyer Order Batches
+      match /orders/{orderId} {
+        allow get: if isOwner(userId) && isValidId(orderId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(orderId)
+          && userDocExists(userId)
+          && isValidOrderBatch(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(orderId);
       }
     }
   }

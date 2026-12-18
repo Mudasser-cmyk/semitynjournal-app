@@ -6,6 +6,7 @@ import {
   Plus,
   ScanSearch,
   Settings2,
+  ShoppingBag,
   Trash2,
   X,
   XCircle,
@@ -15,6 +16,7 @@ import { normalizeDomain } from '../data/platformPresets';
 import type {
   CustomLookupApiConfig,
   DomainPlatformComparison,
+  OrderCartItem,
   PlatformCheckDiagnostic,
   PlatformOfferMatch,
   PublisherSite,
@@ -24,6 +26,9 @@ import type {
 interface CheckPlatformViewProps {
   secrets: UserIntegrationSecrets;
   sites: PublisherSite[];
+  orderCartItems?: OrderCartItem[];
+  onAddToOrderCart?: (item: OrderCartItem) => void;
+  onOpenOrders?: () => void;
   onSaveSecrets: (next: {
     growwerApiKey: string;
     linkioApiKey: string;
@@ -41,6 +46,9 @@ interface CheckPlatformViewProps {
 export function CheckPlatformView({
   secrets,
   sites,
+  orderCartItems = [],
+  onAddToOrderCart,
+  onOpenOrders,
   onSaveSecrets,
   onSaveSite,
 }: CheckPlatformViewProps) {
@@ -375,8 +383,62 @@ export function CheckPlatformView({
     }
   }
 
+  function isInOrderCart(domain: string, platformId: string): boolean {
+    const cleanDom = normalizeDomain(domain);
+    return orderCartItems.some(
+      (x) => normalizeDomain(x.domain) === cleanDom && x.platformId === platformId
+    );
+  }
+
+  function handleAddOfferToOrderCart(
+    comp: DomainPlatformComparison,
+    offer: PlatformOfferMatch
+  ) {
+    if (!onAddToOrderCart) return;
+    const defaultType =
+      offer.guestPostPrice > 0 || offer.linkInsertionPrice === 0
+        ? 'guest_post'
+        : 'link_insertion';
+    const pickedPrice =
+      defaultType === 'guest_post'
+        ? offer.guestPostPrice || offer.totalPrice || 0
+        : offer.linkInsertionPrice || 0;
+    onAddToOrderCart({
+      id: `${offer.platformId}_${normalizeDomain(comp.domain)}`,
+      domain: normalizeDomain(comp.domain),
+      platformId: offer.platformId,
+      platformName: offer.platformName,
+      orderType: defaultType,
+      price: pickedPrice,
+      currency: offer.currency || 'USD',
+      dr: offer.dr || comp.dr || 0,
+      da: offer.da || comp.da || 0,
+      traffic: offer.traffic || comp.traffic || 0,
+      listingUrl: offer.listingUrl,
+      remoteSiteId: offer.remoteSiteId,
+      remoteProjectId: offer.remoteProjectId,
+    });
+  }
+
   return (
     <div className="space-y-6">
+      {orderCartItems.length > 0 && onOpenOrders && (
+        <div className="bg-slate-900 text-white rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <ShoppingBag className="w-4 h-4 text-blue-300 shrink-0" />
+            <span>
+              <strong className="font-mono tabular-nums">{orderCartItems.length}</strong> site(s) in Multi-Platform Order Cart ({Array.from(new Set(orderCartItems.map((i) => i.platformName))).join(', ')})
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenOrders}
+            className="px-3.5 py-1.5 text-xs font-semibold text-slate-900 bg-white rounded-lg hover:bg-slate-100 whitespace-nowrap"
+          >
+            Open Multi-Platform Checkout
+          </button>
+        </div>
+      )}
       {/* Main Search Card */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -955,7 +1017,22 @@ export function CheckPlatformView({
                           </div>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                        {onAddToOrderCart && comp.offers[0] && (
+                          <button
+                            type="button"
+                            onClick={() => handleAddOfferToOrderCart(comp, comp.offers[0])}
+                            className={`px-2.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap ${
+                              isInOrderCart(comp.domain, comp.offers[0].platformId)
+                                ? 'text-emerald-800 bg-emerald-50 border border-emerald-200'
+                                : 'text-slate-800 bg-slate-100 hover:bg-slate-200'
+                            }`}
+                          >
+                            {isInOrderCart(comp.domain, comp.offers[0].platformId)
+                              ? 'In Order Cart'
+                              : `+ Order (${comp.offers[0].platformName})`}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1082,7 +1159,22 @@ export function CheckPlatformView({
                           {offer.linkType}
                           {offer.turnaroundDays ? ` · ${offer.turnaroundDays}d` : ''}
                         </td>
-                        <td className="py-3 px-3 text-right whitespace-nowrap space-x-2">
+                        <td className="py-3 px-3 text-right whitespace-nowrap space-x-2.5">
+                          {onAddToOrderCart && (
+                            <button
+                              type="button"
+                              onClick={() => handleAddOfferToOrderCart(selectedComparison, offer)}
+                              className={`px-2.5 py-1 text-xs font-medium rounded ${
+                                isInOrderCart(selectedComparison.domain, offer.platformId)
+                                  ? 'text-emerald-800 bg-emerald-50 border border-emerald-200'
+                                  : 'text-white bg-slate-900 hover:bg-slate-800'
+                              }`}
+                            >
+                              {isInOrderCart(selectedComparison.domain, offer.platformId)
+                                ? 'Added to Order'
+                                : '+ Order Here'}
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={savingToInventory}

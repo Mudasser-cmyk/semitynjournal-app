@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.8.0',
+    version: '2.9.0',
     description:
       'Multi-platform 1-by-1 publisher auto-uploader with seamless multi-page 1-click step recorder, SPA wizard resume, searchable dropdowns, and AI category matching.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -598,6 +598,13 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
+function getBaseDomain(host) {
+  const clean = String(host || '').toLowerCase().replace(/^www\\./, '').trim();
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length <= 2) return clean;
+  return parts.slice(-2).join('.');
+}
+
 async function ensureAddSiteFormReady(tabId, platform) {
   const addUrl = (platform?.addSiteUrl || '').trim();
   if (!addUrl) return;
@@ -607,6 +614,16 @@ async function ensureAddSiteFormReady(tabId, platform) {
     const targetClean = addUrl.split('#')[0].replace(/\\/+$/, '');
     const targetHost = new URL(targetClean).hostname;
     const currentHost = currentUrl.startsWith('http') ? new URL(currentUrl).hostname : '';
+    const sameSite = currentHost && (currentHost === targetHost || getBaseDomain(currentHost) === getBaseDomain(targetHost));
+
+    // If user is already on this platform's domain and an Add Site form is visible on screen, NEVER navigate away
+    if (sameSite) {
+      try {
+        const probe = await sendMessageToTabSafe(tabId, { type: 'HAS_FORM_INPUTS' });
+        if (probe && probe.hasForm) return;
+      } catch {}
+    }
+
     const onTargetPage = currentUrl.includes(targetClean) || (currentHost === targetHost && currentUrl.endsWith(new URL(targetClean).pathname));
     if (!onTargetPage) {
       await chrome.tabs.update(tabId, { url: addUrl });
@@ -1778,6 +1795,63 @@ loadLocalState();
     return rect.width > 0 && rect.height > 0 && !el.disabled && el.type !== 'hidden';
   }
 
+  function isSafeFormElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest('header, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], #__sj_recorder_bar, #__sj_floating_toast')) {
+      return false;
+    }
+    const tag = (el.tagName || '').toLowerCase();
+    const txt = (el.textContent || el.value || el.getAttribute('aria-label') || '').toLowerCase().trim();
+    if (/\\b(log\\s*out|sign\\s*out|logout|signout|sign\\s*in|login|exit|delete\\s+account)\\b/i.test(txt)) {
+      return false;
+    }
+    if (tag === 'a') {
+      const href = (el.getAttribute('href') || '').toLowerCase();
+      if (href && (href.includes('logout') || href.includes('signout') || href.includes('sign-out') || href.includes('/login'))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isLikelySearchOrCategoryInput(el, lbl) {
+    if (!el) return false;
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+    const name = (el.getAttribute('name') || '').toLowerCase();
+    const id = (el.getAttribute('id') || '').toLowerCase();
+    const ownText = [type, ph, aria, name, id].join(' ');
+    if (type === 'search') return true;
+    if (/\\b(search|filter|find)\\b|categor|niche|topic|tag/i.test(ownText) && !/domain|url|website/i.test(ownText)) {
+      return true;
+    }
+    const cleanLbl = String(lbl || '').toLowerCase();
+    if (/broad categor|specific niche|search categor|filter categor|select.*categor/i.test(cleanLbl) && !/website domain|root url|domain \\*|url \\*/i.test(cleanLbl)) {
+      return true;
+    }
+    return false;
+  }
+
+  function findSectionHeadingText(el) {
+    if (!el) return '';
+    let cur = el.parentElement;
+    for (let depth = 0; depth < 4 && cur && cur !== document.body; depth++) {
+      const directTitle = Array.from(cur.children).find(ch => {
+        if (ch.contains(el)) return false;
+        const t = (ch.textContent || '').trim();
+        return t.length > 0 && t.length < 90;
+      });
+      if (directTitle) {
+        const heading = directTitle.querySelector('label, h2, h3, h4, strong, p, span') || directTitle;
+        const t = (heading.textContent || '').trim();
+        if (t && t.length < 90) return t;
+      }
+      cur = cur.parentElement;
+    }
+    return '';
+  }
+
   function findLabelText(el) {
     const id = el.getAttribute('id');
     let txt = '';
@@ -1794,8 +1868,13 @@ loadLocalState();
 
     let cursor = el.parentElement;
     for (let depth = 0; depth < 3 && cursor && txt.trim().length === 0; depth++) {
-      const nearLabel = cursor.querySelector('label, .label, .form-label, legend, h1, h2, h3, h4, strong');
-      if (nearLabel) txt += ' ' + nearLabel.textContent;
+      // Stop climbing if container wraps multiple distinct input fields (avoid grabbing unrelated outer card titles)
+      const fieldCount = cursor.querySelectorAll('input:not([type="hidden"]), select, textarea').length;
+      if (depth > 0 && fieldCount > 2) break;
+      const nearLabel = cursor.querySelector('label, .label, .form-label, legend, strong, p, span');
+      if (nearLabel && !nearLabel.contains(el) && (nearLabel.textContent || '').trim().length < 100) {
+        txt += ' ' + nearLabel.textContent;
+      }
       cursor = cursor.parentElement;
     }
 
@@ -2140,6 +2219,47 @@ loadLocalState();
     return 'Blog';
   }
 
+  function isPillElementActive(el) {
+    if (!el) return false;
+    if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') {
+      return true;
+    }
+    const cls = String(el.className || '').toLowerCase();
+    if (/\\b(active|selected|is-active|is-selected)\\b/.test(cls)) return true;
+    try {
+      const bg = window.getComputedStyle(el).backgroundColor || '';
+      // Non-white/non-transparent tinted fill (e.g. bg-blue-100 / bg-blue-500 / rgb(219, 234, 254))
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && bg !== 'rgb(255, 255, 255)' && bg !== 'rgb(248, 250, 252)' && bg !== 'rgb(249, 250, 251)') {
+        const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+        if (m) {
+          const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+          if (b - r >= 20 || r - b >= 20 || (r < 220 && g < 220 && b < 245)) return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  function findPillGroupContainer(headingKeywords) {
+    const headings = Array.from(document.querySelectorAll('label, h2, h3, h4, strong, p, div')).filter(el => {
+      if (!isVisible(el) || !isSafeFormElement(el)) return false;
+      const t = (el.textContent || '').toLowerCase().trim();
+      return t.length > 0 && t.length < 90 && headingKeywords.some(kw => t.includes(kw));
+    });
+    for (const h of headings) {
+      let cur = h.parentElement;
+      for (let d = 0; d < 3 && cur && cur !== document.body; d++) {
+        const btns = Array.from(cur.querySelectorAll('button, [role="button"], [role="radio"], [role="checkbox"]'))
+          .filter(b => isVisible(b) && isSafeFormElement(b) && (b.textContent || '').trim().length > 0 && (b.textContent || '').trim().length < 50);
+        if (btns.length >= 2) {
+          return { container: cur, pills: btns };
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return null;
+  }
+
   async function selectSiteTypeOnPage(site, targetHint, platformId) {
     const desiredType = inferSiteTypeValue(site, targetHint);
     const desiredList = [desiredType, desiredType === 'SaaS' ? 'Software' : 'Blog', 'Editorial', 'Website'];
@@ -2147,28 +2267,84 @@ loadLocalState();
     const typeField = findField(
       targetHint,
       ['site type', 'website type', 'media type', 'typology', 'platform type', 'kind of site'],
-      'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], input'
+      'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"]'
     );
     if (typeField) {
       const ok = await selectCustomOrSearchableDropdown(typeField, 'siteType', desiredList, site, platformId, true);
       if (ok) return true;
     }
 
-    // Check clickable pill cards / radio buttons labeled Blog, SaaS, News, Magazine
-    const clickables = Array.from(
-      document.querySelectorAll('button, label, [role="radio"], [role="button"], input[type="radio"]')
-    ).filter(isVisible);
-    const targetLower = desiredType.toLowerCase();
-    const directBtn = clickables.find(el => {
-      const txt = (el.textContent || findLabelText(el) || '').toLowerCase().trim();
-      return txt === targetLower || (txt.length < 30 && txt.includes(targetLower));
+    // Scope clickable pill search strictly to Website Type container if available
+    const group = findPillGroupContainer(['website type', 'site type', 'kind of website', 'typology', 'media type']);
+    const clickables = group
+      ? group.pills
+      : Array.from(document.querySelectorAll('main button, form button, [role="radio"]'))
+          .filter(el => isVisible(el) && isSafeFormElement(el) && (el.textContent || '').trim().length < 30);
+
+    if (group && group.pills.some(isPillElementActive)) {
+      return true;
+    }
+
+    const targetLower = desiredType.toLowerCase().trim();
+    const exactBtn = clickables.find(el => (el.textContent || '').toLowerCase().trim() === targetLower);
+    const fallbackBtn = exactBtn || clickables.find(el => {
+      const txt = (el.textContent || '').toLowerCase().trim();
+      return txt.length > 0 && txt.length < 30 && txt.includes(targetLower);
     });
-    if (directBtn) {
-      clickElementRealistic(directBtn);
+    if (fallbackBtn) {
+      if (!isPillElementActive(fallbackBtn)) {
+        clickElementRealistic(fallbackBtn);
+        await waitMs(220);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async function selectCategoryPillsOnPage(site, targetHint, platformId) {
+    const hintStr = String(targetHint || '').trim();
+    const isSpecificHeading = /broad|specific|categor|niche|topic/i.test(hintStr);
+    const kws = isSpecificHeading
+      ? [hintStr.toLowerCase(), 'broad categor', 'categor', 'niche', 'topic']
+      : ['broad categor', 'general topics', 'categor', 'specific niche', 'niche'];
+    const group = findPillGroupContainer(kws);
+    if (!group || group.pills.length === 0) return false;
+
+    if (group.pills.some(isPillElementActive)) {
+      return true;
+    }
+
+    const pillTexts = group.pills.map(p => (p.textContent || '').trim());
+    const desired = [site.niche || '', !isSpecificHeading ? hintStr : '', 'technology', 'business', 'general', 'news'].filter(Boolean);
+    const matches = await resolveBestOptionTexts('category', pillTexts, desired, site, platformId);
+
+    for (const m of matches) {
+      const mLower = String(m || '').toLowerCase().trim();
+      const hit = group.pills.find(p => (p.textContent || '').toLowerCase().trim() === mLower) ||
+        group.pills.find(p => mLower && (p.textContent || '').toLowerCase().includes(mLower));
+      if (hit) {
+        clickElementRealistic(hit);
+        await waitMs(220);
+        return true;
+      }
+    }
+
+    const generalPill = group.pills.find(p => /general|business|tech|news|blog/i.test(p.textContent || '')) || group.pills[0];
+    if (generalPill) {
+      clickElementRealistic(generalPill);
       await waitMs(220);
       return true;
     }
     return false;
+  }
+
+  function isStableCssSelector(selectorStr) {
+    if (!selectorStr || typeof selectorStr !== 'string') return false;
+    const s = selectorStr.trim();
+    if (!s) return false;
+    // Reject fragile positional paths like div > div:nth-of-type(2) > button
+    if (/:nth-of-type|:nth-child/i.test(s)) return false;
+    return /^(#|input\\[|select\\[|textarea\\[|button\\[|\\[data-testid|a\\[)/i.test(s);
   }
 
   function tryQuerySelector(selectorStr) {
@@ -2177,19 +2353,28 @@ loadLocalState();
     if (!trimmed) return null;
     try {
       const el = document.querySelector(trimmed);
-      if (el && isVisible(el)) return el;
+      if (el && isVisible(el) && isSafeFormElement(el)) return el;
     } catch {
       // Not a CSS selector (likely natural label text from AI step)
     }
     return null;
   }
 
-  function findField(customSelector, keywords, allowedTags) {
+  function findField(customSelector, keywords, allowedTags, opts) {
+    const excludeSearch = Boolean(opts && opts.excludeSearch);
     const explicit = tryQuerySelector(customSelector);
-    if (explicit) return explicit;
+    if (explicit) {
+      if (!excludeSearch || !isLikelySearchOrCategoryInput(explicit, findLabelText(explicit))) {
+        return explicit;
+      }
+    }
     const tagList = allowedTags || 'input, textarea, select, [role="combobox"], [aria-haspopup="listbox"]';
-    const candidates = Array.from(document.querySelectorAll(tagList)).filter(isVisible);
-    const kws = [...(customSelector ? [String(customSelector).toLowerCase()] : []), ...(keywords || [])];
+    const candidates = Array.from(document.querySelectorAll(tagList)).filter(el => {
+      if (!isVisible(el) || !isSafeFormElement(el)) return false;
+      if (excludeSearch && isLikelySearchOrCategoryInput(el, findLabelText(el))) return false;
+      return true;
+    });
+    const kws = [...(customSelector && !isStableCssSelector(customSelector) ? [String(customSelector).toLowerCase()] : []), ...(keywords || [])];
     for (const kw of kws) {
       if (!kw) continue;
       const match = candidates.find(el => findLabelText(el).includes(kw));
@@ -2198,18 +2383,46 @@ loadLocalState();
     return null;
   }
 
-  function findButtonByHint(selectorOrLabel) {
-    const explicit = tryQuerySelector(selectorOrLabel);
-    if (explicit) return explicit;
-    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a.btn, [role="button"]')).filter(isVisible);
-    const hint = String(selectorOrLabel || '').toLowerCase().trim();
-    if (hint) {
-      const byText = buttons.find(b => (b.textContent || b.value || b.getAttribute('aria-label') || '').toLowerCase().includes(hint));
-      if (byText) return byText;
+  function findButtonByHint(selectorOrLabel, valueHint) {
+    const hintText = String(valueHint || '').toLowerCase().trim();
+    const rawTarget = String(selectorOrLabel || '').trim();
+
+    if (rawTarget.startsWith('near_field:')) {
+      const fieldKw = rawTarget.slice('near_field:'.length).toLowerCase();
+      const nearInp = findField('', [fieldKw], 'input', { excludeSearch: true });
+      if (nearInp && nearInp.parentElement) {
+        const siblingBtn = Array.from(nearInp.parentElement.querySelectorAll('button, [role="button"]'))
+          .find(b => isVisible(b) && isSafeFormElement(b));
+        if (siblingBtn) return siblingBtn;
+      }
     }
-    const submitKeywords = ['save', 'submit', 'add site', 'add website', 'create', 'publish', 'continuar', 'guardar', 'next', 'continue'];
+
+    const explicit = tryQuerySelector(rawTarget);
+    if (explicit) {
+      const expTxt = (explicit.textContent || explicit.value || explicit.getAttribute('aria-label') || '').toLowerCase().trim();
+      // Only trust fragile positional selectors if the button's text still matches expected hint
+      if (isStableCssSelector(rawTarget) || !hintText || expTxt.includes(hintText) || hintText.includes(expTxt)) {
+        return explicit;
+      }
+    }
+
+    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a.btn, [role="button"]'))
+      .filter(b => isVisible(b) && isSafeFormElement(b));
+
+    const searchHint = hintText || (!isStableCssSelector(rawTarget) && !rawTarget.includes('>') ? rawTarget.toLowerCase() : '');
+    if (searchHint) {
+      const exactMatch = buttons.find(b => (b.textContent || b.value || b.getAttribute('aria-label') || '').toLowerCase().trim() === searchHint);
+      if (exactMatch) return exactMatch;
+      const partialMatch = buttons.find(b => (b.textContent || b.value || b.getAttribute('aria-label') || '').toLowerCase().includes(searchHint));
+      if (partialMatch) return partialMatch;
+    }
+
+    const submitKeywords = ['next', 'continue', 'save', 'submit', 'add site', 'add website', 'create', 'publish', 'continuar', 'guardar', 'finish'];
     for (const kw of submitKeywords) {
-      const btn = buttons.find(b => (b.textContent || b.value || '').toLowerCase().includes(kw));
+      const btn = buttons.find(b => {
+        const t = (b.textContent || b.value || '').toLowerCase().trim();
+        return t === kw || (t.length < 32 && t.includes(kw));
+      });
       if (btn) return btn;
     }
     return buttons.find(b => b.type === 'submit') || null;
@@ -2224,7 +2437,7 @@ loadLocalState();
     const targetTxt = String(valueHint || labelOrSelector || '').toLowerCase().trim();
     const clickables = Array.from(
       document.querySelectorAll('input[type="radio"], input[type="checkbox"], button[role="switch"], [role="radio"], label, button')
-    ).filter(isVisible);
+    ).filter(el => isVisible(el) && isSafeFormElement(el));
 
     for (const el of clickables) {
       const nearText = (el.textContent || findLabelText(el) || '').toLowerCase().trim();
@@ -2292,18 +2505,32 @@ loadLocalState();
     }
   }
 
-  async function waitForField(customSelector, keywords, allowedTags, timeoutMs = 4500) {
+  async function waitForField(customSelector, keywords, allowedTags, timeoutMs = 4500, opts = undefined) {
     const deadline = Date.now() + timeoutMs;
-    let found = findField(customSelector, keywords, allowedTags);
+    let found = findField(customSelector, keywords, allowedTags, opts);
     while (!found && Date.now() < deadline) {
       await waitMs(220);
-      found = findField(customSelector, keywords, allowedTags);
+      found = findField(customSelector, keywords, allowedTags, opts);
     }
     return found;
   }
 
+  function findVisibleFormValidationError() {
+    const errNodes = Array.from(
+      document.querySelectorAll('[aria-invalid="true"], .is-invalid, .invalid-feedback, .field-error, .text-red-500, .text-red-600, .text-danger, [role="alert"]')
+    ).filter(el => isVisible(el) && isSafeFormElement(el));
+    for (const el of errNodes) {
+      const t = (el.textContent || '').trim();
+      if (/please select|required|invalid|missing|at least one|error/i.test(t) || el.getAttribute('aria-invalid') === 'true') {
+        return t || 'Required field missing';
+      }
+    }
+    return '';
+  }
+
   async function executeConfiguredSteps(steps, site, sel, autoSave, platformId, startStepIndex = 0) {
     let clickedSubmitInSteps = false;
+    let blockedValidationError = '';
     for (let i = Math.max(0, startStepIndex); i < steps.length; i++) {
       const step = steps[i] || {};
       const action = step.action;
@@ -2315,24 +2542,27 @@ loadLocalState();
         continue;
       }
       if (action === 'fill_url') {
-        const el = await waitForField(target || sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input');
+        const el = await waitForField(target || sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url', 'site'], 'input', 4500, { excludeSearch: true });
         if (el) setNativeValue(el, site.url || ('https://' + site.domain));
       } else if (action === 'fill_gp_price') {
-        const el = await waitForField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input');
+        const el = await waitForField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input', 4500, { excludeSearch: true });
         if (el && Number(site.guestPostPrice) > 0) setNativeValue(el, site.guestPostPrice);
       } else if (action === 'fill_li_price') {
-        const el = await waitForField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
+        const el = await waitForField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input', 4500, { excludeSearch: true });
         if (el && Number(site.linkInsertionPrice) > 0) setNativeValue(el, site.linkInsertionPrice);
       } else if (action === 'select_site_type') {
-        await selectSiteTypeOnPage(site, target || hint, platformId);
+        await selectSiteTypeOnPage(site, hint || target, platformId);
       } else if (action === 'select_niche') {
-        const el = await waitForField(
-          target || sel.nicheInput,
-          ['niche', 'category', 'topic', 'categor', 'typology'],
-          'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
-        );
-        if (el) {
-          await selectCustomOrSearchableDropdown(el, 'category', [site.niche || '', hint, 'general'], site, platformId, true);
+        const pickedPill = await selectCategoryPillsOnPage(site, target || hint, platformId);
+        if (!pickedPill) {
+          const el = await waitForField(
+            target || sel.nicheInput,
+            ['niche', 'category', 'topic', 'categor', 'typology'],
+            'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
+          );
+          if (el) {
+            await selectCustomOrSearchableDropdown(el, 'category', [site.niche || '', hint, 'general'], site, platformId, true);
+          }
         }
       } else if (action === 'select_language') {
         const el = await waitForField(target || sel.languageInput, ['language', 'lang', 'idioma'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
@@ -2352,7 +2582,7 @@ loadLocalState();
           clickToggleOrRadio(target, hint || site.linkType || 'yes');
         }
       } else if (action === 'fill_notes') {
-        const el = await waitForField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input');
+        const el = await waitForField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input', 4500, { excludeSearch: true });
         if (el && (site.editorialNotes || hint)) setNativeValue(el, site.editorialNotes || hint);
       } else if (action === 'click_toggle_or_radio') {
         clickToggleOrRadio(target, hint);
@@ -2360,7 +2590,12 @@ loadLocalState();
         const isLastStep = i === steps.length - 1;
         const looksLikeFinalSave = /save|submit|finish|publish|create|guardar|add site|add website|confirm|done/i.test(target + ' ' + hint);
         if (isLastStep && looksLikeFinalSave && !autoSave) continue;
-        const btn = findButtonByHint(target || hint || sel.submitButton);
+        // Before advancing wizard with Next/Continue, ensure pills/categories aren't missing
+        if (!isLastStep && /next|continue|continuar/i.test(target + ' ' + hint)) {
+          await selectSiteTypeOnPage(site, '', platformId);
+          await selectCategoryPillsOnPage(site, '', platformId);
+        }
+        const btn = findButtonByHint(target || hint || sel.submitButton, hint);
         if (btn) {
           if (!isLastStep) {
             try {
@@ -2375,10 +2610,15 @@ loadLocalState();
           if (looksLikeFinalSave && isLastStep) {
             clickedSubmitInSteps = true;
           } else {
-            await waitMs(1250);
+            await waitMs(1100);
             try {
               await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
             } catch {}
+            const vErr = findVisibleFormValidationError();
+            if (vErr) {
+              blockedValidationError = vErr;
+              break;
+            }
           }
         }
       }
@@ -2389,7 +2629,7 @@ loadLocalState();
         await waitMs(300);
       }
     }
-    return clickedSubmitInSteps;
+    return { clickedSubmit: clickedSubmitInSteps, blockedValidationError };
   }
 
   function extractDomains(rowSelector) {
@@ -2538,25 +2778,28 @@ loadLocalState();
   }
 
   function recordFieldElementChange(el) {
-    if (!el || el.closest('#__sj_recorder_bar') || el.closest('#__sj_floating_toast')) return;
+    if (!el || !isSafeFormElement(el)) return;
     if (isDropdownSearchInput(el)) return;
     const tag = (el.tagName || '').toLowerCase();
     const lbl = findLabelText(el);
+    if (tag === 'input' && isLikelySearchOrCategoryInput(el, lbl)) return;
+
     const sel = buildUniqueSelector(el);
+    const stableSel = isStableCssSelector(sel) ? sel : '';
     const val = String(el.value || '').trim();
 
     if (tag === 'select') {
       const chosenText = el.options?.[el.selectedIndex]?.text || val;
       if (/typolog|site type|media type|website type/i.test(lbl)) {
-        pushRecordedStep('select_site_type', sel || lbl, chosenText);
+        pushRecordedStep('select_site_type', stableSel || lbl, chosenText);
       } else if (/language|idioma|lang/i.test(lbl)) {
-        pushRecordedStep('select_language', sel || lbl, chosenText, 'languageInput', sel);
+        pushRecordedStep('select_language', stableSel || lbl, chosenText, 'languageInput', stableSel);
       } else if (/country|pais|país|region|geo/i.test(lbl)) {
-        pushRecordedStep('select_country', sel || lbl, chosenText);
+        pushRecordedStep('select_country', stableSel || lbl, chosenText);
       } else if (/dofollow|link type|sponsored|follow/i.test(lbl)) {
-        pushRecordedStep('select_link_type', sel || lbl, chosenText);
+        pushRecordedStep('select_link_type', stableSel || lbl, chosenText);
       } else {
-        pushRecordedStep('select_niche', sel || lbl, chosenText, 'nicheInput', sel);
+        pushRecordedStep('select_niche', stableSel || lbl, chosenText, 'nicheInput', stableSel);
       }
       return;
     }
@@ -2564,19 +2807,19 @@ loadLocalState();
     if ((tag === 'input' || tag === 'textarea') && el.type !== 'radio' && el.type !== 'checkbox' && el.type !== 'submit' && el.type !== 'button') {
       if (!val) return;
       if (/insertion|niche edit|link addition|li price/i.test(lbl)) {
-        pushRecordedStep('fill_li_price', sel || lbl, val, 'liPriceInput', sel);
+        pushRecordedStep('fill_li_price', stableSel || lbl, val, 'liPriceInput', stableSel);
       } else if (/price|precio|cost|tarifa|fee|guest post|article|post/i.test(lbl) || (el.type === 'number' && Number(val) > 0 && !/url|domain/i.test(lbl))) {
-        pushRecordedStep('fill_gp_price', sel || lbl, val, 'gpPriceInput', sel);
-      } else if (/url|domain|website|site|portal/i.test(lbl) || /^https?:\\/\\/|\\.[a-z]{2,}$/i.test(val)) {
-        pushRecordedStep('fill_url', sel || lbl, '', 'urlInput', sel);
+        pushRecordedStep('fill_gp_price', stableSel || lbl, val, 'gpPriceInput', stableSel);
+      } else if (/domain|root url|website url|site url|url|portal/i.test(lbl) || /^https?:\\/\\/|\\.[a-z]{2,}$/i.test(val)) {
+        pushRecordedStep('fill_url', stableSel || 'Website Domain', '', 'urlInput', stableSel);
       } else if (/note|guideline|requirement|description|observ|rule/i.test(lbl) || tag === 'textarea') {
-        pushRecordedStep('fill_notes', sel || lbl, '', 'notesInput', sel);
+        pushRecordedStep('fill_notes', stableSel || lbl, '', 'notesInput', stableSel);
       } else if (/categor|niche|topic/i.test(lbl)) {
-        pushRecordedStep('select_niche', sel || lbl, val, 'nicheInput', sel);
+        pushRecordedStep('select_niche', stableSel || lbl, val, 'nicheInput', stableSel);
       } else if (/language|lang/i.test(lbl)) {
-        pushRecordedStep('select_language', sel || lbl, val, 'languageInput', sel);
+        pushRecordedStep('select_language', stableSel || lbl, val, 'languageInput', stableSel);
       } else if (/country|pais/i.test(lbl)) {
-        pushRecordedStep('select_country', sel || lbl, val);
+        pushRecordedStep('select_country', stableSel || lbl, val);
       }
     }
   }
@@ -2589,7 +2832,7 @@ loadLocalState();
   document.addEventListener('click', (e) => {
     if (!isRecordingSteps) return;
     const rawTarget = e.target;
-    if (!rawTarget || rawTarget.closest('#__sj_recorder_bar') || rawTarget.closest('#__sj_floating_toast')) return;
+    if (!rawTarget || !isSafeFormElement(rawTarget)) return;
 
     const optEl = rawTarget.closest('[role="option"], .select2-results__option, .ant-select-item-option, [class*="select__option"], .MuiAutocomplete-option, .MuiMenuItem-root, .dropdown-menu.show .dropdown-item, [data-listbox] li, ul[role="menu"] li, .choices__item--selectable, .vs__dropdown-option, .ng-option');
     if (optEl) {
@@ -2616,28 +2859,48 @@ loadLocalState();
     }
 
     const radioOrSwitch = rawTarget.closest('input[type="radio"], input[type="checkbox"], button[role="switch"], [role="radio"]');
-    if (radioOrSwitch) {
+    if (radioOrSwitch && isSafeFormElement(radioOrSwitch)) {
       const lbl = findLabelText(radioOrSwitch);
       const sel = buildUniqueSelector(radioOrSwitch);
       const hint = (radioOrSwitch.textContent || lbl || 'Yes').trim().slice(0, 60);
-      pushRecordedStep('click_toggle_or_radio', sel || hint, hint);
+      pushRecordedStep('click_toggle_or_radio', (isStableCssSelector(sel) ? sel : hint), hint);
       return;
     }
 
     const btn = rawTarget.closest('button, input[type="submit"], a.btn, [role="button"]');
-    if (btn) {
+    if (btn && isSafeFormElement(btn)) {
       const activeEl = document.activeElement;
       if (activeEl && activeEl !== btn && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) {
         recordFieldElementChange(activeEl);
       }
       const txt = (btn.textContent || btn.value || btn.getAttribute('aria-label') || '').trim().slice(0, 60);
-      if (!txt) return;
+      const sectionHeading = findSectionHeadingText(btn);
       const sel = buildUniqueSelector(btn);
-      if (/^(blog|saas|news|magazine|editorial|software)$/i.test(txt)) {
-        pushRecordedStep('select_site_type', sel || txt, txt);
-      } else if (/next|continue|save|submit|create|publish|finish|add site|add website|guardar|continuar|confirm|done/i.test(txt)) {
+      const stableSel = isStableCssSelector(sel) ? sel : '';
+
+      // Handle icon-only button next to a known input (e.g. Domain Lookup magnifying glass icon)
+      if (!txt) {
+        const nearInp = btn.parentElement?.querySelector('input:not([type="hidden"])');
+        if (nearInp) {
+          const inpLbl = findLabelText(nearInp);
+          if (/domain|url|website/i.test(inpLbl)) {
+            pushRecordedStep('click_button', stableSel || 'near_field:Website Domain', 'Lookup');
+          }
+        }
+        return;
+      }
+
+      if (/website type|site type|kind of website|typology|media type/i.test(sectionHeading) || /^(blog|saas|news|magazine|editorial|software|agency|community|corporate|directory|e-commerce|educational|non-profit|reviews|service)$/i.test(txt)) {
+        pushRecordedStep('select_site_type', 'Website Type', txt);
+      } else if (/broad categor|specific niche|categor|niche|topic/i.test(sectionHeading)) {
+        pushRecordedStep('select_niche', sectionHeading || 'Broad Categories', txt);
+      } else if (/language|idioma/i.test(sectionHeading)) {
+        pushRecordedStep('select_language', sectionHeading || 'Language', txt);
+      } else if (/country|pais/i.test(sectionHeading)) {
+        pushRecordedStep('select_country', sectionHeading || 'Country', txt);
+      } else if (/next|continue|save|submit|create|publish|finish|add site|add website|guardar|continuar|confirm|done|offering/i.test(txt)) {
         const isFinal = /save|submit|create|publish|finish|guardar|add site|add website|confirm|done/i.test(txt);
-        pushRecordedStep('click_button', sel || txt, txt, isFinal ? 'submitButton' : '', isFinal ? sel : '');
+        pushRecordedStep('click_button', stableSel || txt, txt, isFinal ? 'submitButton' : '', stableSel || txt);
       }
     }
   }, true);
@@ -2666,6 +2929,13 @@ loadLocalState();
       return true;
     }
 
+    if (msg.type === 'HAS_FORM_INPUTS') {
+      const inputs = Array.from(document.querySelectorAll('form input, main input, form select, main select, form textarea'))
+        .filter(el => isVisible(el) && isSafeFormElement(el));
+      sendResponse({ ok: true, hasForm: inputs.length > 0 });
+      return true;
+    }
+
     if (msg.type === 'SCAN_DOMAINS') {
       sendResponse({ ok: true, domains: extractDomains(msg.rowSelector) });
       return true;
@@ -2674,12 +2944,12 @@ loadLocalState();
     if (msg.type === 'HIGHLIGHT_FIELDS') {
       const sel = msg.selectors || {};
       const fields = [
-        findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site'], 'input'),
-        findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input'),
-        findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion'], 'input'),
+        findField(sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url', 'site'], 'input', { excludeSearch: true }),
+        findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input', { excludeSearch: true }),
+        findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion'], 'input', { excludeSearch: true }),
         findField(sel.nicheInput, ['niche', 'category', 'topic', 'categor', 'typology'], 'input, select, [role="combobox"]'),
         findField(sel.languageInput, ['language', 'lang', 'idioma'], 'input, select, [role="combobox"]'),
-        findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input'),
+        findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input', { excludeSearch: true }),
         findButtonByHint(sel.submitButton)
       ].filter(Boolean);
 
@@ -2701,8 +2971,9 @@ loadLocalState();
         showPageToast('Filling ' + (site.domain || 'website') + '...', false);
 
         let clickedSubmit = false;
+        let blockedErr = '';
         if (steps.length > 0) {
-          clickedSubmit = await executeConfiguredSteps(
+          const stepRes = await executeConfiguredSteps(
             steps,
             site,
             sel,
@@ -2710,34 +2981,49 @@ loadLocalState();
             platformId,
             Number(msg.startStepIndex) || 0
           );
+          clickedSubmit = Boolean(stepRes?.clickedSubmit);
+          blockedErr = stepRes?.blockedValidationError || '';
         }
 
-        // Smart 2-pass fallback: URL -> Site Type (Blog/SaaS) -> Conditional Toggles -> Searchable Category/Language -> Prices
-        const urlField = findField(sel.urlInput, ['root url', 'example.com', 'website', 'domain', 'url', 'site', 'portal'], 'input');
+        if (blockedErr) {
+          showPageToast('Form needs selection: ' + blockedErr, true);
+          sendResponse({
+            ok: false,
+            needsManualReview: true,
+            error: blockedErr
+          });
+          return;
+        }
+
+        // Smart 2-pass fallback: URL -> Site Type (Blog/SaaS) -> Category Pills -> Conditional Toggles -> Searchable Category/Language -> Prices
+        const urlField = findField(sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url', 'site', 'portal'], 'input', { excludeSearch: true });
         if (urlField && !String(urlField.value || '').trim()) {
           setNativeValue(urlField, site.url || ('https://' + site.domain));
         }
 
         await selectSiteTypeOnPage(site, '', platformId);
+        const pickedCategoryPill = await selectCategoryPillsOnPage(site, '', platformId);
         await triggerConditionalTogglesAndDropdowns(site, platformId);
-        await waitMs(450);
+        await waitMs(400);
         await triggerConditionalTogglesAndDropdowns(site, platformId);
 
-        const gpField = findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'sponsored post', 'price', 'precio', 'cost', 'tarifa'], 'input');
-        const liField = findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input');
-        const nicheField = findField(
-          sel.nicheInput,
-          ['niche', 'category', 'topic', 'categor', 'typology'],
-          'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
-        );
+        const gpField = findField(sel.gpPriceInput, ['guest post', 'article price', 'post price', 'sponsored post', 'price', 'precio', 'cost', 'tarifa'], 'input', { excludeSearch: true });
+        const liField = findField(sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input', { excludeSearch: true });
+        const nicheField = !pickedCategoryPill
+          ? findField(
+              sel.nicheInput,
+              ['niche', 'category', 'topic', 'categor', 'typology'],
+              'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select'
+            )
+          : null;
         const langField = findField(
           sel.languageInput,
           ['language', 'lang', 'idioma'],
-          'select, [role="combobox"], [aria-haspopup="listbox"], input'
+          'select, [role="combobox"], [aria-haspopup="listbox"]'
         );
-        const notesField = findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description', 'rule', 'observ'], 'textarea, input');
+        const notesField = findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description', 'rule', 'observ'], 'textarea, input', { excludeSearch: true });
 
-        if (!urlField && !gpField && !nicheField && !clickedSubmit) {
+        if (!urlField && !gpField && !nicheField && !pickedCategoryPill && !clickedSubmit) {
           showPageToast('Open the Add Site form first (no visible URL/Price fields).', true);
           sendResponse({ ok: false, error: 'Open the platform Add Site form first (no URL/Price fields visible).' });
           return;
@@ -2762,10 +3048,10 @@ loadLocalState();
         if (!clickedSubmit) {
           const missing = [];
           if (urlField && !String(urlField.value || '').trim()) missing.push('URL');
-          if (!gpField && !liField) missing.push('Price (reveal Dofollow/Price step first)');
+          if (!gpField && !liField) missing.push('Price (Step 2 / Offering Details not open yet)');
           else if (gpField && !String(gpField.value || '').trim()) missing.push('Price');
 
-          const emptyRequiredSelects = Array.from(document.querySelectorAll('select[required]')).filter(el => isVisible(el) && !String(el.value || '').trim());
+          const emptyRequiredSelects = Array.from(document.querySelectorAll('select[required]')).filter(el => isVisible(el) && isSafeFormElement(el) && !String(el.value || '').trim());
           if (emptyRequiredSelects.length > 0) {
             emptyRequiredSelects.forEach(el => {
               el.style.outline = '2px solid #d97706';
@@ -2777,7 +3063,7 @@ loadLocalState();
           if (missing.length > 0) {
             const targetScroll = gpField || emptyRequiredSelects[0] || nicheField || urlField;
             if (targetScroll) targetScroll.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            const reviewErr = 'Needs manual step/selection: ' + missing.join(', ') + '. Complete & click Save, or record 1-by-1 steps in Platforms.';
+            const reviewErr = 'Needs manual step/selection: ' + missing.join(', ') + '. Complete & click Save, or re-record 1 site cleanly.';
             showPageToast(reviewErr, true);
             sendResponse({
               ok: false,
@@ -2794,16 +3080,13 @@ loadLocalState();
               clickedSubmit = true;
               await waitMs(800);
 
-              const visibleErrors = Array.from(
-                document.querySelectorAll('[aria-invalid="true"], .is-invalid, .invalid-feedback, .field-error, .text-red-500, .text-danger')
-              ).filter(el => isVisible(el) && (el.textContent || el.tagName === 'INPUT' || el.tagName === 'SELECT'));
-              if (visibleErrors.length > 0) {
-                visibleErrors[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-                showPageToast('Form highlighted required field(s). Complete & click Save, then Mark Added.', true);
+              const vErr = findVisibleFormValidationError();
+              if (vErr) {
+                showPageToast('Form validation: ' + vErr, true);
                 sendResponse({
                   ok: false,
                   needsManualReview: true,
-                  error: 'Form still has required fields/dropdowns highlighted. Complete them & click Save, then click Mark Added.'
+                  error: vErr
                 });
                 return;
               }
@@ -2820,7 +3103,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.8.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.9.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

@@ -45,6 +45,9 @@ export interface CustomLookupApiConfig {
   id: string;
   name: string;
   endpointUrl: string;
+  orderEndpointUrl?: string;
+  detailsEndpointUrl?: string;
+  websiteUrl?: string;
   apiKey: string;
   protocol: 'mcp' | 'rest_get';
   authScheme: 'bearer' | 'x_api_key';
@@ -278,5 +281,33 @@ export interface MarketplaceOrderBatch {
   currency: string;
   results: PlatformOrderItemResult[];
   createdAt?: unknown;
+}
+
+export interface PlatformOrderDetailItem {
+  id: string;
+  domain: string;
+  status: string;
+  price?: number;
+  currency?: string;
+  publishedUrl?: string;
+  anchorText?: string;
+  targetUrl?: string;
+  createdAt?: string;
+  note?: string;
+}
+
+export interface PlatformLiveDetailsResult {
+  platformId: string;
+  platformName: string;
+  ok: boolean;
+  sourceType: 'api' | 'mcp' | 'rest' | 'portal';
+  summary: string;
+  accountInfo?: string;
+  balanceText?: string;
+  projectsCount?: number;
+  cartCount?: number;
+  availableTools?: string[];
+  portalUrl?: string;
+  orders: PlatformOrderDetailItem[];
 }
 

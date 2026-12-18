@@ -18,6 +18,7 @@ import type {
   DomainPlatformComparison,
   OrderCartItem,
   PlatformCheckDiagnostic,
+  PlatformConfig,
   PlatformOfferMatch,
   PublisherSite,
   UserIntegrationSecrets,
@@ -26,6 +27,7 @@ import type {
 interface CheckPlatformViewProps {
   secrets: UserIntegrationSecrets;
   sites: PublisherSite[];
+  platforms?: PlatformConfig[];
   orderCartItems?: OrderCartItem[];
   onAddToOrderCart?: (item: OrderCartItem) => void;
   onOpenOrders?: () => void;
@@ -46,6 +48,7 @@ interface CheckPlatformViewProps {
 export function CheckPlatformView({
   secrets,
   sites,
+  platforms = [],
   orderCartItems = [],
   onAddToOrderCart,
   onOpenOrders,
@@ -98,6 +101,9 @@ export function CheckPlatformView({
   const [addingCustom, setAddingCustom] = useState(false);
   const [customName, setCustomName] = useState('');
   const [customUrl, setCustomUrl] = useState('');
+  const [customOrderUrl, setCustomOrderUrl] = useState('');
+  const [customDetailsUrl, setCustomDetailsUrl] = useState('');
+  const [customWebsiteUrl, setCustomWebsiteUrl] = useState('');
   const [customProtocol, setCustomProtocol] = useState<'mcp' | 'rest_get'>('mcp');
   const [customAuthScheme, setCustomAuthScheme] = useState<'bearer' | 'x_api_key'>('bearer');
   const [customApiKey, setCustomApiKey] = useState('');
@@ -180,6 +186,9 @@ export function CheckPlatformView({
       id: `custom_${Date.now().toString(36)}`,
       name: customName.trim().slice(0, 80),
       endpointUrl: customUrl.trim().slice(0, 500),
+      orderEndpointUrl: customOrderUrl.trim().slice(0, 500),
+      detailsEndpointUrl: customDetailsUrl.trim().slice(0, 500),
+      websiteUrl: customWebsiteUrl.trim().slice(0, 500),
       apiKey: customApiKey.trim().slice(0, 256),
       protocol: customProtocol,
       authScheme: customAuthScheme,
@@ -188,6 +197,9 @@ export function CheckPlatformView({
     setCustomApis((prev) => [...prev, next].slice(0, 15));
     setCustomName('');
     setCustomUrl('');
+    setCustomOrderUrl('');
+    setCustomDetailsUrl('');
+    setCustomWebsiteUrl('');
     setCustomApiKey('');
     setAddingCustom(false);
   }
@@ -462,12 +474,29 @@ export function CheckPlatformView({
 
         {/* Active Platforms Text Summary (Zero-Pill Clean Typographic Strip) */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs border-y border-slate-100 py-2.5">
-          <div className="text-slate-600">
-            <span className="font-medium text-slate-900 mr-2">Active Read Sources:</span>
-            {activePlatformNames.length > 0 ? (
-              <span>{activePlatformNames.join(' · ')}</span>
-            ) : (
-              <span className="text-amber-700">None configured yet — add a key below</span>
+          <div className="text-slate-600 space-y-0.5">
+            <div>
+              <span className="font-medium text-slate-900 mr-2">Active Read Sources:</span>
+              {activePlatformNames.length > 0 ? (
+                <span>{activePlatformNames.join(' · ')}</span>
+              ) : (
+                <span className="text-amber-700">None configured yet — add a key below</span>
+              )}
+            </div>
+            {platforms.length > 0 && (
+              <div className="text-[11px] text-slate-500">
+                <span className="font-medium text-slate-700 mr-1.5">Added Website Platforms ({platforms.length}):</span>
+                {platforms.map((p) => p.name).join(' · ')}
+                {onOpenOrders && (
+                  <button
+                    type="button"
+                    onClick={onOpenOrders}
+                    className="ml-2 text-blue-700 hover:underline font-medium"
+                  >
+                    Direct Order / Check Details →
+                  </button>
+                )}
+              </div>
             )}
           </div>
           <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
@@ -814,6 +843,33 @@ export function CheckPlatformView({
                   <option value="bearer">Authorization: Bearer</option>
                   <option value="x_api_key">Header: X-Api-Key</option>
                 </select>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <input
+                  type="url"
+                  value={customWebsiteUrl}
+                  onChange={(e) => setCustomWebsiteUrl(e.target.value)}
+                  placeholder="Portal / Checkout URL (optional)"
+                  className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                />
+                {customProtocol === 'rest_get' && (
+                  <>
+                    <input
+                      type="url"
+                      value={customOrderUrl}
+                      onChange={(e) => setCustomOrderUrl(e.target.value)}
+                      placeholder="Order POST API URL (optional)"
+                      className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                    />
+                    <input
+                      type="url"
+                      value={customDetailsUrl}
+                      onChange={(e) => setCustomDetailsUrl(e.target.value)}
+                      placeholder="Order Status GET API URL (optional)"
+                      className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                    />
+                  </>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <input

@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.7.0',
+    version: '2.8.0',
     description:
       'Multi-platform 1-by-1 publisher auto-uploader with seamless multi-page 1-click step recorder, SPA wizard resume, searchable dropdowns, and AI category matching.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -60,20 +60,20 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
     </header>
 
     <div class="tabs">
-      <button class="tab active" data-tab="runner">Campaign Runner</button>
-      <button class="tab" data-tab="setup">Sync &amp; Browser</button>
-      <button class="tab" data-tab="offline">JSON Bundle</button>
+      <button type="button" class="tab active" data-tab="runner">Campaign Runner</button>
+      <button type="button" class="tab" data-tab="setup">Sync &amp; Browser</button>
+      <button type="button" class="tab" data-tab="offline">JSON Bundle</button>
     </div>
 
     <section id="tab-runner" class="panel active">
       <div class="row-between">
-        <button id="syncBtn" class="btn btn-primary">Sync Active Queue</button>
-        <button id="scanBtn" class="btn btn-secondary">Scan Existing Sites</button>
+        <button type="button" id="syncBtn" class="btn btn-primary">Sync Platforms &amp; Queue</button>
+        <button type="button" id="scanBtn" class="btn btn-secondary">Scan Existing Sites</button>
       </div>
 
-      <label class="platform-picker-label">Active Platform Queue
+      <label class="platform-picker-label">Platform (Platforms &amp; Rules / Queues)
         <select id="platformSelect" class="platform-select">
-          <option value="">No queued platform yet</option>
+          <option value="">Sync to load platforms...</option>
         </select>
       </label>
 
@@ -97,10 +97,10 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
       </div>
 
       <div class="action-bar">
-        <button id="fillOneBtn" class="btn btn-secondary">Fill Next 1</button>
-        <button id="startLoopBtn" class="btn btn-accent">Start Auto</button>
-        <button id="markDoneBtn" class="btn btn-secondary" title="Mark top pending site as Added after manual review">Mark Added</button>
-        <button id="stopLoopBtn" class="btn btn-danger" disabled>Stop</button>
+        <button type="button" id="fillOneBtn" class="btn btn-secondary">Fill Next 1</button>
+        <button type="button" id="startLoopBtn" class="btn btn-accent">Start Auto</button>
+        <button type="button" id="markDoneBtn" class="btn btn-secondary" title="Mark top pending site as Added after manual review">Mark Added</button>
+        <button type="button" id="stopLoopBtn" class="btn btn-danger" disabled>Stop</button>
       </div>
 
       <div class="recorder-box" id="recorderBox">
@@ -108,18 +108,23 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
           <span class="recorder-title">1-Site Step Recorder</span>
           <span class="recorder-status" id="recorderStatus">Idle</span>
         </div>
+        <label class="rec-platform-label">Recording For Platform
+          <select id="recorderPlatformSelect" class="platform-select rec-platform-select">
+            <option value="">Sync to load platforms...</option>
+          </select>
+        </label>
         <div class="recorder-actions">
-          <button id="recordStartBtn" class="btn btn-record">Record Steps (Add 1 Site)</button>
-          <button id="recordStopBtn" class="btn btn-save-rec" disabled>Stop &amp; Save Steps</button>
+          <button type="button" id="recordStartBtn" class="btn btn-record">Record Steps (Add 1 Site)</button>
+          <button type="button" id="recordStopBtn" class="btn btn-save-rec" disabled>Stop &amp; Save Steps</button>
         </div>
       </div>
 
       <div class="queue-header">Next Up in Queue</div>
       <div id="queueList" class="queue-list">
-        <div class="empty-msg">Click "Sync Active Queue" to load sites from SemitynJournal.</div>
+        <div class="empty-msg">Click "Sync Platforms &amp; Queue" to load platforms and sites from SemitynJournal.</div>
       </div>
 
-      <div id="logBox" class="log-box">Ready. Log into your platform tab and open the Add Site form.</div>
+      <div id="logBox" class="log-box">Ready. Select a platform from Platforms &amp; Rules and open its Add Site form.</div>
     </section>
 
     <section id="tab-setup" class="panel">
@@ -133,8 +138,8 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
         <input type="text" id="browserProfileInput" placeholder="e.g. Chrome Main, Brave Adsy, AdsPower #2" />
       </label>
       <div class="row-between">
-        <button id="saveConfigBtn" class="btn btn-primary">Save Settings</button>
-        <button id="highlightBtn" class="btn btn-secondary">Test Form Fields</button>
+        <button type="button" id="saveConfigBtn" class="btn btn-primary">Save Settings</button>
+        <button type="button" id="highlightBtn" class="btn btn-secondary">Test Form Fields</button>
       </div>
       <p class="hint">
         Install this exact ZIP in any Chromium browser (Chrome, Edge, Brave, Opera, AdsPower, Dolphin Anty). Auto-Runner continues running in the background even if the popup closes or the form redirects.
@@ -145,7 +150,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
       <label class="field-label">Paste Campaign JSON Bundle (Offline Mode)
         <textarea id="bundleInput" rows="7" placeholder='{"platform":{...},"items":[...]}'></textarea>
       </label>
-      <button id="loadBundleBtn" class="btn btn-primary">Load Offline Bundle</button>
+      <button type="button" id="loadBundleBtn" class="btn btn-primary">Load Offline Bundle</button>
       <p class="hint">
         If your workspace sleeps or you prefer offline mode, export a Campaign Bundle from SemitynJournal and paste it here.
       </p>
@@ -282,6 +287,22 @@ body {
 .recorder-title { font-size: 11px; font-weight: 700; color: #0f172a; }
 .recorder-status { font-size: 11px; font-weight: 600; color: #64748b; }
 .recorder-status.recording { color: #dc2626; }
+.rec-platform-label {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 7px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.rec-platform-select {
+  margin-top: 3px;
+  padding: 5px 7px;
+  font-size: 11px;
+  text-transform: none;
+  letter-spacing: normal;
+}
 .recorder-actions { display: flex; gap: 6px; }
 .btn-record { background: #fff1f2; color: #be123c; border-color: #fecdd3; }
 .btn-save-rec { background: #15803d; color: #ffffff; border-color: #15803d; }
@@ -387,8 +408,53 @@ async function setAutoRunState(patch) {
   return next;
 }
 
+async function saveConfiguredPlatforms(payload) {
+  if (!payload || !Array.isArray(payload.platforms)) return false;
+  const stored = await chrome.storage.local.get(['sjConfig', 'sjQueuesByPlatform', 'sjActivePlatformId', 'sjPlatform']);
+  const nextConfig = {
+    ...DEFAULT_CONFIG,
+    ...(stored.sjConfig || {}),
+    ...(payload.appUrl ? { appUrl: String(payload.appUrl).replace(/\\/+$/, '') } : {}),
+    ...(payload.syncToken ? { syncToken: String(payload.syncToken).trim() } : {})
+  };
+  const incomingList = payload.platforms.filter(p => p && (p.id || p.slug));
+  const queues = { ...(stored.sjQueuesByPlatform || {}) };
+
+  for (const p of incomingList) {
+    const pid = String(p.id || p.slug);
+    if (queues[pid]) {
+      queues[pid] = {
+        ...queues[pid],
+        platform: { ...(queues[pid].platform || {}), ...p }
+      };
+    }
+  }
+
+  let nextActiveId = stored.sjActivePlatformId || '';
+  if (!nextActiveId && incomingList.length > 0) {
+    nextActiveId = String(incomingList[0].id || incomingList[0].slug);
+  }
+  const activeFromList = incomingList.find(p => String(p.id || p.slug) === nextActiveId);
+  const nextPlatform = activeFromList || (nextActiveId && queues[nextActiveId]?.platform) || stored.sjPlatform || null;
+
+  await chrome.storage.local.set({
+    sjConfig: nextConfig,
+    sjPlatforms: incomingList,
+    sjQueuesByPlatform: queues,
+    ...(nextActiveId ? { sjActivePlatformId: nextActiveId } : {}),
+    ...(nextPlatform ? { sjPlatform: nextPlatform } : {})
+  });
+  return true;
+}
+
 async function saveIncomingPayload(payload) {
-  if (!payload || !payload.campaign || !Array.isArray(payload.items)) return false;
+  if (!payload) return false;
+  if (Array.isArray(payload.platforms)) {
+    await saveConfiguredPlatforms(payload);
+  }
+  if (!payload.campaign || !Array.isArray(payload.items)) {
+    return Array.isArray(payload.platforms);
+  }
   const stored = await chrome.storage.local.get(['sjConfig', 'sjQueuesByPlatform', 'sjActivePlatformId']);
   const nextConfig = {
     ...DEFAULT_CONFIG,
@@ -440,18 +506,32 @@ async function saveIncomingPayload(payload) {
 }
 
 async function selectPlatformQueue(platformId) {
-  const stored = await chrome.storage.local.get(['sjQueuesByPlatform']);
+  const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjPlatforms']);
   const queues = stored.sjQueuesByPlatform || {};
+  const list = Array.isArray(stored.sjPlatforms) ? stored.sjPlatforms : [];
+  const platFromList = list.find(p => String(p.id || p.slug) === String(platformId));
   const slice = queues[platformId];
-  if (!slice) return false;
-  await chrome.storage.local.set({
-    sjActivePlatformId: platformId,
-    sjCampaign: slice.campaign,
-    sjPlatform: slice.platform,
-    sjItems: slice.items,
-    sjKnown: slice.knownDomains || []
-  });
-  return true;
+  if (slice) {
+    await chrome.storage.local.set({
+      sjActivePlatformId: platformId,
+      sjCampaign: slice.campaign,
+      sjPlatform: platFromList ? { ...(slice.platform || {}), ...platFromList } : slice.platform,
+      sjItems: slice.items,
+      sjKnown: slice.knownDomains || []
+    });
+    return true;
+  }
+  if (platFromList) {
+    await chrome.storage.local.set({
+      sjActivePlatformId: platformId,
+      sjCampaign: null,
+      sjPlatform: platFromList,
+      sjItems: [],
+      sjKnown: []
+    });
+    return true;
+  }
+  return false;
 }
 
 async function updateItemStatusInStorage(platformId, itemId, domain, status, message) {
@@ -601,7 +681,7 @@ async function processNextForPlatform(platformId, tabId, autoSave) {
       } catch (hopErr) {
         const cp = wizardCheckpoints.get(tabId);
         const hopMsg = String(hopErr?.message || '');
-        const likelyNavigation = /port closed|receiving end|back\/forward|navigat|frame/i.test(hopMsg);
+        const likelyNavigation = /port closed|receiving end|back\\/forward|navigat|frame/i.test(hopMsg);
         if (cp && cp.itemId === next.id && cp.nextStepIndex > startStepIndex && cp.nextStepIndex < steps.length && likelyNavigation) {
           startStepIndex = cp.nextStepIndex;
           wizardCheckpoints.delete(tabId);
@@ -728,6 +808,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'BRIDGE_PUSH_PLATFORMS') {
+    saveConfiguredPlatforms(msg.payload).then(ok => sendResponse({ ok }));
+    return true;
+  }
+
   if (msg.type === 'SELECT_PLATFORM_QUEUE') {
     selectPlatformQueue(msg.platformId).then(ok => sendResponse({ ok }));
     return true;
@@ -809,42 +894,80 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'START_RECORDING') {
     (async () => {
-      const tabId = msg.tabId;
-      const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjActivePlatformId', 'sjPlatform']);
-      const activePid = msg.platformId || stored.sjActivePlatformId || '';
-      const slice = (stored.sjQueuesByPlatform || {})[activePid];
-      const platObj = slice?.platform || stored.sjPlatform || {};
-      let tabHost = '';
-      let tabUrl = '';
       try {
-        const t = await chrome.tabs.get(tabId);
-        tabUrl = t?.url || '';
-        tabHost = tabUrl.startsWith('http') ? new URL(tabUrl).hostname.replace(/^www\\./, '') : '';
-      } catch {}
+        let tabId = msg.tabId;
+        const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjPlatforms', 'sjActivePlatformId', 'sjPlatform']);
+        const activePid = msg.platformId || stored.sjActivePlatformId || '';
+        const slice = (stored.sjQueuesByPlatform || {})[activePid];
+        const platList = Array.isArray(stored.sjPlatforms) ? stored.sjPlatforms : [];
+        const platFromList = platList.find(p => String(p.id || p.slug) === String(activePid));
+        const platObj = platFromList || slice?.platform || (activePid && stored.sjPlatform?.id === activePid ? stored.sjPlatform : null) || {};
 
-      const recState = {
-        active: true,
-        tabId,
-        platformId: activePid || tabHost || 'custom',
-        platformName: platObj?.name || tabHost || 'Custom Platform',
-        host: tabHost,
-        addSiteUrl: tabUrl || platObj?.addSiteUrl || '',
-        steps: [],
-        selectors: {
-          urlInput: '',
-          gpPriceInput: '',
-          liPriceInput: '',
-          nicheInput: '',
-          languageInput: '',
-          notesInput: '',
-          submitButton: '',
-          existingDomainRow: ''
-        },
-        startedAt: Date.now()
-      };
-      await chrome.storage.local.set({ sjRecorder: recState });
-      await sendMessageToTabSafe(tabId, { type: 'SET_RECORDER_STATE', active: true, stepCount: 0 }).catch(() => {});
-      sendResponse({ ok: true, recState });
+        let tabUrl = '';
+        let tabHost = '';
+        if (tabId) {
+          try {
+            const t = await chrome.tabs.get(tabId);
+            tabUrl = t?.url || '';
+          } catch {}
+        }
+
+        const isRestrictedTab = !tabUrl || !/^https?:\\/\\//i.test(tabUrl);
+        if (isRestrictedTab) {
+          const targetAddUrl = String(platObj?.addSiteUrl || '').trim();
+          if (/^https?:\\/\\//i.test(targetAddUrl)) {
+            const created = await chrome.tabs.create({ url: targetAddUrl, active: true });
+            if (created?.id) {
+              tabId = created.id;
+              await waitForTabComplete(tabId, 15000);
+              tabUrl = targetAddUrl;
+            }
+          } else {
+            sendResponse({
+              ok: false,
+              error: 'Open the platform Add Site website page first (cannot record on browser system pages).'
+            });
+            return;
+          }
+        }
+
+        tabHost = tabUrl.startsWith('http') ? new URL(tabUrl).hostname.replace(/^www\\./, '') : '';
+
+        const recState = {
+          active: true,
+          tabId,
+          platformId: activePid || tabHost || 'custom',
+          platformName: platObj?.name || tabHost || 'Custom Platform',
+          host: tabHost,
+          addSiteUrl: tabUrl || platObj?.addSiteUrl || '',
+          steps: [],
+          selectors: {
+            urlInput: '',
+            gpPriceInput: '',
+            liPriceInput: '',
+            nicheInput: '',
+            languageInput: '',
+            notesInput: '',
+            submitButton: '',
+            existingDomainRow: ''
+          },
+          startedAt: Date.now()
+        };
+        await chrome.storage.local.set({ sjRecorder: recState });
+        try {
+          await sendMessageToTabSafe(tabId, { type: 'SET_RECORDER_STATE', active: true, stepCount: 0 });
+        } catch (tabErr) {
+          await chrome.storage.local.set({ sjRecorder: { ...recState, active: false } });
+          sendResponse({
+            ok: false,
+            error: 'Could not attach recorder to this tab: ' + (tabErr?.message || 'Reload the webpage and try again.')
+          });
+          return;
+        }
+        sendResponse({ ok: true, recState });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || 'Failed to start recording' });
+      }
     })();
     return true;
   }
@@ -900,7 +1023,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'STOP_AND_SAVE_RECORDING') {
     (async () => {
-      const stored = await chrome.storage.local.get(['sjRecorder', 'sjQueuesByPlatform', 'sjActivePlatformId', 'sjPlatform']);
+      const stored = await chrome.storage.local.get(['sjRecorder', 'sjQueuesByPlatform', 'sjPlatforms', 'sjActivePlatformId', 'sjPlatform']);
       const rec = stored.sjRecorder;
       if (!rec) {
         sendResponse({ ok: false, error: 'No active recording session' });
@@ -914,7 +1037,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const finalSteps = Array.isArray(rec.steps) ? rec.steps.slice(0, 20) : [];
       const finalSelectors = rec.selectors || {};
 
-      // Persist locally in queue slice so Start Auto works immediately even offline
+      // Persist locally in queue slice and configured platforms so Start Auto works immediately
       const queues = { ...(stored.sjQueuesByPlatform || {}) };
       const pid = rec.platformId;
       if (pid && queues[pid]) {
@@ -924,6 +1047,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           selectors: { ...(queues[pid].platform?.selectors || {}), ...finalSelectors }
         };
       }
+      const nextPlatformsList = Array.isArray(stored.sjPlatforms)
+        ? stored.sjPlatforms.map(p => {
+            if (String(p.id || p.slug) === String(pid)) {
+              return {
+                ...p,
+                automationSteps: finalSteps,
+                selectors: { ...(p.selectors || {}), ...finalSelectors }
+              };
+            }
+            return p;
+          })
+        : [];
       const nextPlatform = stored.sjPlatform
         ? {
             ...stored.sjPlatform,
@@ -935,6 +1070,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await chrome.storage.local.set({
         sjRecorder: { ...rec, active: false },
         sjQueuesByPlatform: queues,
+        sjPlatforms: nextPlatformsList,
         ...(nextPlatform ? { sjPlatform: nextPlatform } : {})
       });
 
@@ -990,6 +1126,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
 
 let state = {
   config: { ...DEFAULT_CONFIG },
+  platforms: [],
   queuesByPlatform: {},
   activePlatformId: '',
   campaign: null,
@@ -1006,6 +1143,14 @@ function log(msg) {
   box.textContent = '[' + time + '] ' + msg;
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function normalizeDomain(url) {
   return String(url || '')
     .trim()
@@ -1016,19 +1161,54 @@ function normalizeDomain(url) {
     .split('?')[0];
 }
 
+function getMergedPlatforms() {
+  const byId = new Map();
+  for (const p of Array.isArray(state.platforms) ? state.platforms : []) {
+    const pid = String(p.id || p.slug || '');
+    if (!pid) continue;
+    byId.set(pid, p);
+  }
+  for (const [pid, slice] of Object.entries(state.queuesByPlatform || {})) {
+    const existing = byId.get(pid);
+    const plat = slice?.platform || { id: pid, name: slice?.campaign?.platformName || pid };
+    byId.set(pid, existing ? { ...plat, ...existing } : plat);
+  }
+  return Array.from(byId.values());
+}
+
 function renderPlatformSelector() {
   const selEl = document.getElementById('platformSelect');
-  const entries = Object.entries(state.queuesByPlatform || {});
-  if (entries.length === 0) {
-    selEl.innerHTML = '<option value="">No queued platform yet</option>';
+  const recSelEl = document.getElementById('recorderPlatformSelect');
+  const allPlatforms = getMergedPlatforms();
+
+  if (allPlatforms.length === 0) {
+    const emptyOpt = '<option value="">Add platforms in SemitynJournal -> Platforms &amp; Rules</option>';
+    selEl.innerHTML = emptyOpt;
+    if (recSelEl) recSelEl.innerHTML = emptyOpt;
     return;
   }
-  selEl.innerHTML = entries.map(([pid, slice]) => {
-    const pending = (slice.items || []).filter(i => i.status === 'pending').length;
-    const pname = slice.platform?.name || slice.campaign?.platformName || pid;
-    return '<option value="' + pid + '"' + (pid === state.activePlatformId ? ' selected' : '') + '>' +
-      pname + ' (' + pending + ' pending / ' + (slice.items || []).length + ' total)</option>';
+
+  const optionsHtml = allPlatforms.map(plat => {
+    const pid = String(plat.id || plat.slug || '');
+    const slice = (state.queuesByPlatform || {})[pid];
+    const pname = escapeHtml(plat.name || slice?.campaign?.platformName || pid);
+    let suffix = '';
+    if (slice && Array.isArray(slice.items) && slice.items.length > 0) {
+      const pending = slice.items.filter(i => i.status === 'pending').length;
+      suffix = ' (' + pending + ' pending / ' + slice.items.length + ' total)';
+    } else {
+      const stepsLen = Array.isArray(plat.automationSteps) ? plat.automationSteps.length : 0;
+      suffix = stepsLen > 0 ? ' (Configured · ' + stepsLen + ' steps)' : ' (Configured · Ready to record)';
+    }
+    const selected = pid === state.activePlatformId ? ' selected' : '';
+    return '<option value="' + escapeHtml(pid) + '"' + selected + '>' + pname + suffix + '</option>';
   }).join('');
+
+  selEl.innerHTML = optionsHtml;
+  if (recSelEl) {
+    recSelEl.innerHTML = optionsHtml;
+    recSelEl.disabled = Boolean(state.recorder?.active);
+  }
 }
 
 function renderQueue() {
@@ -1042,8 +1222,9 @@ function renderQueue() {
 
   const running = Boolean(state.autoRun?.active);
   const recording = Boolean(state.recorder?.active);
-  document.getElementById('startLoopBtn').disabled = running || recording;
-  document.getElementById('fillOneBtn').disabled = running || recording;
+  const hasQueueItems = Array.isArray(state.items) && state.items.length > 0;
+  document.getElementById('startLoopBtn').disabled = running || recording || !hasQueueItems;
+  document.getElementById('fillOneBtn').disabled = running || recording || !hasQueueItems;
   document.getElementById('stopLoopBtn').disabled = !running;
 
   const recStatusEl = document.getElementById('recorderStatus');
@@ -1060,13 +1241,19 @@ function renderQueue() {
     recStatusEl.classList.remove('recording');
   }
 
+  const stepCount = Array.isArray(state.platform?.automationSteps) ? state.platform.automationSteps.length : 0;
+
   if (!state.campaign) {
-    campName.textContent = 'Not synced yet';
-    campPlatform.textContent = '—';
-    campPolicy.textContent = '—';
-    campSteps.textContent = 'Smart Auto-Detect';
+    campName.textContent = state.platform ? 'Ready to Record / No Queue Pushed' : 'Not synced yet';
+    campPlatform.textContent = state.platform ? (state.platform.name + ' (' + (state.platform.browserProfile || 'Any browser') + ')') : '—';
+    campPolicy.textContent = state.platform
+      ? (state.platform.duplicatePolicy === 'update_or_readd' ? 'Update Price / Re-Add if Exists' : 'Skip if Already Exists')
+      : '—';
+    campSteps.textContent = stepCount > 0 ? stepCount + ' AI/Recorded Step(s) + Smart Fallback' : 'Smart Auto-Detect (or Record 1 Site)';
     campCounts.textContent = '0 pending / 0 total';
-    list.innerHTML = '<div class="empty-msg">Click "Sync Active Queue" to load sites from SemitynJournal.</div>';
+    list.innerHTML = state.platform
+      ? '<div class="empty-msg">Platform selected from Platforms &amp; Rules. You can click "Record Steps (Add 1 Site)" now, or push a Campaign Queue from SemitynJournal.</div>'
+      : '<div class="empty-msg">Click "Sync Platforms &amp; Queue" to load platforms from SemitynJournal.</div>';
     return;
   }
 
@@ -1075,8 +1262,7 @@ function renderQueue() {
   campPolicy.textContent = state.campaign.duplicatePolicy === 'update_or_readd'
     ? 'Update Price / Re-Add if Exists'
     : 'Skip if Already Exists';
-  const stepCount = Array.isArray(state.platform?.automationSteps) ? state.platform.automationSteps.length : 0;
-  campSteps.textContent = stepCount > 0 ? stepCount + ' AI Step(s) + Smart Fallback' : 'Smart Auto-Detect';
+  campSteps.textContent = stepCount > 0 ? stepCount + ' AI/Recorded Step(s) + Smart Fallback' : 'Smart Auto-Detect';
 
   const pending = state.items.filter(i => i.status === 'pending').length;
   campCounts.textContent = pending + ' pending / ' + state.items.length + ' total';
@@ -1102,13 +1288,15 @@ async function autoMatchActiveTabPlatform() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab || !tab.url || !tab.url.startsWith('http')) return;
     const tabHost = new URL(tab.url).hostname.replace(/^www\\./, '').toLowerCase();
-    const matchEntry = Object.entries(state.queuesByPlatform || {}).find(([, slice]) => {
-      const addUrl = slice.platform?.addSiteUrl || '';
-      const myUrl = slice.platform?.mySitesUrl || '';
+    const allPlatforms = getMergedPlatforms();
+    const matchPlat = allPlatforms.find(plat => {
+      const addUrl = plat?.addSiteUrl || '';
+      const myUrl = plat?.mySitesUrl || '';
       return (addUrl && addUrl.toLowerCase().includes(tabHost)) || (myUrl && myUrl.toLowerCase().includes(tabHost));
     });
-    if (matchEntry && matchEntry[0] !== state.activePlatformId) {
-      await chrome.runtime.sendMessage({ type: 'SELECT_PLATFORM_QUEUE', platformId: matchEntry[0] });
+    const matchedPid = matchPlat ? String(matchPlat.id || matchPlat.slug || '') : '';
+    if (matchedPid && matchedPid !== state.activePlatformId) {
+      await chrome.runtime.sendMessage({ type: 'SELECT_PLATFORM_QUEUE', platformId: matchedPid });
       await hydrateFromStorage();
     }
   } catch {
@@ -1119,6 +1307,7 @@ async function autoMatchActiveTabPlatform() {
 async function hydrateFromStorage() {
   const stored = await chrome.storage.local.get([
     'sjConfig',
+    'sjPlatforms',
     'sjQueuesByPlatform',
     'sjActivePlatformId',
     'sjCampaign',
@@ -1140,15 +1329,30 @@ async function hydrateFromStorage() {
     }
     state.config = merged;
   }
+
+  let recState = stored.sjRecorder || { active: false, steps: [] };
+  if (recState.active && recState.tabId) {
+    try {
+      await chrome.tabs.get(recState.tabId);
+    } catch {
+      recState = { ...recState, active: false };
+      await chrome.storage.local.set({ sjRecorder: recState });
+    }
+  }
+
+  state.platforms = Array.isArray(stored.sjPlatforms) ? stored.sjPlatforms : [];
   state.queuesByPlatform = stored.sjQueuesByPlatform || {};
-  state.activePlatformId = stored.sjActivePlatformId || Object.keys(state.queuesByPlatform)[0] || '';
+  const firstFallbackId = state.platforms[0]?.id || state.platforms[0]?.slug || Object.keys(state.queuesByPlatform)[0] || '';
+  state.activePlatformId = stored.sjActivePlatformId || firstFallbackId;
   const activeSlice = state.queuesByPlatform[state.activePlatformId];
-  state.campaign = activeSlice?.campaign || stored.sjCampaign || null;
-  state.platform = activeSlice?.platform || stored.sjPlatform || null;
-  state.items = activeSlice?.items || (Array.isArray(stored.sjItems) ? stored.sjItems : []);
+  const matchedPlatFromList = state.platforms.find(p => String(p.id || p.slug) === String(state.activePlatformId));
+
+  state.campaign = activeSlice?.campaign || (state.activePlatformId ? null : stored.sjCampaign) || null;
+  state.platform = matchedPlatFromList || activeSlice?.platform || stored.sjPlatform || null;
+  state.items = activeSlice?.items || (state.campaign && Array.isArray(stored.sjItems) ? stored.sjItems : []);
   state.knownDomains = activeSlice?.knownDomains || (Array.isArray(stored.sjKnown) ? stored.sjKnown : []);
   state.autoRun = stored.sjAutoRun || { active: false, statusText: '' };
-  state.recorder = stored.sjRecorder || { active: false, steps: [] };
+  state.recorder = recState;
 
   document.getElementById('appUrlInput').value = state.config.appUrl || '';
   document.getElementById('syncTokenInput').value = state.config.syncToken || '';
@@ -1165,22 +1369,39 @@ async function hydrateFromStorage() {
 }
 
 async function applyBridgePayload(data) {
-  if (!data || !data.campaign) return false;
-  await chrome.runtime.sendMessage({ type: 'BRIDGE_PUSH_QUEUE', payload: data });
-  await hydrateFromStorage();
-  return true;
+  if (!data) return false;
+  let updated = false;
+  if (Array.isArray(data.platforms)) {
+    await chrome.runtime.sendMessage({ type: 'BRIDGE_PUSH_PLATFORMS', payload: data });
+    updated = true;
+  }
+  if (data.campaign && Array.isArray(data.items)) {
+    await chrome.runtime.sendMessage({ type: 'BRIDGE_PUSH_QUEUE', payload: data });
+    updated = true;
+  }
+  if (updated) {
+    await hydrateFromStorage();
+  }
+  return updated;
 }
 
 async function pullFromOpenAppTab() {
+  let foundAny = false;
   try {
     const allTabs = await chrome.tabs.query({});
     for (const t of allTabs) {
       if (!t.id || !t.url || !t.url.startsWith('http')) continue;
       try {
         const res = await chrome.tabs.sendMessage(t.id, { type: 'READ_WEB_QUEUE' });
-        if (res && res.ok && res.payload && res.payload.campaign) {
-          await applyBridgePayload(res.payload);
-          return true;
+        if (res && res.ok) {
+          if (res.platformsPayload) {
+            await applyBridgePayload(res.platformsPayload);
+            foundAny = true;
+          }
+          if (res.payload && res.payload.campaign) {
+            await applyBridgePayload(res.payload);
+            foundAny = true;
+          }
         }
       } catch {
         // Tab does not have SemitynJournal bridge data
@@ -1189,7 +1410,7 @@ async function pullFromOpenAppTab() {
   } catch {
     // Ignore tab query failure
   }
-  return false;
+  return foundAny;
 }
 
 async function syncQueue(opts = {}) {
@@ -1197,14 +1418,15 @@ async function syncQueue(opts = {}) {
     const tabLoaded = await pullFromOpenAppTab();
     if (tabLoaded) {
       document.getElementById('connStatus').textContent = 'Synced';
-      log('Loaded ' + state.items.length + ' site(s) from open SemitynJournal tab.');
     }
   }
 
   const baseUrl = (state.config.appUrl || '').replace(/\\/+$/, '');
   const token = (state.config.syncToken || '').trim();
   if (!baseUrl || !token) {
-    if (!state.campaign) log('Enter App URL and Sync Token in Sync & Browser tab.');
+    if (!state.campaign && getMergedPlatforms().length === 0) {
+      log('Enter App URL and Sync Token in Sync & Browser tab.');
+    }
     return;
   }
   document.getElementById('connStatus').textContent = 'Syncing...';
@@ -1212,24 +1434,37 @@ async function syncQueue(opts = {}) {
     const res = await fetch(baseUrl + '/api/extension/queue?token=' + encodeURIComponent(token));
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Sync failed');
+
+    if (Array.isArray(data.platforms)) {
+      await applyBridgePayload({ platforms: data.platforms, appUrl: baseUrl, syncToken: token });
+    }
+
     if (!data.campaign) {
+      await autoMatchActiveTabPlatform();
+      const platCount = getMergedPlatforms().length;
       if (state.campaign && state.items.length > 0) {
         document.getElementById('connStatus').textContent = 'Synced';
+      } else if (platCount > 0) {
+        document.getElementById('connStatus').textContent = 'Platforms Ready';
+        if (!opts.silentIfLocalExists) {
+          log('Loaded ' + platCount + ' platform(s) from Platforms & Rules. Pick one & click "Record Steps (Add 1 Site)".');
+        }
       } else {
         document.getElementById('connStatus').textContent = 'Connected';
-        log('Connected, but no active campaign is pushed yet. Click "Push to Extension" in SemitynJournal.');
+        log('Connected. Add a platform in SemitynJournal -> Platforms & Rules or push a campaign.');
       }
       return;
     }
+
     await applyBridgePayload(data);
     await autoMatchActiveTabPlatform();
     document.getElementById('connStatus').textContent = 'Synced';
-    log('Loaded ' + state.items.length + ' site(s) for ' + (state.campaign?.platformName || 'platform') + '.');
+    log('Loaded ' + state.items.length + ' site(s) and ' + getMergedPlatforms().length + ' platform(s).');
   } catch (err) {
-    if (state.campaign && state.items.length > 0) {
+    if ((state.campaign && state.items.length > 0) || getMergedPlatforms().length > 0) {
       document.getElementById('connStatus').textContent = 'Local Ready';
       if (!opts.silentIfLocalExists) {
-        log('Using browser-synced queue (' + state.items.length + ' site(s)).');
+        log('Using browser-synced data (' + getMergedPlatforms().length + ' platform(s)).');
       }
     } else {
       document.getElementById('connStatus').textContent = 'Offline';
@@ -1287,7 +1522,7 @@ async function loadLocalState() {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.sjQueuesByPlatform || changes.sjActivePlatformId || changes.sjAutoRun || changes.sjItems || changes.sjRecorder) {
+  if (changes.sjPlatforms || changes.sjQueuesByPlatform || changes.sjActivePlatformId || changes.sjAutoRun || changes.sjItems || changes.sjRecorder) {
     hydrateFromStorage();
   }
 });
@@ -1301,13 +1536,23 @@ document.querySelectorAll('.tab').forEach(btn => {
   });
 });
 
-document.getElementById('platformSelect').addEventListener('change', async (e) => {
-  const pid = e.target.value;
+async function handleSelectPlatform(pid) {
   if (!pid) return;
   await chrome.runtime.sendMessage({ type: 'SELECT_PLATFORM_QUEUE', platformId: pid });
   await hydrateFromStorage();
-  log('Switched active queue to ' + (state.platform?.name || pid) + '.');
+  log('Selected platform: ' + (state.platform?.name || pid) + '.');
+}
+
+document.getElementById('platformSelect').addEventListener('change', (e) => {
+  handleSelectPlatform(e.target.value);
 });
+
+const recSelectEl = document.getElementById('recorderPlatformSelect');
+if (recSelectEl) {
+  recSelectEl.addEventListener('change', (e) => {
+    handleSelectPlatform(e.target.value);
+  });
+}
 
 document.getElementById('syncBtn').addEventListener('click', () => syncQueue());
 document.getElementById('scanBtn').addEventListener('click', scanCurrentTab);
@@ -1349,34 +1594,47 @@ document.getElementById('stopLoopBtn').addEventListener('click', async () => {
 });
 
 document.getElementById('recordStartBtn').addEventListener('click', async () => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) {
-    log('Open the platform Add Site page first.');
-    return;
+  try {
+    const recPid = document.getElementById('recorderPlatformSelect')?.value || state.activePlatformId || '';
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !tab.id) {
+      log('Open a browser tab first.');
+      return;
+    }
+    const res = await chrome.runtime.sendMessage({
+      type: 'START_RECORDING',
+      tabId: tab.id,
+      platformId: recPid
+    });
+    await hydrateFromStorage();
+    if (res && res.ok) {
+      log('Recording for ' + (res.recState?.platformName || 'Platform') + '! Add 1 site manually, then click "Stop & Save Steps".');
+    } else {
+      log(res?.error || 'Could not start recording. Open the platform Add Site page and reload.');
+    }
+  } catch (err) {
+    log('Recorder error: ' + (err?.message || 'Reload extension or webpage and try again.'));
   }
-  await chrome.runtime.sendMessage({
-    type: 'START_RECORDING',
-    tabId: tab.id,
-    platformId: state.activePlatformId || ''
-  });
-  await hydrateFromStorage();
-  log('Recording started! Add 1 website manually on the page, then click "Stop & Save Steps".');
 });
 
 document.getElementById('recordStopBtn').addEventListener('click', async () => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const res = await chrome.runtime.sendMessage({
-    type: 'STOP_AND_SAVE_RECORDING',
-    tabId: tab?.id || 0
-  });
-  await hydrateFromStorage();
-  if (res && res.ok) {
-    log(
-      'Saved ' + res.stepCount + ' recorded step(s)' +
-      (res.syncedToApp ? ' & synced to SemitynJournal!' : ' locally!')
-    );
-  } else {
-    log(res?.error || 'Stopped recording.');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const res = await chrome.runtime.sendMessage({
+      type: 'STOP_AND_SAVE_RECORDING',
+      tabId: tab?.id || 0
+    });
+    await hydrateFromStorage();
+    if (res && res.ok) {
+      log(
+        'Saved ' + res.stepCount + ' step(s) for ' + (res.platformName || 'platform') +
+        (res.syncedToApp ? ' & synced to SemitynJournal!' : ' locally!')
+      );
+    } else {
+      log(res?.error || 'Stopped recording.');
+    }
+  } catch (err) {
+    log('Stop recorder error: ' + (err?.message || 'Unknown error'));
   }
 });
 
@@ -1458,6 +1716,25 @@ loadLocalState();
     }
   }
 
+  async function forwardPlatformsToBackground(payload) {
+    if (!payload || !Array.isArray(payload.platforms)) return;
+    try {
+      await chrome.runtime.sendMessage({ type: 'BRIDGE_PUSH_PLATFORMS', payload });
+    } catch {
+      try {
+        const stored = await chrome.storage.local.get(['sjConfig']);
+        await chrome.storage.local.set({
+          sjConfig: {
+            ...(stored.sjConfig || {}),
+            ...(payload.appUrl ? { appUrl: String(payload.appUrl).replace(/\\/+$/, '') } : {}),
+            ...(payload.syncToken ? { syncToken: String(payload.syncToken).trim() } : {})
+          },
+          sjPlatforms: payload.platforms
+        });
+      } catch {}
+    }
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
     if (event.data.source === 'SEMITYNJOURNAL_WEB' && event.data.type === 'PUSH_QUEUE') {
@@ -1471,6 +1748,8 @@ loadLocalState();
           '*'
         );
       });
+    } else if (event.data.source === 'SEMITYNJOURNAL_WEB' && event.data.type === 'PUSH_PLATFORMS') {
+      forwardPlatformsToBackground(event.data.payload);
     }
   });
 
@@ -1480,6 +1759,13 @@ loadLocalState();
       const parsed = JSON.parse(rawQueue);
       if (parsed && parsed.campaign && Array.isArray(parsed.items)) {
         forwardPayloadToBackground(parsed);
+      }
+    }
+    const rawPlatforms = window.localStorage.getItem('semitynjournal_bridge_platforms');
+    if (rawPlatforms) {
+      const parsedPlatforms = JSON.parse(rawPlatforms);
+      if (parsedPlatforms && Array.isArray(parsedPlatforms.platforms)) {
+        forwardPlatformsToBackground(parsedPlatforms);
       }
     }
   } catch {
@@ -2365,17 +2651,18 @@ loadLocalState();
     }
 
     if (msg.type === 'READ_WEB_QUEUE') {
+      let payload = null;
+      let platformsPayload = null;
       try {
         const raw = window.localStorage.getItem('semitynjournal_bridge_queue');
-        if (raw) {
-          const payload = JSON.parse(raw);
-          sendResponse({ ok: Boolean(payload?.campaign), payload });
-          return true;
-        }
-      } catch {
-        // Ignore storage error
-      }
-      sendResponse({ ok: false });
+        if (raw) payload = JSON.parse(raw);
+      } catch {}
+      try {
+        const rawP = window.localStorage.getItem('semitynjournal_bridge_platforms');
+        if (rawP) platformsPayload = JSON.parse(rawP);
+      } catch {}
+      const ok = Boolean((payload && payload.campaign) || (platformsPayload && Array.isArray(platformsPayload.platforms)));
+      sendResponse({ ok, payload, platformsPayload });
       return true;
     }
 
@@ -2533,7 +2820,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.7.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.8.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

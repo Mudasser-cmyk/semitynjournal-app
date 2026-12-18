@@ -318,6 +318,52 @@ export default function App() {
     });
   }, [profile?.syncToken, secrets.geminiApiKeys]);
 
+  useEffect(() => {
+    const token = profile?.syncToken;
+    if (!user || !token) return;
+    const bridgePlatforms = platforms.map((p) => ({
+      id: p.id,
+      slug: p.slug,
+      name: p.name,
+      mode: p.mode,
+      duplicatePolicy: p.duplicatePolicy,
+      addSiteUrl: p.addSiteUrl,
+      mySitesUrl: p.mySitesUrl,
+      browserProfile: p.browserProfile,
+      autoSaveEnabled: p.autoSaveEnabled,
+      delaySeconds: p.delaySeconds,
+      priceMarkupPercent: p.priceMarkupPercent,
+      priceFlatMarkup: p.priceFlatMarkup,
+      selectors: p.selectors,
+      automationSteps: p.automationSteps || [],
+    }));
+    const payload = {
+      appUrl: window.location.origin,
+      syncToken: token,
+      platforms: bridgePlatforms,
+      pushedAt: Date.now(),
+    };
+    try {
+      window.localStorage.setItem('semitynjournal_bridge_platforms', JSON.stringify(payload));
+      window.postMessage({ source: 'SEMITYNJOURNAL_WEB', type: 'PUSH_PLATFORMS', payload }, '*');
+    } catch {
+      // Non-fatal storage error
+    }
+    fetch('/api/extension/platforms', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sync-token': token,
+      },
+      body: JSON.stringify({
+        syncToken: token,
+        platforms: bridgePlatforms,
+      }),
+    }).catch(() => {
+      // Non-fatal background sync
+    });
+  }, [user, profile?.syncToken, platforms]);
+
   async function handleGoogleSignIn() {
     setSigningIn(true);
     setAuthError('');
@@ -766,6 +812,7 @@ export default function App() {
             <CheckPlatformView
               secrets={secrets}
               sites={sites}
+              platforms={platforms}
               orderCartItems={orderCartItems}
               onAddToOrderCart={handleAddToOrderCart}
               onOpenOrders={() => setSection('orders')}
@@ -778,7 +825,10 @@ export default function App() {
             <OrdersView
               cartItems={orderCartItems}
               secrets={secrets}
+              platforms={platforms}
+              sites={sites}
               orderBatches={orderBatches}
+              onAddToOrderCart={handleAddToOrderCart}
               onRemoveCartItem={(id) =>
                 setOrderCartItems((prev) => prev.filter((x) => x.id !== id))
               }
@@ -789,6 +839,7 @@ export default function App() {
               }
               onClearCart={() => setOrderCartItems([])}
               onSaveOrderBatch={handleSaveOrderBatch}
+              onSaveSecrets={handleSaveSecrets}
               onGoToCheckPlatforms={() => setSection('check')}
             />
           )}

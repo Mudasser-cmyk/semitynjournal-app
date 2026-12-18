@@ -12,7 +12,11 @@ import {
   setWorkspaceGeminiKeys,
   type UserGeminiKeyEntry,
 } from './server/geminiPool.ts';
-import { placeMultiPlatformOrders } from './server/orderPlacer.ts';
+import {
+  checkPlatformAndOrderDetails,
+  placeMultiPlatformOrders,
+  type UserPlatformSummary,
+} from './server/orderPlacer.ts';
 import { runMultiPlatformCheck, testCollaboratorToken } from './server/platformChecker.ts';
 import type { OrderBrief, OrderCartItem } from './src/types';
 
@@ -68,6 +72,7 @@ interface BridgeWorkspaceState {
   platform: Record<string, unknown> | null;
   items: Array<Record<string, unknown>>;
   knownDomains: string[];
+  platforms?: Array<Record<string, unknown>>;
   queuesByPlatform?: Record<string, PlatformQueueSlice>;
   reports: BridgeReport[];
   scans: BridgeScan[];
@@ -231,6 +236,7 @@ async function createApp() {
       platform,
       items,
       knownDomains: cleanKnown,
+      platforms: existing?.platforms || [],
       queuesByPlatform,
       reports: existing?.reports || [],
       scans: existing?.scans || [],
@@ -242,7 +248,60 @@ async function createApp() {
     res.json({ ok: true, queuedCount: items.length, platformId: platKey });
   });
 
-  // 3. Chrome Extension -> Pull Active & Per-Platform Queues
+  // 2b. Web App -> Sync All Configured Platforms from Platforms & Rules
+  app.post('/api/extension/platforms', (req, res) => {
+    const tokenRaw = req.headers['x-sync-token'] || req.body?.syncToken;
+    if (!isValidToken(tokenRaw)) {
+      res.status(400).json({ error: 'Valid syncToken is required.' });
+      return;
+    }
+    const rawPlatforms = req.body?.platforms;
+    if (!Array.isArray(rawPlatforms)) {
+      res.status(400).json({ error: 'platforms array is required.' });
+      return;
+    }
+
+    const cleanPlatforms = rawPlatforms
+      .slice(0, 100)
+      .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+      .map((p) => ({
+        id: String(p.id || p.slug || '').slice(0, 128),
+        slug: String(p.slug || p.id || '').slice(0, 80),
+        name: String(p.name || p.slug || 'Platform').slice(0, 120),
+        mode: String(p.mode || 'extension').slice(0, 40),
+        duplicatePolicy: String(p.duplicatePolicy || 'skip_existing').slice(0, 40),
+        addSiteUrl: String(p.addSiteUrl || '').slice(0, 500),
+        mySitesUrl: String(p.mySitesUrl || '').slice(0, 500),
+        browserProfile: String(p.browserProfile || 'Chrome Profile 1').slice(0, 100),
+        autoSaveEnabled: p.autoSaveEnabled !== false,
+        delaySeconds: Number(p.delaySeconds) > 0 ? Math.min(60, Number(p.delaySeconds)) : 4,
+        priceMarkupPercent: Number(p.priceMarkupPercent) || 0,
+        priceFlatMarkup: Number(p.priceFlatMarkup) || 0,
+        selectors: p.selectors && typeof p.selectors === 'object' ? p.selectors : {},
+        automationSteps: Array.isArray(p.automationSteps) ? p.automationSteps.slice(0, 20) : [],
+      }))
+      .filter((p) => p.id);
+
+    const existing = bridgeStore.get(tokenRaw);
+    const nowIso = new Date().toISOString();
+    bridgeStore.set(tokenRaw, {
+      campaign: existing?.campaign || null,
+      platform: existing?.platform || null,
+      items: existing?.items || [],
+      knownDomains: existing?.knownDomains || [],
+      platforms: cleanPlatforms,
+      queuesByPlatform: existing?.queuesByPlatform || {},
+      reports: existing?.reports || [],
+      scans: existing?.scans || [],
+      recordedFlows: existing?.recordedFlows || [],
+      updatedAt: nowIso,
+    });
+    saveBridgeStore();
+
+    res.json({ ok: true, count: cleanPlatforms.length });
+  });
+
+  // 3. Chrome Extension -> Pull Active, Configured Platforms & Per-Platform Queues
   app.get('/api/extension/queue', (req, res) => {
     const token = req.headers['x-sync-token'] || req.query.token;
     if (!isValidToken(token)) {
@@ -256,6 +315,7 @@ async function createApp() {
         platform: null,
         items: [],
         knownDomains: [],
+        platforms: [],
         queuesByPlatform: {},
       });
       return;
@@ -265,6 +325,7 @@ async function createApp() {
       platform: workspace.platform,
       items: workspace.items,
       knownDomains: workspace.knownDomains,
+      platforms: workspace.platforms || [],
       queuesByPlatform: workspace.queuesByPlatform || {},
       updatedAt: workspace.updatedAt,
     });
@@ -496,6 +557,18 @@ async function createApp() {
         automationSteps: cleanSteps,
         selectors: cleanSelectors,
       };
+    }
+    if (Array.isArray(existing.platforms)) {
+      existing.platforms = existing.platforms.map((p) => {
+        if ((p.id as string) === cleanPlatformId || (p.slug as string) === cleanPlatformId) {
+          return {
+            ...p,
+            automationSteps: cleanSteps,
+            selectors: { ...((p.selectors as Record<string, string>) || {}), ...cleanSelectors },
+          };
+        }
+        return p;
+      });
     }
 
     existing.updatedAt = new Date().toISOString();
@@ -1758,10 +1831,10 @@ async function createApp() {
     }
   });
 
-  // 20. Multi-Platform Direct Order Placement (Collaborator.pro API v2, Growwer API v1, Linkio & Custom MCPs)
+  // 20. Multi-Platform Direct Order Placement (Collaborator.pro API v2, Growwer API v1, Linkio & Custom MCP/REST + Added Platforms)
   app.post('/api/platforms/place-orders', async (req, res) => {
     try {
-      const { brief, items, secrets } = req.body || {};
+      const { brief, items, secrets, platforms } = req.body || {};
       if (!brief || typeof brief !== 'object') {
         res.status(400).json({ error: 'Order brief is required.' });
         return;
@@ -1788,12 +1861,31 @@ async function createApp() {
       const results = await placeMultiPlatformOrders({
         brief: cleanBrief,
         items: items as OrderCartItem[],
+        platforms: Array.isArray(platforms) ? (platforms as UserPlatformSummary[]) : [],
         secrets: (secrets && typeof secrets === 'object' ? secrets : {}) as Record<string, never>,
       });
       res.json({ ok: true, results });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Multi-platform order placement failed';
       res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // 21. Check Live Platform & Order Details Across All Connected / Added Platforms
+  app.post('/api/platforms/details', async (req, res) => {
+    try {
+      const { platformId, filterDomain, filterOrderId, platforms, secrets } = req.body || {};
+      const details = await checkPlatformAndOrderDetails({
+        platformId: typeof platformId === 'string' ? platformId.trim() : undefined,
+        filterDomain: typeof filterDomain === 'string' ? filterDomain.trim() : undefined,
+        filterOrderId: typeof filterOrderId === 'string' ? filterOrderId.trim() : undefined,
+        platforms: Array.isArray(platforms) ? (platforms as UserPlatformSummary[]) : [],
+        secrets: (secrets && typeof secrets === 'object' ? secrets : {}) as Record<string, never>,
+      });
+      res.json({ ok: true, details });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Platform details lookup failed';
+      res.status(502).json({ ok: false, error: msg });
     }
   });
 

@@ -31,6 +31,7 @@ import { ExtensionHubView } from './components/ExtensionHubView';
 import { InventoryView } from './components/InventoryView';
 import { OrdersView } from './components/OrdersView';
 import { PlatformsView } from './components/PlatformsView';
+import { normalizeDomain } from './data/platformPresets';
 import { auth } from './firebase';
 import {
   bulkImportSites,
@@ -153,6 +154,12 @@ export default function App() {
         setKnownSites([]);
         setCampaigns([]);
         setOrderBatches([]);
+        try {
+          window.localStorage.removeItem('semitynjournal_bridge_queue');
+          window.localStorage.removeItem('semitynjournal_bridge_platforms');
+        } catch {
+          // Ignore storage error
+        }
       }
     });
     return unsub;
@@ -320,7 +327,7 @@ export default function App() {
 
   useEffect(() => {
     const token = profile?.syncToken;
-    if (!user || !token) return;
+    if (!user || !token || loadingData) return;
     const bridgePlatforms = platforms.map((p) => ({
       id: p.id,
       slug: p.slug,
@@ -337,14 +344,35 @@ export default function App() {
       selectors: p.selectors,
       automationSteps: p.automationSteps || [],
     }));
+    const activeSiteIds = sites.map((s) => s.id);
+    const activeDomains = sites.map((s) => normalizeDomain(s.domain)).filter(Boolean);
+    const activeIdsSet = new Set(activeSiteIds);
+    const activeDomainsSet = new Set(activeDomains);
+
     const payload = {
       appUrl: window.location.origin,
       syncToken: token,
       platforms: bridgePlatforms,
+      activeSiteIds,
+      activeDomains,
       pushedAt: Date.now(),
     };
     try {
       window.localStorage.setItem('semitynjournal_bridge_platforms', JSON.stringify(payload));
+      const rawQ = window.localStorage.getItem('semitynjournal_bridge_queue');
+      if (rawQ) {
+        const parsedQ = JSON.parse(rawQ);
+        if (parsedQ?.syncToken && parsedQ.syncToken !== token) {
+          window.localStorage.removeItem('semitynjournal_bridge_queue');
+        } else if (Array.isArray(parsedQ?.items)) {
+          parsedQ.items = parsedQ.items.filter(
+            (it: { siteId?: string; domain?: string }) =>
+              (it.siteId && activeIdsSet.has(it.siteId)) ||
+              (it.domain && activeDomainsSet.has(normalizeDomain(it.domain)))
+          );
+          window.localStorage.setItem('semitynjournal_bridge_queue', JSON.stringify(parsedQ));
+        }
+      }
       window.postMessage({ source: 'SEMITYNJOURNAL_WEB', type: 'PUSH_PLATFORMS', payload }, '*');
     } catch {
       // Non-fatal storage error
@@ -358,11 +386,13 @@ export default function App() {
       body: JSON.stringify({
         syncToken: token,
         platforms: bridgePlatforms,
+        activeSiteIds,
+        activeDomains,
       }),
     }).catch(() => {
       // Non-fatal background sync
     });
-  }, [user, profile?.syncToken, platforms]);
+  }, [user, profile?.syncToken, platforms, sites, loadingData]);
 
   async function handleGoogleSignIn() {
     setSigningIn(true);

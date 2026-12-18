@@ -73,6 +73,8 @@ interface BridgeWorkspaceState {
   items: Array<Record<string, unknown>>;
   knownDomains: string[];
   platforms?: Array<Record<string, unknown>>;
+  inventorySiteIds?: string[];
+  inventoryDomains?: string[];
   queuesByPlatform?: Record<string, PlatformQueueSlice>;
   reports: BridgeReport[];
   scans: BridgeScan[];
@@ -284,13 +286,43 @@ async function createApp() {
 
     const existing = bridgeStore.get(tokenRaw);
     const nowIso = new Date().toISOString();
+
+    const rawIds = req.body?.activeSiteIds;
+    const rawDomains = req.body?.activeDomains;
+    const hasInventoryFilter = Array.isArray(rawIds) || Array.isArray(rawDomains);
+    const activeIdsSet = Array.isArray(rawIds) ? new Set(rawIds.map((x: unknown) => String(x))) : null;
+    const activeDomainsSet = Array.isArray(rawDomains)
+      ? new Set(rawDomains.map((x: unknown) => normalizeDomain(String(x))).filter(Boolean))
+      : null;
+
+    const pruneItems = (list: Array<Record<string, unknown>>) => {
+      if (!hasInventoryFilter) return list;
+      return list.filter((it) => {
+        const sid = String(it.siteId || '');
+        const dom = normalizeDomain(String(it.domain || ''));
+        if (activeIdsSet && sid && activeIdsSet.has(sid)) return true;
+        if (activeDomainsSet && dom && activeDomainsSet.has(dom)) return true;
+        return false;
+      });
+    };
+
+    const nextQueuesByPlatform: Record<string, PlatformQueueSlice> = {};
+    for (const [k, slice] of Object.entries(existing?.queuesByPlatform || {})) {
+      nextQueuesByPlatform[k] = {
+        ...slice,
+        items: pruneItems(slice.items || []),
+      };
+    }
+
     bridgeStore.set(tokenRaw, {
       campaign: existing?.campaign || null,
       platform: existing?.platform || null,
-      items: existing?.items || [],
+      items: pruneItems(existing?.items || []),
       knownDomains: existing?.knownDomains || [],
       platforms: cleanPlatforms,
-      queuesByPlatform: existing?.queuesByPlatform || {},
+      inventorySiteIds: activeIdsSet ? Array.from(activeIdsSet) : existing?.inventorySiteIds,
+      inventoryDomains: activeDomainsSet ? Array.from(activeDomainsSet) : existing?.inventoryDomains,
+      queuesByPlatform: nextQueuesByPlatform,
       reports: existing?.reports || [],
       scans: existing?.scans || [],
       recordedFlows: existing?.recordedFlows || [],
@@ -316,6 +348,8 @@ async function createApp() {
         items: [],
         knownDomains: [],
         platforms: [],
+        activeSiteIds: [],
+        activeDomains: [],
         queuesByPlatform: {},
       });
       return;
@@ -326,6 +360,8 @@ async function createApp() {
       items: workspace.items,
       knownDomains: workspace.knownDomains,
       platforms: workspace.platforms || [],
+      activeSiteIds: workspace.inventorySiteIds || null,
+      activeDomains: workspace.inventoryDomains || null,
       queuesByPlatform: workspace.queuesByPlatform || {},
       updatedAt: workspace.updatedAt,
     });

@@ -2,6 +2,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardCopy,
+  Download,
   ExternalLink,
   Plus,
   RefreshCw,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { normalizeDomain } from '../data/platformPresets';
+import { downloadCsv } from '../utils/exportCsv';
 import type {
   CustomLookupApiConfig,
   MarketplaceOrderBatch,
@@ -42,6 +44,7 @@ interface OrdersViewProps {
   onSaveSecrets: (next: {
     growwerApiKey: string;
     linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -133,10 +136,18 @@ export function OrdersView({
       hasApi: Boolean(secrets.growwerApiKey?.trim()),
       portalUrl: 'https://tool.growwer.com',
     });
+    const linkioIsFullApi =
+      Boolean(secrets.linkioApiKey?.trim()) &&
+      (secrets.linkioAccessMode === 'full_api' ||
+        (secrets.linkioAccessMode !== 'mcp' && secrets.linkioApiKey.trim().startsWith('acc_')));
     addOpt({
       id: 'linkio',
       name: 'Linkio',
-      kindLabel: secrets.linkioApiKey?.trim() ? 'MCP Connected' : 'MCP Key Needed',
+      kindLabel: secrets.linkioApiKey?.trim()
+        ? linkioIsFullApi
+          ? 'Full Access API'
+          : 'MCP Connected'
+        : 'API / MCP Key Needed',
       hasApi: Boolean(secrets.linkioApiKey?.trim()),
       portalUrl: 'https://app.linkio.com',
     });
@@ -153,7 +164,12 @@ export function OrdersView({
       addOpt({
         id: c.id,
         name: c.name,
-        kindLabel: c.protocol === 'mcp' ? 'Custom MCP' : 'Custom REST API',
+        kindLabel:
+          c.protocol === 'full_api'
+            ? 'Full Access API'
+            : c.protocol === 'mcp'
+              ? 'Custom MCP'
+              : 'Custom REST API',
         hasApi: true,
         portalUrl: c.websiteUrl || c.endpointUrl,
       });
@@ -290,6 +306,7 @@ export function OrdersView({
       await onSaveSecrets({
         growwerApiKey: secrets.growwerApiKey || '',
         linkioApiKey: secrets.linkioApiKey || '',
+        linkioAccessMode: secrets.linkioAccessMode,
         collaboratorApiKey: secrets.collaboratorApiKey || '',
         linkwatcherApiKey: secrets.linkwatcherApiKey || '',
         customLookupApis: nextList,
@@ -475,9 +492,12 @@ export function OrdersView({
               />
               <select
                 value={newPlatProtocol}
-                onChange={(e) => setNewPlatProtocol(e.target.value as 'mcp' | 'rest_get')}
+                onChange={(e) =>
+                  setNewPlatProtocol(e.target.value as 'full_api' | 'mcp' | 'rest_get')
+                }
                 className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs"
               >
+                <option value="full_api">Full Access API</option>
                 <option value="mcp">MCP JSON-RPC Server</option>
                 <option value="rest_get">REST JSON API</option>
               </select>
@@ -518,7 +538,7 @@ export function OrdersView({
                 className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
               />
             </div>
-            {newPlatProtocol === 'rest_get' && (
+            {(newPlatProtocol === 'rest_get' || newPlatProtocol === 'full_api') && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="url"
@@ -907,10 +927,33 @@ export function OrdersView({
       {/* Live Execution Results */}
       {latestResults.length > 0 && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">
               Latest Multi-Platform Order Execution Report
             </h3>
+            <button
+              type="button"
+              onClick={() =>
+                downloadCsv(
+                  `orders-report-${new Date().toISOString().slice(0, 10)}.csv`,
+                  ['Domain', 'Platform', 'Type', 'Price', 'Currency', 'Status', 'Order ID', 'Message'],
+                  latestResults.map((r) => [
+                    r.domain,
+                    r.platformName,
+                    r.orderType,
+                    r.price,
+                    r.currency,
+                    r.status,
+                    r.externalOrderId || '',
+                    r.message,
+                  ])
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export CSV
+            </button>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">

@@ -1,6 +1,7 @@
-import { Check, Copy, Play, RefreshCw, Send } from 'lucide-react';
+import { Check, Copy, Download, Play, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { computePlatformPrice, inferSiteType, normalizeDomain } from '../data/platformPresets';
+import { downloadCsv } from '../utils/exportCsv';
 import type {
   CampaignQueueItem,
   CampaignRun,
@@ -41,6 +42,7 @@ interface CampaignsViewProps {
     campaignId: string,
     updates: Array<{ itemId: string; status: QueueItemStatus; message: string }>
   ) => Promise<void>;
+  onDeleteCampaign?: (campaignId: string) => Promise<void>;
   onRecordKnownDomains: (
     platformId: string,
     domains: string[],
@@ -58,18 +60,22 @@ export function CampaignsView({
   onCreateCampaign,
   onLoadCampaignItems,
   onApplyItemUpdates,
+  onDeleteCampaign,
   onRecordKnownDomains,
 }: CampaignsViewProps) {
   const [selectedPlatformId, setSelectedPlatformId] = useState<string>(platforms[0]?.id || '');
   const [offeringType, setOfferingType] = useState<OfferingType>('both');
   const [campaignName, setCampaignName] = useState('');
   const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([]);
+  const [siteSearch, setSiteSearch] = useState('');
   const [creating, setCreating] = useState(false);
 
   const [activeCampaignId, setActiveCampaignId] = useState<string>(campaigns[0]?.id || '');
   const [activeItems, setActiveItems] = useState<CampaignQueueItem[]>([]);
   const [loadingItems, setLoadingItems] = useState(false);
   const [runningApi, setRunningApi] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingCamp, setDeletingCamp] = useState(false);
   const [statusNotice, setStatusNotice] = useState('');
   const [copiedBundle, setCopiedBundle] = useState(false);
 
@@ -101,8 +107,26 @@ export function CampaignsView({
     );
   }
 
+  function findCustomApiForPlatform(plat?: PlatformConfig | null) {
+    if (!plat) return undefined;
+    return (secrets.customLookupApis || []).find(
+      (c) =>
+        c.enabled &&
+        c.endpointUrl.trim() &&
+        (c.platformId === plat.id || c.name.trim().toLowerCase() === plat.name.trim().toLowerCase())
+    );
+  }
+
+  function isCustomDirectApi(plat?: PlatformConfig | null): boolean {
+    if (!plat) return false;
+    if (isGrowwerDirectApi(plat)) return false;
+    const isLinkio = plat.slug === 'linkio' || plat.name.toLowerCase().includes('linkio');
+    if (isLinkio) return false;
+    return Boolean(findCustomApiForPlatform(plat));
+  }
+
   function isDirectApiPlatform(plat?: PlatformConfig | null): boolean {
-    return isGrowwerDirectApi(plat) || isLinkioDirectApi(plat);
+    return isGrowwerDirectApi(plat) || isLinkioDirectApi(plat) || isCustomDirectApi(plat);
   }
 
   const knownSetForSelectedPlatform = useMemo(() => {
@@ -206,6 +230,23 @@ export function CampaignsView({
       setSelectedSiteIds(sites.map((s) => s.id));
     }
   }
+
+  function selectNotListedSites() {
+    const unlisted = sites
+      .filter((s) => !knownSetForSelectedPlatform.has(normalizeDomain(s.domain)))
+      .map((s) => s.id);
+    setSelectedSiteIds(unlisted);
+  }
+
+  const filteredPickerSites = useMemo(() => {
+    const q = siteSearch.trim().toLowerCase();
+    if (!q) return sites;
+    return sites.filter(
+      (s) =>
+        s.domain.toLowerCase().includes(q) ||
+        (s.niche || '').toLowerCase().includes(q)
+    );
+  }, [sites, siteSearch]);
 
   async function pushToExtensionBridge(camp: CampaignRun, items: CampaignQueueItem[]) {
     const plat = platforms.find((p) => p.id === camp.platformId);
@@ -331,6 +372,8 @@ export function CampaignsView({
         await runGrowwerApiCampaign(created.campaign, created.items, activePlatform);
       } else if (isLinkioDirectApi(activePlatform)) {
         await runLinkioApiCampaign(created.campaign, created.items, activePlatform);
+      } else if (isCustomDirectApi(activePlatform)) {
+        await runCustomApiCampaign(created.campaign, created.items, activePlatform);
       } else {
         await pushToExtensionBridge(created.campaign, created.items);
       }
@@ -504,6 +547,99 @@ export function CampaignsView({
     }
   }
 
+  async function runCustomApiCampaign(
+    camp: CampaignRun,
+    items: CampaignQueueItem[],
+    plat: PlatformConfig
+  ) {
+    const customCfg = findCustomApiForPlatform(plat);
+    if (!customCfg) {
+      setStatusNotice(`No active API endpoint found for ${plat.name}. Check Platforms & Rules.`);
+      return;
+    }
+
+    const pendingItems = items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    if (pendingItems.length === 0) {
+      setStatusNotice('All sites in this campaign are already completed or skipped.');
+      return;
+    }
+
+    setRunningApi(true);
+    try {
+      const platKnown = knownSites
+        .filter((k) => k.platformId === plat.id)
+        .map((k) => normalizeDomain(k.domain));
+      const resp = await fetch('/api/platforms/custom/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platformName: plat.name,
+          endpointUrl: customCfg.endpointUrl,
+          apiKey: customCfg.apiKey,
+          protocol: customCfg.protocol,
+          authScheme: customCfg.authScheme,
+          offeringType: camp.offeringType,
+          duplicatePolicy: plat.duplicatePolicy,
+          knownDomains: platKnown,
+          sites: pendingItems.map((i) => {
+            const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
+            return {
+              id: i.siteId,
+              domain: i.domain,
+              url: i.url,
+              niche: full?.niche || i.niche,
+              country: full?.country || 'United States',
+              linkType: full?.linkType || 'Dofollow',
+              currency: full?.currency || i.currency || 'USD',
+              guestPostPrice: i.guestPostPrice,
+              linkInsertionPrice: i.linkInsertionPrice,
+              language: full?.language || i.language,
+              turnaroundDays: full?.turnaroundDays || 3,
+            };
+          }),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `${plat.name} API upload failed`);
+
+      if (Array.isArray(data.existingDomains) && data.existingDomains.length > 0) {
+        await onRecordKnownDomains(plat.id, data.existingDomains, 'api_sync');
+      }
+
+      const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
+      for (const r of data.results || []) {
+        const match = pendingItems.find((i) => i.siteId === r.siteId || i.domain === r.domain);
+        if (match) {
+          updates.push({
+            itemId: match.id,
+            status: r.status as QueueItemStatus,
+            message: r.message,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        await onApplyItemUpdates(camp.id, updates);
+        const refreshed = await onLoadCampaignItems(camp.id);
+        setActiveItems(refreshed);
+      }
+
+      if (data.portalFallbackNeeded && data.notice) {
+        setStatusNotice(data.notice);
+      } else {
+        const added = Number(data.addedOrUpdatedCount) || 0;
+        const skipped = updates.filter((u) => u.status === 'already_listed').length;
+        const failed = updates.filter((u) => u.status === 'failed').length;
+        setStatusNotice(
+          `${plat.name} Direct API run finished: ${added} uploaded, ${skipped} already listed, ${failed} failed.`
+        );
+      }
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : `${plat.name} API upload failed`);
+    } finally {
+      setRunningApi(false);
+    }
+  }
+
   function copyOfflineBundle() {
     if (!activeCampaign) return;
     const plat = platforms.find((p) => p.id === activeCampaign.platformId);
@@ -621,25 +757,50 @@ export function CampaignsView({
 
         {/* Site Picker */}
         <div>
-          <div className="flex items-center justify-between mb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
             <span className="text-xs font-medium text-slate-700">
               Select Sites ({selectedSiteIds.length} / {sites.length})
             </span>
-            <button
-              type="button"
-              onClick={selectAllSites}
-              className="text-xs font-medium text-blue-700 hover:underline"
-            >
-              {selectedSiteIds.length === sites.length ? 'Clear All' : 'Select All'}
-            </button>
+            <div className="flex items-center gap-3 text-xs font-medium">
+              <button
+                type="button"
+                onClick={selectNotListedSites}
+                className="text-emerald-700 hover:underline"
+              >
+                Select Not Listed
+              </button>
+              <button
+                type="button"
+                onClick={selectAllSites}
+                className="text-blue-700 hover:underline"
+              >
+                {selectedSiteIds.length === sites.length ? 'Clear All' : 'Select All'}
+              </button>
+            </div>
           </div>
+          {sites.length > 0 && (
+            <div className="relative mb-2">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={siteSearch}
+                onChange={(e) => setSiteSearch(e.target.value)}
+                placeholder="Filter sites by domain or niche..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+              />
+            </div>
+          )}
           <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
             {sites.length === 0 ? (
               <div className="p-4 text-xs text-slate-500 text-center">
                 Add sites in Master Inventory first.
               </div>
+            ) : filteredPickerSites.length === 0 ? (
+              <div className="p-4 text-xs text-slate-500 text-center">
+                No sites match "{siteSearch}".
+              </div>
             ) : (
-              sites.map((s) => {
+              filteredPickerSites.map((s) => {
                 const already = knownSetForSelectedPlatform.has(normalizeDomain(s.domain));
                 const computedGp = activePlatform
                   ? computePlatformPrice(
@@ -753,6 +914,21 @@ export function CampaignsView({
                       </button>
                     );
                   }
+                  if (isCustomDirectApi(campPlatform) && campPlatform) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={runningApi || activeCampaign.status === 'completed'}
+                        onClick={() =>
+                          runCustomApiCampaign(activeCampaign, activeItems, campPlatform)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-40"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {runningApi ? 'Running API...' : `Run ${campPlatform.name} API`}
+                      </button>
+                    );
+                  }
                   return null;
                 })()}
                 <button
@@ -773,12 +949,76 @@ export function CampaignsView({
                 </button>
                 <button
                   type="button"
+                  disabled={activeItems.length === 0}
+                  onClick={() =>
+                    downloadCsv(
+                      `campaign-${activeCampaign.platformName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${new Date().toISOString().slice(0, 10)}.csv`,
+                      ['Domain', 'URL', 'GP Price', 'LI Price', 'Currency', 'Status', 'Message'],
+                      activeItems.map((it) => [
+                        it.domain,
+                        it.url,
+                        it.guestPostPrice,
+                        it.linkInsertionPrice,
+                        it.currency,
+                        it.status,
+                        it.message,
+                      ])
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  CSV
+                </button>
+                <button
+                  type="button"
                   onClick={copyOfflineBundle}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100"
                 >
                   {copiedBundle ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedBundle ? 'Copied JSON' : 'Copy Offline JSON'}
+                  {copiedBundle ? 'Copied JSON' : 'JSON'}
                 </button>
+                {onDeleteCampaign && (
+                  confirmDeleteId === activeCampaign.id ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingCamp}
+                        onClick={async () => {
+                          setDeletingCamp(true);
+                          try {
+                            await onDeleteCampaign(activeCampaign.id);
+                            setConfirmDeleteId(null);
+                            setActiveCampaignId('');
+                            setActiveItems([]);
+                            setStatusNotice('Campaign deleted.');
+                          } finally {
+                            setDeletingCamp(false);
+                          }
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {deletingCamp ? 'Deleting...' : 'Confirm Delete'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="px-2 py-1.5 text-xs text-slate-600 hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(activeCampaign.id)}
+                      aria-label="Delete campaign"
+                      className="p-1.5 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg hover:bg-red-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )
+                )}
               </div>
             )}
           </div>
@@ -817,6 +1057,28 @@ export function CampaignsView({
                   </div>
                 </div>
               </div>
+              {activeCampaign.totalCount > 0 && (() => {
+                const tot = activeCampaign.totalCount;
+                const addPct = (activeCampaign.addedCount / tot) * 100;
+                const updPct = (activeCampaign.updatedCount / tot) * 100;
+                const skpPct = (activeCampaign.skippedCount / tot) * 100;
+                const failPct = (activeCampaign.failedCount / tot) * 100;
+                const donePct = Math.min(100, Math.round(addPct + updPct + skpPct + failPct));
+                return (
+                  <div className="py-2.5 border-b border-slate-100 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>Execution Progress</span>
+                      <span className="font-mono font-semibold text-slate-700">{donePct}% processed</span>
+                    </div>
+                    <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden flex">
+                      <div style={{ width: `${addPct}%` }} className="bg-emerald-600 h-full" />
+                      <div style={{ width: `${updPct}%` }} className="bg-blue-600 h-full" />
+                      <div style={{ width: `${skpPct}%` }} className="bg-amber-500 h-full" />
+                      <div style={{ width: `${failPct}%` }} className="bg-red-500 h-full" />
+                    </div>
+                  </div>
+                );
+              })()}
 
               {loadingItems ? (
                 <div className="py-8 text-center text-xs text-slate-500">Loading queue items...</div>

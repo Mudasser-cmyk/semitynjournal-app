@@ -34,6 +34,7 @@ interface CheckPlatformViewProps {
   onSaveSecrets: (next: {
     growwerApiKey: string;
     linkioApiKey: string;
+    linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
@@ -124,17 +125,22 @@ export function CheckPlatformView({
     setCustomApis(secrets.customLookupApis || []);
   }, [secrets]);
 
+  const isLinkioFullApi =
+    secrets.linkioAccessMode === 'full_api' ||
+    (secrets.linkioAccessMode !== 'mcp' && linkioKey.trim().startsWith('acc_'));
+
   const activePlatforms = useMemo(() => {
     const list: Array<{ id: string; name: string }> = [];
     if (collabKey.trim()) list.push({ id: 'collaborator', name: 'Collaborator.pro' });
-    if (linkioKey.trim()) list.push({ id: 'linkio', name: 'Linkio MCP' });
+    if (linkioKey.trim())
+      list.push({ id: 'linkio', name: isLinkioFullApi ? 'Linkio Full API' : 'Linkio MCP' });
     if (growwerKey.trim()) list.push({ id: 'growwer', name: 'Growwer' });
     if (linkwatcherKey.trim()) list.push({ id: 'linkwatcher', name: 'Linkwatcher' });
     for (const c of customApis) {
       if (c.enabled && c.endpointUrl.trim()) list.push({ id: c.id, name: c.name });
     }
     return list;
-  }, [collabKey, linkioKey, growwerKey, linkwatcherKey, customApis]);
+  }, [collabKey, linkioKey, isLinkioFullApi, growwerKey, linkwatcherKey, customApis]);
 
   const activePlatformNames = useMemo(
     () => activePlatforms.map((p) => p.name),
@@ -212,6 +218,9 @@ export function CheckPlatformView({
       await onSaveSecrets({
         collaboratorApiKey: collabKey.trim(),
         linkioApiKey: linkioKey.trim(),
+        linkioAccessMode: linkioKey.trim().startsWith('acc_')
+          ? 'full_api'
+          : secrets.linkioAccessMode,
         growwerApiKey: growwerKey.trim(),
         linkwatcherApiKey: linkwatcherKey.trim(),
         customLookupApis: customApis,
@@ -770,14 +779,18 @@ export function CheckPlatformView({
               )}
             </div>
 
-            {/* Linkio MCP */}
+            {/* Linkio API / MCP */}
             <label className="block text-xs font-medium text-slate-700 space-y-1.5">
-              <span>Linkio MCP / API Key (https://mcp.linkio.com/mcp)</span>
+              <span>
+                {isLinkioFullApi
+                  ? 'Linkio Full Access API Key (acc_... · REST + MCP)'
+                  : 'Linkio MCP / API Key (https://mcp.linkio.com/mcp)'}
+              </span>
               <input
                 type="password"
                 value={linkioKey}
                 onChange={(e) => setLinkioKey(e.target.value)}
-                placeholder="acc_... or pub_..."
+                placeholder={isLinkioFullApi ? 'acc_...' : 'acc_... or pub_...'}
                 className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-blue-600"
               />
             </label>

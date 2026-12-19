@@ -524,6 +524,16 @@ export function PlatformsView({
       const cleanSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
       const builtin = resolveBuiltinKey(cleanSlug, name);
 
+      if (!builtin && apiAccessChoice !== 'none' && !apiEndpointUrl.trim()) {
+        setApiTestResult({
+          ok: false,
+          message:
+            'Enter the platform Endpoint URL (https://...) before saving Full Access API or MCP Access, or switch to Extension Only.',
+        });
+        setSaving(false);
+        return;
+      }
+
       // Sync platform automationMode if user selected Full API or MCP
       let resolvedMode = mode;
       if (apiAccessChoice === 'full_api') {

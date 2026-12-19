@@ -38,6 +38,7 @@ interface InventoryViewProps {
   onBulkImport: (drafts: Array<Partial<PublisherSite>>) => Promise<number>;
   onDeleteSite: (siteId: string) => Promise<void>;
   onRemoveDuplicateSites?: (siteIds: string[]) => Promise<number>;
+  onRemoveDomainFromPlatforms?: (domain: string) => Promise<number>;
 }
 
 const EMPTY_SITE: Omit<PublisherSite, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
@@ -80,10 +81,13 @@ export function InventoryView({
   onBulkImport,
   onDeleteSite,
   onRemoveDuplicateSites,
+  onRemoveDomainFromPlatforms,
 }: InventoryViewProps) {
   const [search, setSearch] = useState('');
   const [cleaningDuplicates, setCleaningDuplicates] = useState(false);
   const [dupNotice, setDupNotice] = useState('');
+  const [lastDeletedDomain, setLastDeletedDomain] = useState('');
+  const [clearingDomain, setClearingDomain] = useState(false);
   const [nicheFilter, setNicheFilter] = useState('all');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
@@ -919,6 +923,45 @@ export function InventoryView({
         </div>
       )}
 
+      {lastDeletedDomain && onRemoveDomainFromPlatforms && (
+        <div className="px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Removed <strong className="font-mono">{lastDeletedDomain}</strong> from Master Inventory.
+            Want to also clear it from saved Platform Listed records?
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={clearingDomain}
+              onClick={async () => {
+                setClearingDomain(true);
+                try {
+                  const removed = await onRemoveDomainFromPlatforms(lastDeletedDomain);
+                  setDupNotice(
+                    removed > 0
+                      ? `Cleared ${lastDeletedDomain} from ${removed} platform listed record(s).`
+                      : `${lastDeletedDomain} had no saved platform listed records.`
+                  );
+                  setLastDeletedDomain('');
+                } finally {
+                  setClearingDomain(false);
+                }
+              }}
+              className="px-2.5 py-1 text-xs font-semibold text-white bg-amber-700 rounded-lg hover:bg-amber-800 disabled:opacity-50"
+            >
+              {clearingDomain ? 'Clearing...' : 'Also Clear From Platform Lists'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastDeletedDomain('')}
+              className="text-amber-700 hover:text-amber-950"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Data Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {viewMode === 'live_sheet' && liveSheetSites.length > 0 ? (
@@ -1063,7 +1106,10 @@ export function InventoryView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteSite(site.id)}
+                        onClick={async () => {
+                          await onDeleteSite(site.id);
+                          setLastDeletedDomain(site.domain);
+                        }}
                         aria-label={`Delete ${site.domain}`}
                         className="text-slate-400 hover:text-red-600 align-middle"
                       >

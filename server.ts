@@ -30,7 +30,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const BRIDGE_STORE_PATH = path.resolve('/tmp', 'semitynjournal-bridge.json');
+const BRIDGE_DATA_DIR = path.resolve(process.cwd(), '.data');
+const BRIDGE_STORE_PATH = (() => {
+  try {
+    fs.mkdirSync(BRIDGE_DATA_DIR, { recursive: true });
+    return path.join(BRIDGE_DATA_DIR, 'semitynjournal-bridge.json');
+  } catch {
+    return path.resolve('/tmp', 'semitynjournal-bridge.json');
+  }
+})();
 
 interface BridgeReport {
   id: string;
@@ -108,9 +116,11 @@ function saveBridgeStore(): void {
     for (const [k, v] of bridgeStore.entries()) {
       obj[k] = v;
     }
-    fs.writeFileSync(BRIDGE_STORE_PATH, JSON.stringify(obj), 'utf8');
+    const tmpPath = `${BRIDGE_STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(obj), 'utf8');
+    fs.renameSync(tmpPath, BRIDGE_STORE_PATH);
   } catch {
-    // Non-fatal tmp cache write failure
+    // Non-fatal cache write failure
   }
 }
 
@@ -1559,6 +1569,227 @@ async function createApp() {
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Linkio upload failed';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // 8a-2. Custom Platform Direct API / MCP Upload (for any user-added platform)
+  app.post('/api/platforms/custom/upload', async (req, res) => {
+    try {
+      const {
+        platformName,
+        endpointUrl,
+        apiKey,
+        protocol,
+        authScheme,
+        sites,
+        duplicatePolicy,
+        offeringType,
+        knownDomains,
+      } = req.body || {};
+
+      const cleanUrl = String(endpointUrl || '').trim();
+      if (!cleanUrl || !isSafePublicHttpUrl(cleanUrl)) {
+        res.status(400).json({
+          error: 'Enter a valid public https:// Endpoint URL for this custom platform.',
+        });
+        return;
+      }
+      if (!Array.isArray(sites) || sites.length === 0) {
+        res.status(400).json({ error: 'At least one site is required.' });
+        return;
+      }
+
+      const cleanKey = String(apiKey || '').trim();
+      const baseHeaders: Record<string, string> = {
+        Accept: 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+      };
+      if (cleanKey) {
+        if (authScheme === 'x_api_key') {
+          baseHeaders['X-Api-Key'] = cleanKey;
+        } else {
+          baseHeaders.Authorization = `Bearer ${cleanKey}`;
+        }
+      }
+
+      const existingSet = new Set(
+        (Array.isArray(knownDomains) ? knownDomains : [])
+          .map((d) => normalizeDomain(String(d || '')))
+          .filter(Boolean)
+      );
+
+      let mcpWriteTool: { name: string } | undefined;
+      if (protocol === 'mcp') {
+        try {
+          const listResp = await fetch(cleanUrl, {
+            method: 'POST',
+            headers: baseHeaders,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/list',
+              params: {},
+            }),
+          });
+          if (listResp.ok) {
+            const parsed = parseJsonOrSsePayload(await listResp.text()) as {
+              result?: { tools?: Array<{ name: string; description?: string }> };
+            } | null;
+            mcpWriteTool = (parsed?.result?.tools || []).find((t) => {
+              const n = `${t.name} ${t.description || ''}`.toLowerCase();
+              const isWrite = /(add|create|submit|register|upsert|publish|insert)/.test(n);
+              const isSite = /(site|website|domain|offering|media|listing)/.test(t.name.toLowerCase());
+              const isOrder = /(order|cart|invoice|search|list|get_|find_|delete|remove)/.test(
+                t.name.toLowerCase()
+              );
+              return isWrite && isSite && !isOrder;
+            });
+          }
+        } catch {
+          // Will report below
+        }
+      }
+
+      const results: Array<{ siteId: string; domain: string; status: string; message: string }> = [];
+      let addedOrUpdatedCount = 0;
+      let fallbackNeeded = false;
+      let fallbackNotice = '';
+
+      for (const rawSite of sites) {
+        const s = (rawSite || {}) as Record<string, unknown>;
+        const siteId = String(s.id || '');
+        const domain = normalizeDomain(String(s.domain || s.url || ''));
+        if (!domain) {
+          results.push({ siteId, domain: '', status: 'failed', message: 'Invalid domain' });
+          continue;
+        }
+        const url = String(s.url || `https://${domain}`).startsWith('http')
+          ? String(s.url)
+          : `https://${domain}`;
+        const isExisting = existingSet.has(domain);
+        if (isExisting && duplicatePolicy === 'skip_existing') {
+          results.push({
+            siteId,
+            domain,
+            status: 'already_listed',
+            message: `Already listed on ${platformName || 'platform'} (skipped)`,
+          });
+          continue;
+        }
+
+        if (fallbackNotice) {
+          results.push({ siteId, domain, status: 'failed', message: fallbackNotice });
+          continue;
+        }
+
+        const payload = {
+          domain,
+          url,
+          niche: String(s.niche || 'General'),
+          language: String(s.language || 'English'),
+          country: String(s.country || 'United States'),
+          currency: String(s.currency || 'USD'),
+          guestPostPrice: Number(s.guestPostPrice) || 0,
+          linkInsertionPrice: Number(s.linkInsertionPrice) || 0,
+          linkType: String(s.linkType || 'Dofollow'),
+          turnaroundDays: Math.max(1, Number(s.turnaroundDays) || 3),
+          offeringType: offeringType || 'both',
+        };
+
+        try {
+          if (protocol === 'mcp') {
+            if (!mcpWriteTool) {
+              fallbackNeeded = true;
+              fallbackNotice = `${platformName || 'This MCP server'} does not expose a publisher-site upload tool. Use "Push to Extension" instead.`;
+              results.push({ siteId, domain, status: 'failed', message: fallbackNotice });
+              continue;
+            }
+            const callResp = await fetch(cleanUrl, {
+              method: 'POST',
+              headers: baseHeaders,
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: Date.now(),
+                method: 'tools/call',
+                params: { name: mcpWriteTool.name, arguments: payload },
+              }),
+            });
+            const callJson = parseJsonOrSsePayload(await callResp.text()) as {
+              error?: { message?: string };
+              result?: { isError?: boolean; content?: Array<{ text?: string }> };
+            } | null;
+            if (callResp.ok && !callJson?.error && !callJson?.result?.isError) {
+              existingSet.add(domain);
+              addedOrUpdatedCount += 1;
+              results.push({
+                siteId,
+                domain,
+                status: isExisting ? 'updated' : 'added',
+                message: `Uploaded via MCP tool (${mcpWriteTool.name})`,
+              });
+            } else {
+              results.push({
+                siteId,
+                domain,
+                status: 'failed',
+                message:
+                  callJson?.error?.message ||
+                  callJson?.result?.content?.[0]?.text ||
+                  `MCP HTTP ${callResp.status}`,
+              });
+            }
+          } else {
+            const resp = await fetch(cleanUrl, {
+              method: 'POST',
+              headers: baseHeaders,
+              body: JSON.stringify(payload),
+            });
+            const txt = await resp.text();
+            if (resp.ok) {
+              existingSet.add(domain);
+              addedOrUpdatedCount += 1;
+              results.push({
+                siteId,
+                domain,
+                status: isExisting ? 'updated' : 'added',
+                message: `Uploaded directly via ${platformName || 'API'}`,
+              });
+            } else {
+              if (resp.status === 404 || resp.status === 405) {
+                fallbackNeeded = true;
+                fallbackNotice = `${platformName || 'Endpoint'} returned HTTP ${resp.status} for POST upload. Check the Endpoint URL in Platforms & Rules or use "Push to Extension".`;
+                results.push({ siteId, domain, status: 'failed', message: fallbackNotice });
+              } else {
+                results.push({
+                  siteId,
+                  domain,
+                  status: 'failed',
+                  message: `HTTP ${resp.status}: ${txt.slice(0, 140)}`,
+                });
+              }
+            }
+          }
+        } catch (err) {
+          results.push({
+            siteId,
+            domain,
+            status: 'failed',
+            message: err instanceof Error ? err.message : 'Request failed',
+          });
+        }
+      }
+
+      res.json({
+        ok: true,
+        existingDomains: Array.from(existingSet),
+        addedOrUpdatedCount,
+        portalFallbackNeeded: fallbackNeeded,
+        notice: fallbackNotice || undefined,
+        results,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Custom API upload failed';
       res.status(502).json({ error: msg });
     }
   });

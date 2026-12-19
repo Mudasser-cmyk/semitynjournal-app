@@ -992,6 +992,63 @@ export async function markCampaignStatus(
   }
 }
 
+export async function removeCampaign(uid: string, campaignId: string): Promise<void> {
+  const path = `users/${uid}/campaigns/${campaignId}`;
+  try {
+    const items = await fetchCampaignItems(uid, campaignId);
+    for (let offset = 0; offset < items.length; offset += 250) {
+      const slice = items.slice(offset, offset + 250);
+      const batch = writeBatch(db);
+      for (const it of slice) {
+        batch.delete(doc(db, 'users', uid, 'campaigns', campaignId, 'items', it.id));
+      }
+      await batch.commit();
+      trackFirestoreUsage('delete', slice.length, 'campaigns');
+    }
+    await deleteDoc(doc(db, 'users', uid, 'campaigns', campaignId));
+    trackFirestoreUsage('delete', 1, 'campaigns');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function removeKnownDomainRecords(uid: string, domain: string): Promise<number> {
+  const norm = normalizeDomain(domain);
+  if (!norm) return 0;
+  const path = `users/${uid}/platformSites`;
+  try {
+    const all = await fetchKnownPlatformSites(uid);
+    const matching = all.filter((r) => normalizeDomain(r.domain) === norm);
+    if (matching.length === 0) return 0;
+    const touchedPlatformIds = new Set<string>();
+    for (let offset = 0; offset < matching.length; offset += 250) {
+      const slice = matching.slice(offset, offset + 250);
+      const batch = writeBatch(db);
+      for (const m of slice) {
+        batch.delete(doc(db, 'users', uid, 'platformSites', m.id));
+        touchedPlatformIds.add(m.platformId);
+      }
+      await batch.commit();
+      trackFirestoreUsage('delete', slice.length, 'platforms');
+    }
+    for (const pid of touchedPlatformIds) {
+      const remaining = all.filter((r) => r.platformId === pid && normalizeDomain(r.domain) !== norm);
+      try {
+        await updateDoc(doc(db, 'users', uid, 'platforms', pid), {
+          knownExistingDomainsCount: remaining.length,
+          updatedAt: serverTimestamp(),
+        });
+        trackFirestoreUsage('write', 1, 'platforms');
+      } catch {
+        // Ignore if platform was already deleted
+      }
+    }
+    return matching.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function fetchOrderBatches(uid: string): Promise<MarketplaceOrderBatch[]> {
   const path = `users/${uid}/orders`;
   try {

@@ -12,6 +12,7 @@ import {
 } from 'firebase/auth';
 import {
   Activity,
+  BarChart3,
   Download,
   Globe,
   Layers,
@@ -24,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnalyticsView, type AutoSyncInterval, type SyncLogEntry } from './components/AnalyticsView';
 import { ApiQuotasView } from './components/ApiQuotasView';
 import { CampaignsView } from './components/CampaignsView';
 import { CheckPlatformView } from './components/CheckPlatformView';
@@ -31,6 +33,7 @@ import { ExtensionHubView } from './components/ExtensionHubView';
 import { InventoryView } from './components/InventoryView';
 import { OrdersView } from './components/OrdersView';
 import { PlatformsView } from './components/PlatformsView';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { normalizeDomain } from './data/platformPresets';
 import { auth } from './firebase';
 import {
@@ -47,6 +50,8 @@ import {
   getPrivateSecrets,
   recordKnownPlatformDomains,
   regenerateSyncToken,
+  removeCampaign,
+  removeKnownDomainRecords,
   removeKnownPlatformSite,
   removePlatform,
   removeSite,
@@ -83,6 +88,7 @@ type NavSection =
   | 'orders'
   | 'platforms'
   | 'campaigns'
+  | 'analytics'
   | 'api'
   | 'extension';
 
@@ -117,6 +123,27 @@ export default function App() {
   const [downloadError, setDownloadError] = useState('');
   const [recordedNotice, setRecordedNotice] = useState('');
   const syncingRecordedRef = useRef(false);
+
+  // Automated Platform Sync Scheduler (persisted in localStorage, zero extra Firestore quota on mount)
+  const [autoSyncInterval, setAutoSyncInterval] = useState<AutoSyncInterval>(() => {
+    try {
+      const saved = localStorage.getItem('semityn_autosync_interval');
+      if (saved === '6h' || saved === '12h' || saved === '24h' || saved === 'off') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'off';
+  });
+  const [lastAutoSyncAt, setLastAutoSyncAt] = useState<string>(() => {
+    try {
+      return localStorage.getItem('semityn_autosync_last') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
+  const syncingAllRef = useRef(false);
 
   const loadWorkspaceData = useCallback(async (uid: string, displayName: string) => {
     setLoadingData(true);
@@ -446,6 +473,20 @@ export default function App() {
     setSites((prev) => prev.filter((s) => s.id !== siteId));
   }
 
+  async function handleRemoveDomainFromPlatforms(domain: string): Promise<number> {
+    if (!user) return 0;
+    const removed = await removeKnownDomainRecords(user.uid, domain);
+    if (removed > 0) {
+      const [updatedKnown, updatedPlatforms] = await Promise.all([
+        fetchKnownPlatformSites(user.uid),
+        fetchPlatforms(user.uid),
+      ]);
+      setKnownSites(updatedKnown);
+      setPlatforms(updatedPlatforms);
+    }
+    return removed;
+  }
+
   async function handleRemoveDuplicateSites(siteIds: string[]): Promise<number> {
     if (!user || siteIds.length === 0) return 0;
     const removed = await removeSitesBatch(user.uid, siteIds);
@@ -559,6 +600,12 @@ export default function App() {
     setCampaigns(await fetchCampaigns(user.uid));
   }
 
+  async function handleDeleteCampaign(campaignId: string) {
+    if (!user) return;
+    await removeCampaign(user.uid, campaignId);
+    setCampaigns((prev) => prev.filter((c) => c.id !== campaignId));
+  }
+
   async function handleRegenerateToken() {
     if (!user) return '';
     const newToken = await regenerateSyncToken(user.uid);
@@ -647,6 +694,7 @@ export default function App() {
     },
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
+    { id: 'analytics', label: 'Analytics & Sync', icon: BarChart3 },
     { id: 'api', label: 'API & Quotas', icon: Activity },
     { id: 'extension', label: 'Extension & Keys', icon: Puzzle },
   ];
@@ -657,9 +705,174 @@ export default function App() {
     orders: 'Multi-Platform Orders & Checkout',
     platforms: 'Platforms & Duplicate Rules',
     campaigns: 'Campaign Runner',
+    analytics: 'Analytics, Profit & Auto-Sync',
     api: 'API & Daily Quotas',
     extension: 'Multi-Browser Extension & Keys',
   };
+
+  function handleChangeAutoSyncInterval(next: AutoSyncInterval) {
+    setAutoSyncInterval(next);
+    try {
+      localStorage.setItem('semityn_autosync_interval', next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const handleRunFullSync = useCallback(async () => {
+    if (!user || syncingAllRef.current) return;
+    syncingAllRef.current = true;
+    setSyncingAll(true);
+    const logs: SyncLogEntry[] = [];
+    try {
+      for (const p of platforms) {
+        const s = `${p.slug} ${p.name}`.toLowerCase();
+        const builtin = s.includes('linkio')
+          ? 'linkio'
+          : s.includes('growwer')
+            ? 'growwer'
+            : s.includes('collaborator')
+              ? 'collaborator'
+              : s.includes('linkwatcher')
+                ? 'linkwatcher'
+                : null;
+
+        let apiKey = '';
+        let endpointUrl = '';
+        let accessMode: 'full_api' | 'mcp' = 'full_api';
+        let authScheme: 'bearer' | 'x_api_key' = 'bearer';
+
+        if (builtin === 'linkio') {
+          apiKey = secrets.linkioApiKey?.trim() || '';
+          accessMode =
+            secrets.linkioAccessMode === 'mcp' ||
+            (!apiKey.startsWith('acc_') && secrets.linkioAccessMode !== 'full_api')
+              ? 'mcp'
+              : 'full_api';
+        } else if (builtin === 'growwer') {
+          apiKey = secrets.growwerApiKey?.trim() || '';
+        } else if (builtin === 'collaborator') {
+          apiKey = secrets.collaboratorApiKey?.trim() || '';
+          authScheme = 'x_api_key';
+        } else if (builtin === 'linkwatcher') {
+          apiKey = secrets.linkwatcherApiKey?.trim() || '';
+        } else {
+          const customCfg = (secrets.customLookupApis || []).find(
+            (c) =>
+              c.enabled &&
+              c.endpointUrl.trim() &&
+              (c.platformId === p.id || c.name.trim().toLowerCase() === p.name.trim().toLowerCase())
+          );
+          if (customCfg) {
+            apiKey = customCfg.apiKey || '';
+            endpointUrl = customCfg.endpointUrl.trim();
+            accessMode = customCfg.protocol === 'mcp' ? 'mcp' : 'full_api';
+            authScheme = customCfg.authScheme;
+          }
+        }
+
+        if (!apiKey && !endpointUrl) continue;
+
+        try {
+          const resp = await fetch('/api/platforms/test-and-sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slug: builtin || p.slug,
+              name: p.name,
+              accessMode,
+              apiKey,
+              endpointUrl,
+              authScheme,
+            }),
+          });
+          const data = (await resp.json()) as {
+            ok?: boolean;
+            error?: string;
+            message?: string;
+            domains?: string[];
+            priceByDomain?: Record<string, number>;
+          };
+          if (resp.ok && data.ok) {
+            const doms = Array.isArray(data.domains) ? data.domains : [];
+            if (doms.length > 0) {
+              await recordKnownPlatformDomains(
+                user.uid,
+                p.id,
+                doms,
+                accessMode === 'mcp' ? 'mcp_sync' : 'api_sync',
+                data.priceByDomain
+              );
+            }
+            logs.push({
+              platformId: p.id,
+              platformName: p.name,
+              ok: true,
+              domainsFound: doms.length,
+              message: data.message || `Synced ${doms.length} domain(s).`,
+              syncedAt: new Date().toISOString(),
+            });
+          } else {
+            logs.push({
+              platformId: p.id,
+              platformName: p.name,
+              ok: false,
+              domainsFound: 0,
+              message: data.error || data.message || `HTTP ${resp.status}`,
+              syncedAt: new Date().toISOString(),
+            });
+          }
+        } catch (err) {
+          logs.push({
+            platformId: p.id,
+            platformName: p.name,
+            ok: false,
+            domainsFound: 0,
+            message: err instanceof Error ? err.message : 'Sync failed',
+            syncedAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      if (logs.some((l) => l.ok && l.domainsFound > 0)) {
+        const [updatedKnown, updatedPlatforms] = await Promise.all([
+          fetchKnownPlatformSites(user.uid),
+          fetchPlatforms(user.uid),
+        ]);
+        setKnownSites(updatedKnown);
+        setPlatforms(updatedPlatforms);
+      }
+
+      const ts = new Date().toISOString();
+      setLastAutoSyncAt(ts);
+      setSyncLogs(logs);
+      try {
+        localStorage.setItem('semityn_autosync_last', ts);
+      } catch {
+        // ignore storage errors
+      }
+    } finally {
+      syncingAllRef.current = false;
+      setSyncingAll(false);
+    }
+  }, [user, platforms, secrets]);
+
+  // Run scheduled auto-sync while the app is open when interval is due
+  useEffect(() => {
+    if (!user || autoSyncInterval === 'off' || platforms.length === 0) return;
+    const hours = autoSyncInterval === '6h' ? 6 : autoSyncInterval === '12h' ? 12 : 24;
+    const intervalMs = hours * 3600 * 1000;
+
+    const checkAndSync = () => {
+      const lastMs = lastAutoSyncAt ? new Date(lastAutoSyncAt).getTime() : 0;
+      if (!lastMs || Date.now() - lastMs >= intervalMs) {
+        void handleRunFullSync();
+      }
+    };
+
+    const timer = setInterval(checkAndSync, 15 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [user, autoSyncInterval, lastAutoSyncAt, platforms.length, handleRunFullSync]);
 
   function handleAddToOrderCart(item: OrderCartItem) {
     setOrderCartItems((prev) => {
@@ -751,6 +964,7 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-200 space-y-3">
+          <PWAInstallButton />
           <div className="text-xs">
             <div className="font-medium text-slate-900 truncate">
               {user.displayName || 'Publisher'}
@@ -834,6 +1048,9 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <div className="lg:hidden">
+              <PWAInstallButton compact />
+            </div>
             {downloadError && (
               <span className="text-xs text-red-600 max-w-[220px] truncate">{downloadError}</span>
             )}
@@ -897,6 +1114,7 @@ export default function App() {
               onBulkImport={handleBulkImport}
               onDeleteSite={handleDeleteSite}
               onRemoveDuplicateSites={handleRemoveDuplicateSites}
+              onRemoveDomainFromPlatforms={handleRemoveDomainFromPlatforms}
             />
           )}
 
@@ -966,7 +1184,25 @@ export default function App() {
               onCreateCampaign={handleCreateCampaign}
               onLoadCampaignItems={handleLoadCampaignItems}
               onApplyItemUpdates={handleApplyItemUpdates}
+              onDeleteCampaign={handleDeleteCampaign}
               onRecordKnownDomains={handleRecordKnownDomains}
+            />
+          )}
+
+          {section === 'analytics' && (
+            <AnalyticsView
+              sites={sites}
+              platforms={platforms}
+              knownSites={knownSites}
+              campaigns={campaigns}
+              orderBatches={orderBatches}
+              secrets={secrets}
+              autoSyncInterval={autoSyncInterval}
+              onChangeAutoSyncInterval={handleChangeAutoSyncInterval}
+              lastAutoSyncAt={lastAutoSyncAt}
+              syncingAll={syncingAll}
+              syncLogs={syncLogs}
+              onRunFullSync={handleRunFullSync}
             />
           )}
 
@@ -992,6 +1228,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }

@@ -526,10 +526,12 @@ export function PlatformsView({
 
       // Sync platform automationMode if user selected Full API or MCP
       let resolvedMode = mode;
-      if (apiAccessChoice === 'full_api' && mode === 'extension') {
-        resolvedMode = builtin === 'linkio' ? 'mcp_readonly_ext' : 'api';
-      } else if (apiAccessChoice === 'mcp' && mode === 'extension') {
+      if (apiAccessChoice === 'full_api') {
+        resolvedMode = 'api';
+      } else if (apiAccessChoice === 'mcp' && mode !== 'mcp_readonly_ext') {
         resolvedMode = 'mcp_readonly_ext';
+      } else if (apiAccessChoice === 'none' && mode === 'api') {
+        resolvedMode = 'extension';
       }
 
       const savedPlatformId = await onSavePlatform(

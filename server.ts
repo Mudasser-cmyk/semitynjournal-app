@@ -1258,6 +1258,311 @@ async function createApp() {
     }
   });
 
+  // 8a. Linkio Full Access API Direct Upload (1-click publish from Send/Campaigns page)
+  app.post('/api/platforms/linkio/upload', async (req, res) => {
+    try {
+      const { apiKey, sites, duplicatePolicy, offeringType } = req.body || {};
+      if (typeof apiKey !== 'string' || apiKey.trim().length < 8) {
+        res.status(400).json({ error: 'Linkio Full Access API key (acc_...) is required.' });
+        return;
+      }
+      if (!Array.isArray(sites) || sites.length === 0) {
+        res.status(400).json({ error: 'At least one site is required.' });
+        return;
+      }
+
+      const cleanKey = apiKey.trim();
+      const mcpHeaders = {
+        Authorization: `Bearer ${cleanKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      };
+      const restHeaders = {
+        Authorization: `Bearer ${cleanKey}`,
+        'X-API-Key': cleanKey,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
+
+      // Step 1: Sync existing domains + discover MCP tools exposed by Linkio for this key
+      const syncResult = await syncLinkioAccount(cleanKey, 'full_api');
+      const existingSet = new Set(syncResult.existingDomains.map((d) => normalizeDomain(d)));
+
+      let discoveredTools: Array<{
+        name: string;
+        description?: string;
+        inputSchema?: { properties?: Record<string, unknown>; required?: string[] };
+      }> = [];
+      try {
+        const listResp = await fetch('https://mcp.linkio.com/mcp', {
+          method: 'POST',
+          headers: mcpHeaders,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/list',
+            params: {},
+          }),
+        });
+        if (listResp.ok) {
+          const parsed = parseJsonOrSsePayload(await listResp.text()) as {
+            result?: {
+              tools?: Array<{
+                name: string;
+                description?: string;
+                inputSchema?: { properties?: Record<string, unknown>; required?: string[] };
+              }>;
+            };
+          } | null;
+          if (Array.isArray(parsed?.result?.tools)) {
+            discoveredTools = parsed.result.tools;
+          }
+        }
+      } catch {
+        // Continue to REST probing if MCP list fails
+      }
+
+      const writeTool = discoveredTools.find((t) => {
+        const n = `${t.name} ${t.description || ''}`.toLowerCase();
+        const isWriteVerb = /(add|create|submit|register|upsert|publish|insert|update)/.test(n);
+        const isPublisherTarget = /(publisher.*site|publisher.*offering|offering|my_site|seller.*site|website|domain|listing|media)/.test(
+          t.name.toLowerCase()
+        );
+        const isExcluded = /(order|line_item|workflow|invoice|article|content|qa|cart|search|list|get_|find_|read_|delete|remove|project)/.test(
+          t.name.toLowerCase()
+        );
+        return isWriteVerb && isPublisherTarget && !isExcluded;
+      });
+
+      const restWriteEndpoints = [
+        'https://www.linkio.com/api/publisher-offerings',
+        'https://www.linkio.com/api/publisher/offerings',
+        'https://www.linkio.com/api/publisher/sites',
+        'https://www.linkio.com/api/websites',
+      ];
+
+      function buildSitePayload(s: Record<string, unknown>, domain: string, url: string) {
+        const gp = Number(s.guestPostPrice) || 0;
+        const li = Number(s.linkInsertionPrice) || 0;
+        const currency = String(s.currency || 'USD').toUpperCase();
+        const niche = String(s.niche || 'General').trim();
+        const language = String(s.language || 'English').trim();
+        const country = String(s.country || 'United States').trim();
+        const linkType = String(s.linkType || 'Dofollow').trim();
+        const turnaroundDays = Math.max(1, Number(s.turnaroundDays) || 3);
+        const includeGp = offeringType !== 'link_insertion';
+        const includeLi = offeringType !== 'guest_post';
+
+        return {
+          domain,
+          url,
+          website: url,
+          website_url: url,
+          websiteUrl: url,
+          niche,
+          category: niche,
+          categories: niche
+            .split(/[,/|]+/)
+            .map((x) => x.trim())
+            .filter(Boolean),
+          language,
+          country,
+          currency,
+          link_type: linkType.toLowerCase(),
+          linkType,
+          turnaround_days: turnaroundDays,
+          turnaroundDays,
+          guest_post_price: includeGp ? gp : undefined,
+          guestPostPrice: includeGp ? gp : undefined,
+          link_insertion_price: includeLi ? li : undefined,
+          linkInsertionPrice: includeLi ? li : undefined,
+          price: includeGp && gp > 0 ? gp : li,
+          offering_type: offeringType || 'both',
+          notes: String(s.editorialNotes || '').trim() || undefined,
+        };
+      }
+
+      const results: Array<{ siteId: string; domain: string; status: string; message: string }> = [];
+      let workingRestEndpoint: string | null = null;
+      let writeApiUnavailableReason = '';
+      let addedOrUpdatedCount = 0;
+
+      for (const rawSite of sites) {
+        const s = (rawSite || {}) as Record<string, unknown>;
+        const siteId = String(s.id || '');
+        const domain = normalizeDomain(String(s.domain || s.url || ''));
+        if (!domain) {
+          results.push({ siteId, domain: '', status: 'failed', message: 'Invalid domain' });
+          continue;
+        }
+        const url = String(s.url || `https://${domain}`).startsWith('http')
+          ? String(s.url)
+          : `https://${domain}`;
+        const isExisting = existingSet.has(domain);
+
+        if (isExisting && duplicatePolicy === 'skip_existing') {
+          results.push({
+            siteId,
+            domain,
+            status: 'already_listed',
+            message: 'Already listed in Linkio (skipped by duplicate rule)',
+          });
+          continue;
+        }
+
+        if (writeApiUnavailableReason) {
+          results.push({
+            siteId,
+            domain,
+            status: 'failed',
+            message: writeApiUnavailableReason,
+          });
+          continue;
+        }
+
+        const basePayload = buildSitePayload(s, domain, url);
+        let uploaded = false;
+        let lastAttemptErr = '';
+
+        // Attempt 1: Discovered Linkio MCP publisher-write tool
+        if (writeTool) {
+          try {
+            const propKeys = Object.keys(writeTool.inputSchema?.properties || {});
+            const toolArgs: Record<string, unknown> =
+              propKeys.length > 0
+                ? Object.fromEntries(
+                    propKeys
+                      .filter((k) => k in basePayload && basePayload[k as keyof typeof basePayload] !== undefined)
+                      .map((k) => [k, basePayload[k as keyof typeof basePayload]])
+                  )
+                : {
+                    domain,
+                    url,
+                    niche: basePayload.niche,
+                    language: basePayload.language,
+                    country: basePayload.country,
+                    currency: basePayload.currency,
+                    guestPostPrice: basePayload.guestPostPrice,
+                    linkInsertionPrice: basePayload.linkInsertionPrice,
+                    linkType: basePayload.linkType,
+                    turnaroundDays: basePayload.turnaroundDays,
+                  };
+            const callResp = await fetch('https://mcp.linkio.com/mcp', {
+              method: 'POST',
+              headers: mcpHeaders,
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: Date.now(),
+                method: 'tools/call',
+                params: { name: writeTool.name, arguments: toolArgs },
+              }),
+            });
+            const callText = await callResp.text();
+            const callJson = parseJsonOrSsePayload(callText) as {
+              error?: { message?: string };
+              result?: { isError?: boolean; content?: Array<{ text?: string }> };
+            } | null;
+
+            if (callResp.ok && !callJson?.error && !callJson?.result?.isError) {
+              uploaded = true;
+              existingSet.add(domain);
+              addedOrUpdatedCount += 1;
+              results.push({
+                siteId,
+                domain,
+                status: isExisting ? 'updated' : 'added',
+                message: `Uploaded directly to Linkio via MCP tool (${writeTool.name})`,
+              });
+            } else {
+              lastAttemptErr =
+                callJson?.error?.message ||
+                callJson?.result?.content?.[0]?.text ||
+                `MCP ${writeTool.name} HTTP ${callResp.status}`;
+            }
+          } catch (err) {
+            lastAttemptErr = err instanceof Error ? err.message : 'MCP write request failed';
+          }
+        }
+
+        // Attempt 2: Linkio REST Full Access API endpoints
+        if (!uploaded) {
+          const candidates: string[] = workingRestEndpoint
+            ? [workingRestEndpoint]
+            : restWriteEndpoints;
+          const statusesSeen: string[] = [];
+          let hitPermanentUnsupported = true;
+
+          for (const endpoint of candidates) {
+            try {
+              const resp = await fetch(endpoint, {
+                method: 'POST',
+                headers: restHeaders,
+                body: JSON.stringify(basePayload),
+              });
+              const txt = await resp.text();
+              if (resp.ok) {
+                workingRestEndpoint = endpoint;
+                uploaded = true;
+                hitPermanentUnsupported = false;
+                existingSet.add(domain);
+                addedOrUpdatedCount += 1;
+                results.push({
+                  siteId,
+                  domain,
+                  status: isExisting ? 'updated' : 'added',
+                  message: `Uploaded directly to Linkio API (${endpoint.replace('https://www.linkio.com', '')})`,
+                });
+                break;
+              }
+              statusesSeen.push(`${endpoint.replace('https://www.linkio.com', '')} (${resp.status})`);
+              if (resp.status !== 404 && resp.status !== 405 && resp.status !== 401 && resp.status !== 403) {
+                hitPermanentUnsupported = false;
+                lastAttemptErr = `Linkio HTTP ${resp.status}: ${txt.slice(0, 160)}`;
+              }
+            } catch (err) {
+              hitPermanentUnsupported = false;
+              lastAttemptErr = err instanceof Error ? err.message : 'Network error calling Linkio API';
+            }
+          }
+
+          if (!uploaded) {
+            if (hitPermanentUnsupported && !workingRestEndpoint && !writeTool) {
+              writeApiUnavailableReason = `Linkio's API (${statusesSeen.join(', ')}) does not expose a publisher-site upload endpoint for this key. Use "Push to Extension" to add sites in Linkio Publisher Portal.`;
+              results.push({
+                siteId,
+                domain,
+                status: 'failed',
+                message: writeApiUnavailableReason,
+              });
+            } else {
+              results.push({
+                siteId,
+                domain,
+                status: 'failed',
+                message: lastAttemptErr || `Linkio rejected site (${statusesSeen.join(', ')})`,
+              });
+            }
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        existingDomains: Array.from(existingSet),
+        priceByDomain: syncResult.priceByDomain,
+        availableTools: discoveredTools.map((t) => t.name),
+        writeToolUsed: writeTool?.name || workingRestEndpoint || '',
+        addedOrUpdatedCount,
+        portalFallbackNeeded: Boolean(writeApiUnavailableReason),
+        notice: writeApiUnavailableReason || undefined,
+        results,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Linkio upload failed';
+      res.status(502).json({ error: msg });
+    }
+  });
+
   // 8b. Unified Platform API / MCP Test & Existing Sites Sync (Works for ALL platforms & rules)
   app.post('/api/platforms/test-and-sync', async (req, res) => {
     try {

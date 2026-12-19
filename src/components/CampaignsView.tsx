@@ -83,6 +83,28 @@ export function CampaignsView({
     [campaigns, activeCampaignId]
   );
 
+  function isGrowwerDirectApi(plat?: PlatformConfig | null): boolean {
+    if (!plat) return false;
+    const isGrowwer = plat.slug === 'growwer' || plat.name.toLowerCase().includes('growwer');
+    return isGrowwer && plat.mode === 'api' && Boolean(secrets.growwerApiKey?.trim());
+  }
+
+  function isLinkioDirectApi(plat?: PlatformConfig | null): boolean {
+    if (!plat) return false;
+    const isLinkio = plat.slug === 'linkio' || plat.name.toLowerCase().includes('linkio');
+    const key = secrets.linkioApiKey?.trim() || '';
+    if (!isLinkio || !key) return false;
+    if (plat.mode === 'api') return true;
+    return (
+      secrets.linkioAccessMode === 'full_api' ||
+      (secrets.linkioAccessMode !== 'mcp' && key.startsWith('acc_'))
+    );
+  }
+
+  function isDirectApiPlatform(plat?: PlatformConfig | null): boolean {
+    return isGrowwerDirectApi(plat) || isLinkioDirectApi(plat);
+  }
+
   const knownSetForSelectedPlatform = useMemo(() => {
     if (!activePlatform) return new Set<string>();
     return new Set(
@@ -305,12 +327,10 @@ export function CampaignsView({
       setCampaignName('');
       setSelectedSiteIds([]);
 
-      if (
-        activePlatform.mode === 'api' &&
-        activePlatform.slug === 'growwer' &&
-        secrets.growwerApiKey
-      ) {
+      if (isGrowwerDirectApi(activePlatform)) {
         await runGrowwerApiCampaign(created.campaign, created.items, activePlatform);
+      } else if (isLinkioDirectApi(activePlatform)) {
+        await runLinkioApiCampaign(created.campaign, created.items, activePlatform);
       } else {
         await pushToExtensionBridge(created.campaign, created.items);
       }
@@ -396,6 +416,94 @@ export function CampaignsView({
     }
   }
 
+  async function runLinkioApiCampaign(
+    camp: CampaignRun,
+    items: CampaignQueueItem[],
+    plat: PlatformConfig
+  ) {
+    const apiKey = secrets.linkioApiKey?.trim() || '';
+    if (!apiKey) {
+      setStatusNotice(
+        'Campaign created, but Linkio Full Access API Key (acc_...) is missing. Add it in Platforms & Rules → Linkio.'
+      );
+      return;
+    }
+
+    const pendingItems = items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    if (pendingItems.length === 0) {
+      setStatusNotice('All sites in this campaign are already completed or skipped.');
+      return;
+    }
+
+    setRunningApi(true);
+    try {
+      const resp = await fetch('/api/platforms/linkio/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey,
+          offeringType: camp.offeringType,
+          duplicatePolicy: plat.duplicatePolicy,
+          sites: pendingItems.map((i) => {
+            const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
+            return {
+              id: i.siteId,
+              domain: i.domain,
+              url: i.url,
+              niche: full?.niche || i.niche,
+              country: full?.country || 'United States',
+              linkType: full?.linkType || 'Dofollow',
+              currency: full?.currency || i.currency || 'USD',
+              guestPostPrice: i.guestPostPrice,
+              linkInsertionPrice: i.linkInsertionPrice,
+              language: full?.language || i.language,
+              turnaroundDays: full?.turnaroundDays || 3,
+              editorialNotes: full?.editorialNotes || '',
+            };
+          }),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Linkio API upload failed');
+
+      if (Array.isArray(data.existingDomains) && data.existingDomains.length > 0) {
+        await onRecordKnownDomains(plat.id, data.existingDomains, 'api_sync');
+      }
+
+      const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
+      for (const r of data.results || []) {
+        const match = pendingItems.find((i) => i.siteId === r.siteId || i.domain === r.domain);
+        if (match) {
+          updates.push({
+            itemId: match.id,
+            status: r.status as QueueItemStatus,
+            message: r.message,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        await onApplyItemUpdates(camp.id, updates);
+        const refreshed = await onLoadCampaignItems(camp.id);
+        setActiveItems(refreshed);
+      }
+
+      if (data.portalFallbackNeeded && data.notice) {
+        setStatusNotice(data.notice);
+      } else {
+        const added = Number(data.addedOrUpdatedCount) || 0;
+        const skipped = updates.filter((u) => u.status === 'already_listed').length;
+        const failed = updates.filter((u) => u.status === 'failed').length;
+        setStatusNotice(
+          `Linkio Direct API run finished: ${added} uploaded, ${skipped} already listed, ${failed} failed.`
+        );
+      }
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Linkio API upload failed');
+    } finally {
+      setRunningApi(false);
+    }
+  }
+
   function copyOfflineBundle() {
     if (!activeCampaign) return;
     const plat = platforms.find((p) => p.id === activeCampaign.platformId);
@@ -456,8 +564,11 @@ export function CampaignsView({
         {activePlatform && (
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 space-y-1">
             <div>
-              <strong>Browser:</strong> {activePlatform.browserProfile} ·{' '}
-              <strong>Markup:</strong> +{activePlatform.priceMarkupPercent}% / +$
+              <strong>Browser:</strong>{' '}
+              {isDirectApiPlatform(activePlatform)
+                ? 'Direct API (No Browser Needed)'
+                : activePlatform.browserProfile}{' '}
+              · <strong>Markup:</strong> +{activePlatform.priceMarkupPercent}% / +$
               {activePlatform.priceFlatMarkup}
             </div>
             <div>
@@ -473,6 +584,11 @@ export function CampaignsView({
             {activePlatform.slug === 'growwer' && (
               <div className="text-amber-700 font-medium">
                 Note: Growwer API submits exact numeric prices as EUR.
+              </div>
+            )}
+            {isLinkioDirectApi(activePlatform) && (
+              <div className="text-emerald-700 font-medium">
+                Linkio Full Access API connected — will check duplicates &amp; submit directly via API.
               </div>
             )}
           </div>
@@ -568,9 +684,7 @@ export function CampaignsView({
           <Play className="w-3.5 h-3.5" />
           {creating || runningApi
             ? 'Launching...'
-            : activePlatform?.mode === 'api' &&
-                activePlatform.slug === 'growwer' &&
-                secrets.growwerApiKey
+            : isDirectApiPlatform(activePlatform)
               ? 'Run Direct API Upload'
               : 'Create & Push to Chrome Extension'}
         </button>
@@ -609,7 +723,7 @@ export function CampaignsView({
               <div className="flex flex-wrap items-center gap-2">
                 {(() => {
                   const campPlatform = platforms.find((p) => p.id === activeCampaign.platformId);
-                  if (campPlatform?.mode === 'api' && campPlatform.slug === 'growwer') {
+                  if (isGrowwerDirectApi(campPlatform) && campPlatform) {
                     return (
                       <button
                         type="button"
@@ -621,6 +735,21 @@ export function CampaignsView({
                       >
                         <Play className="w-3.5 h-3.5" />
                         {runningApi ? 'Running API...' : 'Run Growwer API'}
+                      </button>
+                    );
+                  }
+                  if (isLinkioDirectApi(campPlatform) && campPlatform) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={runningApi || activeCampaign.status === 'completed'}
+                        onClick={() =>
+                          runLinkioApiCampaign(activeCampaign, activeItems, campPlatform)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-40"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {runningApi ? 'Running API...' : 'Run Linkio API'}
                       </button>
                     );
                   }

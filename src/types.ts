@@ -82,6 +82,8 @@ export interface UserIntegrationSecrets {
   linkwatcherApiKey?: string;
   customLookupApis?: CustomLookupApiConfig[];
   geminiApiKeys?: GeminiApiKeyConfig[];
+  telegramBotToken?: string;
+  alertWebhookUrl?: string;
   updatedAt?: unknown;
 }
 
@@ -313,3 +315,142 @@ export interface PlatformLiveDetailsResult {
   orders: PlatformOrderDetailItem[];
 }
 
+export type TeamRole = 'admin' | 'manager' | 'va' | 'viewer';
+
+export interface TeamMember {
+  id: string;
+  ownerId: string;
+  email: string;
+  displayName: string;
+  role: TeamRole;
+  status: 'invited' | 'active' | 'disabled';
+  hideCostPrices: boolean;
+  hideApiKeys: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  ownerId: string;
+  action: string;
+  category: 'inventory' | 'campaign' | 'platform' | 'order' | 'sync' | 'team' | 'portal' | 'alerts' | 'settings';
+  summary: string;
+  actorEmail: string;
+  actorRole: TeamRole;
+  createdAt?: unknown;
+}
+
+export interface FxRatesMap {
+  USD: number;
+  EUR: number;
+  GBP: number;
+  CAD: number;
+  AUD: number;
+  updatedAt?: string;
+  source?: string;
+}
+
+export interface WorkspaceSettings {
+  ownerId: string;
+  defaultCurrency: 'USD' | 'EUR' | 'GBP';
+  minProfitPercent: number;
+  minFlatProfit: number;
+  platformCommissions: Record<string, number>;
+  fxRates: FxRatesMap;
+  telegramChatId: string;
+  alertsEnabled: boolean;
+  alertOnOrder: boolean;
+  alertOnUploadFail: boolean;
+  alertOnSyncIssue: boolean;
+  brandName: string;
+  brandTagline: string;
+  contactEmail: string;
+  updatedAt?: unknown;
+}
+
+export interface PitchSiteSnapshot {
+  domain: string;
+  niche: string;
+  language: string;
+  country: string;
+  dr: number;
+  da: number;
+  traffic: number;
+  turnaroundDays: number;
+  linkType: string;
+  siteType: string;
+  guestPostPrice: number;
+  linkInsertionPrice: number;
+  currency: string;
+}
+
+export interface PitchList {
+  id: string;
+  ownerId: string;
+  title: string;
+  clientName: string;
+  brandName: string;
+  brandTagline: string;
+  contactEmail: string;
+  currency: string;
+  markupPercent: number;
+  flatMarkup: number;
+  note: string;
+  active: boolean;
+  sites: PitchSiteSnapshot[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface DomainHealthResult {
+  domain: string;
+  url: string;
+  checkedUrl: string;
+  ok: boolean;
+  statusCode: number;
+  sslValid: boolean;
+  redirected: boolean;
+  finalUrl: string;
+  responseMs: number;
+  title: string;
+  noindexWarning: boolean;
+  qualityScore: number;
+  issues: string[];
+  checkedAt: string;
+}
+
+export interface BackgroundJobItem {
+  id: string;
+  label: string;
+  domain?: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  attempts: number;
+  maxAttempts: number;
+  message: string;
+  updatedAt: string;
+}
+
+export interface BackgroundJob {
+  id: string;
+  workspaceToken: string;
+  type: 'health_check' | 'alert_test' | 'api_upload';
+  title: string;
+  status: 'queued' | 'running' | 'completed' | 'partial_failed' | 'failed' | 'cancelled';
+  totalCount: number;
+  doneCount: number;
+  failedCount: number;
+  createdAt: string;
+  updatedAt: string;
+  items: BackgroundJobItem[];
+}
+
+export interface OpportunityInsight {
+  id: string;
+  severity: 'high' | 'medium' | 'low';
+  category: 'missing_listing' | 'pricing' | 'margin_risk' | 'quality';
+  title: string;
+  detail: string;
+  actionHint: string;
+  domains: string[];
+}

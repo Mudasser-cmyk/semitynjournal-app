@@ -75,6 +75,14 @@
         "geminiApiKeys": {
           "type": "array"
         },
+        "telegramBotToken": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "alertWebhookUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -515,6 +523,114 @@
         "results",
         "createdAt"
       ]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Non-secret workspace margin guardrails, FX rates cache, alert triggers, and client portal branding.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "defaultCurrency": { "type": "string", "enum": ["USD", "EUR", "GBP"] },
+        "minProfitPercent": { "type": "number" },
+        "minFlatProfit": { "type": "number" },
+        "platformCommissions": { "type": "object" },
+        "fxRates": { "type": "object" },
+        "telegramChatId": { "type": "string", "maxLength": 80 },
+        "alertsEnabled": { "type": "boolean" },
+        "alertOnOrder": { "type": "boolean" },
+        "alertOnUploadFail": { "type": "boolean" },
+        "alertOnSyncIssue": { "type": "boolean" },
+        "brandName": { "type": "string", "maxLength": 100 },
+        "brandTagline": { "type": "string", "maxLength": 200 },
+        "contactEmail": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "defaultCurrency",
+        "minProfitPercent",
+        "minFlatProfit",
+        "platformCommissions",
+        "fxRates",
+        "telegramChatId",
+        "alertsEnabled",
+        "alertOnOrder",
+        "alertOnUploadFail",
+        "alertOnSyncIssue",
+        "brandName",
+        "brandTagline",
+        "contactEmail",
+        "updatedAt"
+      ]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Workspace team member roster and role-based masking policy.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "manager", "va", "viewer"] },
+        "status": { "type": "string", "enum": ["invited", "active", "disabled"] },
+        "hideCostPrices": { "type": "boolean" },
+        "hideApiKeys": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "email", "displayName", "role", "status", "hideCostPrices", "hideApiKeys", "createdAt", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable workspace activity audit log entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "enum": ["inventory", "campaign", "platform", "order", "sync", "team", "portal", "alerts", "settings"] },
+        "summary": { "type": "string", "maxLength": 400 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "enum": ["admin", "manager", "va", "viewer"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "action", "category", "summary", "actorEmail", "actorRole", "createdAt"]
+    },
+    "PitchList": {
+      "title": "PitchList",
+      "description": "Sanitized client-facing shareable pitch list containing sell prices only (no vendor costs or keys).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "clientName": { "type": "string", "maxLength": 100 },
+        "brandName": { "type": "string", "maxLength": 100 },
+        "brandTagline": { "type": "string", "maxLength": 200 },
+        "contactEmail": { "type": "string", "maxLength": 160 },
+        "currency": { "type": "string", "maxLength": 10 },
+        "markupPercent": { "type": "number" },
+        "flatMarkup": { "type": "number" },
+        "note": { "type": "string", "maxLength": 600 },
+        "active": { "type": "boolean" },
+        "sites": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "clientName",
+        "brandName",
+        "brandTagline",
+        "contactEmail",
+        "currency",
+        "markupPercent",
+        "flatMarkup",
+        "note",
+        "active",
+        "sites",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -524,7 +640,23 @@
     },
     "/users/{userId}/private/secrets": {
       "schema": { "$ref": "#/entities/UserIntegrationSecrets" },
-      "description": "Private user-owned API keys for Growwer, Linkio, and Collaborator."
+      "description": "Private user-owned API keys for Growwer, Linkio, Collaborator, Telegram, and alert webhooks."
+    },
+    "/users/{userId}/settings/workspace": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Non-secret workspace margin guardrails, FX rates, alert preferences, and portal branding."
+    },
+    "/users/{userId}/teamMembers/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Owner-managed team members and role permissions."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable workspace activity audit log records."
+    },
+    "/pitchLists/{shareId}": {
+      "schema": { "$ref": "#/entities/PitchList" },
+      "description": "Capability-URL shareable client pitch lists with sanitized public-safe site snapshots."
     },
     "/users/{userId}/sites/{siteId}": {
       "schema": { "$ref": "#/entities/PublisherSite" },

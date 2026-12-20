@@ -58,7 +58,8 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'growwerApiKey', 'linkioApiKey', 'linkioAccessMode', 'collaboratorApiKey',
-          'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys', 'updatedAt'
+          'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys',
+          'telegramBotToken', 'alertWebhookUrl', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == userId
@@ -70,6 +71,8 @@ service cloud.firestore {
         && (!('linkwatcherApiKey' in data) || (data.linkwatcherApiKey is string && data.linkwatcherApiKey.size() <= 256))
         && (!('customLookupApis' in data) || (data.customLookupApis is list && data.customLookupApis.size() <= 40 && (data.customLookupApis.size() == 0 || data.customLookupApis[0] is map)))
         && (!('geminiApiKeys' in data) || (data.geminiApiKeys is list && data.geminiApiKeys.size() <= 10 && (data.geminiApiKeys.size() == 0 || data.geminiApiKeys[0] is map)))
+        && (!('telegramBotToken' in data) || (data.telegramBotToken is string && data.telegramBotToken.size() <= 256))
+        && (!('alertWebhookUrl' in data) || (data.alertWebhookUrl is string && data.alertWebhookUrl.size() <= 500))
         && data.updatedAt is timestamp;
     }
 
@@ -262,6 +265,106 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidWorkspaceSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'defaultCurrency', 'minProfitPercent', 'minFlatProfit',
+          'platformCommissions', 'fxRates', 'telegramChatId', 'alertsEnabled',
+          'alertOnOrder', 'alertOnUploadFail', 'alertOnSyncIssue',
+          'brandName', 'brandTagline', 'contactEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'defaultCurrency', 'minProfitPercent', 'minFlatProfit',
+          'platformCommissions', 'fxRates', 'telegramChatId', 'alertsEnabled',
+          'alertOnOrder', 'alertOnUploadFail', 'alertOnSyncIssue',
+          'brandName', 'brandTagline', 'contactEmail', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.defaultCurrency in ['USD', 'EUR', 'GBP']
+        && (data.minProfitPercent is int || data.minProfitPercent is float) && data.minProfitPercent >= 0 && data.minProfitPercent <= 500
+        && (data.minFlatProfit is int || data.minFlatProfit is float) && data.minFlatProfit >= 0 && data.minFlatProfit <= 100000
+        && data.platformCommissions is map && data.platformCommissions.size() <= 60
+        && data.fxRates is map && data.fxRates.size() <= 12
+        && data.telegramChatId is string && data.telegramChatId.size() <= 80
+        && data.alertsEnabled is bool
+        && data.alertOnOrder is bool
+        && data.alertOnUploadFail is bool
+        && data.alertOnSyncIssue is bool
+        && data.brandName is string && data.brandName.size() <= 100
+        && data.brandTagline is string && data.brandTagline.size() <= 200
+        && data.contactEmail is string && data.contactEmail.size() <= 160
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamMember(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'email', 'displayName', 'role', 'status',
+          'hideCostPrices', 'hideApiKeys', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'email', 'displayName', 'role', 'status',
+          'hideCostPrices', 'hideApiKeys', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['admin', 'manager', 'va', 'viewer']
+        && data.status in ['invited', 'active', 'disabled']
+        && data.hideCostPrices is bool
+        && data.hideApiKeys is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'action', 'category', 'summary', 'actorEmail', 'actorRole', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'action', 'category', 'summary', 'actorEmail', 'actorRole', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.category in ['inventory', 'campaign', 'platform', 'order', 'sync', 'team', 'portal', 'alerts', 'settings']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
+        && data.actorEmail is string && data.actorEmail.size() <= 160
+        && data.actorRole in ['admin', 'manager', 'va', 'viewer']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPitchList(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'clientName', 'brandName', 'brandTagline',
+          'contactEmail', 'currency', 'markupPercent', 'flatMarkup',
+          'note', 'active', 'sites', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'clientName', 'brandName', 'brandTagline',
+          'contactEmail', 'currency', 'markupPercent', 'flatMarkup',
+          'note', 'active', 'sites', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.clientName is string && data.clientName.size() <= 100
+        && data.brandName is string && data.brandName.size() <= 100
+        && data.brandTagline is string && data.brandTagline.size() <= 200
+        && data.contactEmail is string && data.contactEmail.size() <= 160
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && (data.markupPercent is int || data.markupPercent is float) && data.markupPercent >= -90 && data.markupPercent <= 1000
+        && (data.flatMarkup is int || data.flatMarkup is float) && data.flatMarkup >= -10000 && data.flatMarkup <= 100000
+        && data.note is string && data.note.size() <= 600
+        && data.active is bool
+        && data.sites is list && data.sites.size() <= 250 && (data.sites.size() == 0 || data.sites[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // User profile workspace
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -300,7 +403,8 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'growwerApiKey', 'linkioApiKey', 'linkioAccessMode', 'collaboratorApiKey',
-            'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys', 'updatedAt'
+            'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys',
+            'telegramBotToken', 'alertWebhookUrl', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && docId == 'secrets';
       }
@@ -445,6 +549,94 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(orderId);
       }
+
+      // Non-secret Workspace Settings (Margin Guardrails, FX, Alerts, Branding)
+      match /settings/{docId} {
+        allow get: if isOwner(userId) && docId == 'workspace';
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && docId == 'workspace'
+          && userDocExists(userId)
+          && isValidWorkspaceSettings(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && docId == 'workspace'
+          && userDocExists(userId)
+          && isValidWorkspaceSettings(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'defaultCurrency', 'minProfitPercent', 'minFlatProfit',
+            'platformCommissions', 'fxRates', 'telegramChatId', 'alertsEnabled',
+            'alertOnOrder', 'alertOnUploadFail', 'alertOnSyncIssue',
+            'brandName', 'brandTagline', 'contactEmail', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && docId == 'workspace';
+      }
+
+      // Team Members Roster (RBAC)
+      match /teamMembers/{memberId} {
+        allow get: if isOwner(userId) && isValidId(memberId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(memberId)
+          && userDocExists(userId)
+          && isValidTeamMember(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(memberId)
+          && userDocExists(userId)
+          && isValidTeamMember(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'email', 'displayName', 'role', 'status',
+            'hideCostPrices', 'hideApiKeys', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(memberId);
+      }
+
+      // Immutable Workspace Audit Logs
+      match /auditLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(logId)
+          && userDocExists(userId)
+          && isValidAuditLog(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+    }
+
+    // Sanitized Shareable Client Pitch Lists (Capability URL — no vendor costs, notes, or keys)
+    match /pitchLists/{shareId} {
+      allow get: if isValidId(shareId) && (
+        resource.data.active == true
+        || (isVerified() && resource.data.ownerId == request.auth.uid)
+      );
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(shareId)
+        && shareId.size() >= 16
+        && isValidPitchList(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(shareId)
+        && existing().ownerId == request.auth.uid
+        && isValidPitchList(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'clientName', 'brandName', 'brandTagline', 'contactEmail',
+          'currency', 'markupPercent', 'flatMarkup', 'note', 'active', 'sites', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(shareId) && existing().ownerId == request.auth.uid;
     }
   }
 }

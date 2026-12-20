@@ -21,14 +21,20 @@ import {
   Play,
   Puzzle,
   ScanSearch,
+  Share2,
+  ShieldCheck,
   ShoppingBag,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgencyHubView } from './components/AgencyHubView';
 import { AnalyticsView, type AutoSyncInterval, type SyncLogEntry } from './components/AnalyticsView';
 import { ApiQuotasView } from './components/ApiQuotasView';
 import { CampaignsView } from './components/CampaignsView';
 import { CheckPlatformView } from './components/CheckPlatformView';
+import { ClientPortalView, PublicPitchPortal } from './components/ClientPortalView';
+import { DomainHealthView } from './components/DomainHealthView';
 import { ExtensionHubView } from './components/ExtensionHubView';
 import { InventoryView } from './components/InventoryView';
 import { OrdersView } from './components/OrdersView';
@@ -37,16 +43,24 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButto
 import { normalizeDomain } from './data/platformPresets';
 import { auth } from './firebase';
 import {
+  appendAuditLog,
   bulkImportSites,
   createCampaignWithItems,
+  createDefaultWorkspaceSettings,
+  createPitchList,
   deduplicateKnownPlatformSites,
+  deletePitchList,
   ensureUserWorkspace,
+  fetchAuditLogs,
   fetchCampaignItems,
   fetchCampaigns,
   fetchKnownPlatformSites,
   fetchOrderBatches,
+  fetchOwnerPitchLists,
   fetchPlatforms,
   fetchSites,
+  fetchTeamMembers,
+  fetchWorkspaceSettings,
   getPrivateSecrets,
   recordKnownPlatformDomains,
   regenerateSyncToken,
@@ -56,14 +70,19 @@ import {
   removePlatform,
   removeSite,
   removeSitesBatch,
+  removeTeamMember,
   saveLinkedSheetConfig,
   saveOrderBatch,
   savePlatform,
   savePrivateSecrets,
+  saveTeamMember,
+  saveWorkspaceSettings,
+  togglePitchListActive,
   updateCampaignItemAndTotals,
   upsertSite,
 } from './services/firestoreService';
 import type {
+  AuditLogEntry,
   AutomationStep,
   CampaignQueueItem,
   CampaignRun,
@@ -72,14 +91,19 @@ import type {
   MarketplaceOrderBatch,
   OfferingType,
   OrderCartItem,
+  PitchList,
+  PitchSiteSnapshot,
   PlatformConfig,
   PlatformKnownSite,
   PlatformOrderItemResult,
   PlatformSelectors,
   PublisherSite,
   QueueItemStatus,
+  TeamMember,
+  TeamRole,
   UserIntegrationSecrets,
   UserProfile,
+  WorkspaceSettings,
 } from './types';
 
 type NavSection =
@@ -88,7 +112,10 @@ type NavSection =
   | 'orders'
   | 'platforms'
   | 'campaigns'
+  | 'health'
+  | 'portal'
   | 'analytics'
+  | 'agency'
   | 'api'
   | 'extension';
 
@@ -145,26 +172,62 @@ export default function App() {
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const syncingAllRef = useRef(false);
 
+  const [pitchShareId] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('pitch') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(() =>
+    createDefaultWorkspaceSettings('')
+  );
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [pitchLists, setPitchLists] = useState<PitchList[]>([]);
+  const [activeRole, setActiveRole] = useState<TeamRole>('admin');
+
+  const hideCostPrices = activeRole === 'va' || activeRole === 'viewer';
+  const hideApiKeys = activeRole === 'manager' || activeRole === 'va' || activeRole === 'viewer';
+
   const loadWorkspaceData = useCallback(async (uid: string, displayName: string) => {
     setLoadingData(true);
     try {
       const wsProfile = await ensureUserWorkspace(uid, displayName);
       setProfile(wsProfile);
-      const [userSecrets, siteList, platformList, knownList, campaignList, batchList] =
-        await Promise.all([
-          getPrivateSecrets(uid),
-          fetchSites(uid),
-          fetchPlatforms(uid),
-          fetchKnownPlatformSites(uid),
-          fetchCampaigns(uid),
-          fetchOrderBatches(uid),
-        ]);
+      const [
+        userSecrets,
+        siteList,
+        platformList,
+        knownList,
+        campaignList,
+        batchList,
+        settingsDoc,
+        memberList,
+        logList,
+        pitchListDocs,
+      ] = await Promise.all([
+        getPrivateSecrets(uid),
+        fetchSites(uid),
+        fetchPlatforms(uid),
+        fetchKnownPlatformSites(uid),
+        fetchCampaigns(uid),
+        fetchOrderBatches(uid),
+        fetchWorkspaceSettings(uid).catch(() => createDefaultWorkspaceSettings(uid)),
+        fetchTeamMembers(uid).catch(() => [] as TeamMember[]),
+        fetchAuditLogs(uid).catch(() => [] as AuditLogEntry[]),
+        fetchOwnerPitchLists(uid).catch(() => [] as PitchList[]),
+      ]);
       setSecrets(userSecrets);
       setSites(siteList);
       setPlatforms(platformList);
       setKnownSites(knownList);
       setCampaigns(campaignList);
       setOrderBatches(batchList);
+      setWorkspaceSettings(settingsDoc);
+      setTeamMembers(memberList);
+      setAuditLogs(logList);
+      setPitchLists(pitchListDocs);
     } finally {
       setLoadingData(false);
     }
@@ -621,14 +684,155 @@ export default function App() {
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
+    telegramBotToken?: string;
+    alertWebhookUrl?: string;
   }) {
     if (!user) return;
     await savePrivateSecrets(user.uid, {
       ...next,
       linkioAccessMode: next.linkioAccessMode ?? secrets.linkioAccessMode,
       geminiApiKeys: next.geminiApiKeys ?? secrets.geminiApiKeys ?? [],
+      telegramBotToken: next.telegramBotToken ?? secrets.telegramBotToken ?? '',
+      alertWebhookUrl: next.alertWebhookUrl ?? secrets.alertWebhookUrl ?? '',
     });
     setSecrets(await getPrivateSecrets(user.uid));
+  }
+
+  function logWorkspaceAction(
+    action: string,
+    category: AuditLogEntry['category'],
+    summary: string
+  ) {
+    if (!user) return;
+    void appendAuditLog(user.uid, {
+      action,
+      category,
+      summary,
+      actorEmail: user.email || 'unknown',
+      actorRole: activeRole,
+    }).then((created) => {
+      if (created) setAuditLogs((prev) => [created, ...prev].slice(0, 120));
+    });
+  }
+
+  function triggerAutoAlert(
+    kind: 'order' | 'upload_fail' | 'sync_issue',
+    title: string,
+    message: string
+  ) {
+    if (!workspaceSettings.alertsEnabled) return;
+    if (kind === 'order' && !workspaceSettings.alertOnOrder) return;
+    if (kind === 'upload_fail' && !workspaceSettings.alertOnUploadFail) return;
+    if (kind === 'sync_issue' && !workspaceSettings.alertOnSyncIssue) return;
+    if (!secrets.telegramBotToken && !secrets.alertWebhookUrl) return;
+    void fetch('/api/alerts/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title,
+        message,
+        severity: kind === 'order' ? 'success' : 'error',
+        telegramBotToken: secrets.telegramBotToken,
+        telegramChatId: workspaceSettings.telegramChatId,
+        webhookUrl: secrets.alertWebhookUrl,
+      }),
+    }).catch(() => {});
+  }
+
+  async function handleSaveWorkspaceSettings(
+    next: Omit<WorkspaceSettings, 'ownerId' | 'updatedAt'>
+  ) {
+    if (!user) return;
+    await saveWorkspaceSettings(user.uid, next);
+    setWorkspaceSettings({ ...next, ownerId: user.uid });
+  }
+
+  async function handleSaveTeamMember(
+    member: {
+      email: string;
+      displayName: string;
+      role: TeamRole;
+      status: TeamMember['status'];
+      hideCostPrices: boolean;
+      hideApiKeys: boolean;
+    },
+    existingId?: string
+  ) {
+    if (!user) return;
+    const saved = await saveTeamMember(user.uid, member, existingId);
+    setTeamMembers((prev) => {
+      const idx = prev.findIndex((m) => m.id === saved.id);
+      if (idx >= 0) return prev.map((m) => (m.id === saved.id ? saved : m));
+      return [saved, ...prev];
+    });
+  }
+
+  async function handleRemoveTeamMember(memberId: string) {
+    if (!user) return;
+    await removeTeamMember(user.uid, memberId);
+    setTeamMembers((prev) => prev.filter((m) => m.id !== memberId));
+    logWorkspaceAction('remove_member', 'team', `Removed team member ${memberId}.`);
+  }
+
+  async function handleCreatePitchList(params: {
+    title: string;
+    clientName: string;
+    brandName: string;
+    brandTagline: string;
+    contactEmail: string;
+    currency: string;
+    markupPercent: number;
+    flatMarkup: number;
+    note: string;
+    sites: PitchSiteSnapshot[];
+  }) {
+    if (!user) throw new Error('Not signed in');
+    const created = await createPitchList(user.uid, params);
+    setPitchLists((prev) => [created, ...prev]);
+    logWorkspaceAction(
+      'create_pitch_list',
+      'portal',
+      `Created client pitch link "${created.title}" (${created.sites.length} sites).`
+    );
+    return created;
+  }
+
+  async function handleTogglePitchList(list: PitchList, active: boolean) {
+    if (!user) return;
+    await togglePitchListActive(user.uid, list, active);
+    setPitchLists((prev) => prev.map((l) => (l.id === list.id ? { ...l, active } : l)));
+    logWorkspaceAction(
+      active ? 'activate_pitch_list' : 'pause_pitch_list',
+      'portal',
+      `${active ? 'Activated' : 'Paused'} pitch link "${list.title}".`
+    );
+  }
+
+  async function handleDeletePitchList(shareId: string) {
+    await deletePitchList(shareId);
+    setPitchLists((prev) => prev.filter((l) => l.id !== shareId));
+    logWorkspaceAction('delete_pitch_list', 'portal', `Deleted pitch link ${shareId}.`);
+  }
+
+  async function handleQueueHealthJob(domains: string[]) {
+    if (!syncToken || domains.length === 0) return;
+    const resp = await fetch('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sync-token': syncToken },
+      body: JSON.stringify({
+        token: syncToken,
+        type: 'health_check',
+        title: `Domain Health Check (${domains.length} sites)`,
+        items: domains.map((d) => ({ label: d, domain: d })),
+      }),
+    });
+    const json = (await resp.json()) as { ok?: boolean; error?: string };
+    if (!resp.ok || !json.ok) throw new Error(json.error || 'Failed to queue job');
+    logWorkspaceAction(
+      'queue_health_job',
+      'sync',
+      `Queued background health check for ${domains.length} domain(s).`
+    );
   }
 
   async function handleSaveLinkedSheet(linkedSheetUrl: string, linkedSheetName: string) {
@@ -638,77 +842,6 @@ export default function App() {
       prev ? { ...prev, linkedSheetUrl, linkedSheetName } : prev
     );
   }
-
-  if (!authReady) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center">
-        <div className="text-sm text-slate-500">Loading SemitynJournal...</div>
-      </div>
-    );
-  }
-
-  if (!user) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8">
-          <div className="text-xs font-semibold text-blue-700 tracking-wide">SemitynJournal</div>
-          <h1 className="mt-2 text-2xl font-bold text-slate-900 tracking-tight">
-            Publisher Multi-Platform Campaign Studio
-          </h1>
-          <p className="mt-2.5 text-sm text-slate-600 leading-relaxed">
-            Manage your website inventory and prices once, sync duplicates across Growwer and Linkio, and run 1-by-1 automated uploads across every browser profile.
-          </p>
-
-          <div className="mt-6 pt-5 border-t border-slate-100 space-y-2 text-xs text-slate-600">
-            <div>01. Master Inventory with AI Bulk Sheet Parser &amp; Pricing Advisor</div>
-            <div>02. Per-Platform Duplicate Policies (Skip Existing vs Update Price)</div>
-            <div>03. Multi-Browser Chrome Extension for Chrome, Edge, Brave &amp; AdsPower</div>
-          </div>
-
-          {authError && (
-            <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-              {authError}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={handleGoogleSignIn}
-            disabled={signingIn}
-            className="mt-6 w-full px-4 py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors disabled:opacity-50"
-          >
-            {signingIn ? 'Signing in...' : 'Sign in with Google'}
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const navItems: Array<{ id: NavSection; label: string; icon: typeof Layers }> = [
-    { id: 'inventory', label: 'Master Inventory', icon: Layers },
-    { id: 'check', label: 'Check From Platform', icon: ScanSearch },
-    {
-      id: 'orders',
-      label: orderCartItems.length > 0 ? `Orders & Checkout (${orderCartItems.length})` : 'Orders & Checkout',
-      icon: ShoppingBag,
-    },
-    { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
-    { id: 'campaigns', label: 'Campaign Runner', icon: Play },
-    { id: 'analytics', label: 'Analytics & Sync', icon: BarChart3 },
-    { id: 'api', label: 'API & Quotas', icon: Activity },
-    { id: 'extension', label: 'Extension & Keys', icon: Puzzle },
-  ];
-
-  const sectionTitle: Record<NavSection, string> = {
-    inventory: 'Master Inventory',
-    check: 'Check From Platform',
-    orders: 'Multi-Platform Orders & Checkout',
-    platforms: 'Platforms & Duplicate Rules',
-    campaigns: 'Campaign Runner',
-    analytics: 'Analytics, Profit & Auto-Sync',
-    api: 'API & Daily Quotas',
-    extension: 'Multi-Browser Extension & Keys',
-  };
 
   function handleChangeAutoSyncInterval(next: AutoSyncInterval) {
     setAutoSyncInterval(next);
@@ -874,6 +1007,92 @@ export default function App() {
     return () => clearInterval(timer);
   }, [user, autoSyncInterval, lastAutoSyncAt, platforms.length, handleRunFullSync]);
 
+  // Public read-only client portal mode (?pitch=<shareId>) requires no login
+  if (pitchShareId) {
+    return <PublicPitchPortal shareId={pitchShareId} />;
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center">
+        <div className="text-sm text-slate-500">Loading SemitynJournal...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8">
+          <div className="text-xs font-semibold text-blue-700 tracking-wide">SemitynJournal</div>
+          <h1 className="mt-2 text-2xl font-bold text-slate-900 tracking-tight">
+            Publisher Multi-Platform Campaign Studio
+          </h1>
+          <p className="mt-2.5 text-sm text-slate-600 leading-relaxed">
+            Manage your website inventory and prices once, sync duplicates across Growwer and Linkio, and run 1-by-1 automated uploads across every browser profile.
+          </p>
+
+          <div className="mt-6 pt-5 border-t border-slate-100 space-y-2 text-xs text-slate-600">
+            <div>01. Master Inventory with AI Bulk Sheet Parser &amp; Pricing Advisor</div>
+            <div>02. Per-Platform Duplicate Policies (Skip Existing vs Update Price)</div>
+            <div>03. Multi-Browser Chrome Extension for Chrome, Edge, Brave &amp; AdsPower</div>
+          </div>
+
+          {authError && (
+            <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+              {authError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={handleGoogleSignIn}
+            disabled={signingIn}
+            className="mt-6 w-full px-4 py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors disabled:opacity-50"
+          >
+            {signingIn ? 'Signing in...' : 'Sign in with Google'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const navItems: Array<{ id: NavSection; label: string; icon: typeof Layers }> = [
+    { id: 'inventory', label: 'Master Inventory', icon: Layers },
+    { id: 'check', label: 'Check From Platform', icon: ScanSearch },
+    {
+      id: 'orders',
+      label: orderCartItems.length > 0 ? `Orders & Checkout (${orderCartItems.length})` : 'Orders & Checkout',
+      icon: ShoppingBag,
+    },
+    { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
+    { id: 'campaigns', label: 'Campaign Runner', icon: Play },
+    { id: 'health', label: 'Domain Health', icon: ShieldCheck },
+    { id: 'portal', label: 'Client Portal', icon: Share2 },
+    { id: 'analytics', label: 'Analytics & Sync', icon: BarChart3 },
+    { id: 'agency', label: 'Agency Hub', icon: SlidersHorizontal },
+    ...(!hideApiKeys
+      ? [
+          { id: 'api' as NavSection, label: 'API & Quotas', icon: Activity },
+          { id: 'extension' as NavSection, label: 'Extension & Keys', icon: Puzzle },
+        ]
+      : []),
+  ];
+
+  const sectionTitle: Record<NavSection, string> = {
+    inventory: 'Master Inventory',
+    check: 'Check From Platform',
+    orders: 'Multi-Platform Orders & Checkout',
+    platforms: 'Platforms & Duplicate Rules',
+    campaigns: 'Campaign Runner',
+    health: 'Domain Health & Quality Check',
+    portal: 'Client Portal & Pitch Lists',
+    analytics: 'Analytics, Profit & Auto-Sync',
+    agency: 'Agency Hub (Guardrails, Alerts, Team, Jobs & AI)',
+    api: 'API & Daily Quotas',
+    extension: 'Multi-Browser Extension & Keys',
+  };
+
   function handleAddToOrderCart(item: OrderCartItem) {
     setOrderCartItems((prev) => {
       const exists = prev.some((x) => x.id === item.id);
@@ -891,6 +1110,16 @@ export default function App() {
     if (!user) throw new Error('Not signed in');
     const saved = await saveOrderBatch(user.uid, params);
     setOrderBatches((prev) => [saved, ...prev]);
+    logWorkspaceAction(
+      'place_order',
+      'order',
+      `Saved order batch for ${params.targetUrl} (${saved.submittedCount}/${saved.totalItems} submitted).`
+    );
+    triggerAutoAlert(
+      'order',
+      'New Order Batch Submitted',
+      `${saved.submittedCount}/${saved.totalItems} order item(s) for ${params.targetUrl} · est. ${saved.currency} ${saved.totalEstimatedSpend}`
+    );
     return saved;
   }
 
@@ -1189,6 +1418,45 @@ export default function App() {
             />
           )}
 
+          {activeRole !== 'admin' && (
+            <div className="px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-center justify-between gap-3">
+              <span>
+                Previewing role: <strong className="uppercase">{activeRole}</strong>
+                {hideCostPrices ? ' · Vendor costs hidden' : ''}
+                {hideApiKeys ? ' · API keys & alert tokens hidden' : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveRole('admin')}
+                className="font-semibold text-amber-900 underline"
+              >
+                Return to Admin
+              </button>
+            </div>
+          )}
+
+          {section === 'health' && (
+            <DomainHealthView
+              sites={sites}
+              knownSites={knownSites}
+              syncToken={syncToken}
+              onLogAction={(action, summary) => logWorkspaceAction(action, 'inventory', summary)}
+              onQueueHealthJob={handleQueueHealthJob}
+            />
+          )}
+
+          {section === 'portal' && (
+            <ClientPortalView
+              sites={sites}
+              pitchLists={pitchLists}
+              settings={workspaceSettings}
+              hideCostPrices={hideCostPrices}
+              onCreatePitchList={handleCreatePitchList}
+              onToggleActive={handleTogglePitchList}
+              onDeleteList={handleDeletePitchList}
+            />
+          )}
+
           {section === 'analytics' && (
             <AnalyticsView
               sites={sites}
@@ -1206,7 +1474,29 @@ export default function App() {
             />
           )}
 
-          {section === 'api' && (
+          {section === 'agency' && (
+            <AgencyHubView
+              syncToken={syncToken}
+              sites={sites}
+              platforms={platforms}
+              knownSites={knownSites}
+              secrets={secrets}
+              settings={workspaceSettings}
+              teamMembers={teamMembers}
+              auditLogs={auditLogs}
+              activeRole={activeRole}
+              onChangeRolePreview={setActiveRole}
+              hideCostPrices={hideCostPrices}
+              hideApiKeys={hideApiKeys}
+              onSaveSettings={handleSaveWorkspaceSettings}
+              onSaveSecrets={handleSaveSecrets}
+              onSaveTeamMember={handleSaveTeamMember}
+              onRemoveTeamMember={handleRemoveTeamMember}
+              onLogAction={logWorkspaceAction}
+            />
+          )}
+
+          {section === 'api' && !hideApiKeys && (
             <ApiQuotasView
               syncToken={syncToken}
               secrets={secrets}
@@ -1214,7 +1504,7 @@ export default function App() {
             />
           )}
 
-          {section === 'extension' && (
+          {section === 'extension' && !hideApiKeys && (
             <ExtensionHubView
               workspaceName={profile?.displayName || 'SemitynJournal'}
               syncToken={syncToken}

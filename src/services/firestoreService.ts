@@ -15,20 +15,27 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { BUILTIN_PLATFORM_PRESETS, normalizeDomain } from '../data/platformPresets';
 import type {
+  AuditLogEntry,
   CampaignQueueItem,
   CampaignRun,
   CustomLookupApiConfig,
   GeminiApiKeyConfig,
   MarketplaceOrderBatch,
+  PitchList,
+  PitchSiteSnapshot,
   PlatformConfig,
   PlatformKnownSite,
   PlatformOrderItemResult,
   PlatformSelectors,
   PublisherSite,
   QueueItemStatus,
+  TeamMember,
+  TeamRole,
   UserIntegrationSecrets,
   UserProfile,
+  WorkspaceSettings,
 } from '../types';
+import { DEFAULT_FX_RATES } from '../utils/pricing';
 import { trackFirestoreUsage } from './firestoreTracker';
 
 function clampStr(val: unknown, maxLen: number): string {
@@ -215,6 +222,8 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
         linkwatcherApiKey: data.linkwatcherApiKey || '',
         customLookupApis: Array.isArray(data.customLookupApis) ? data.customLookupApis : [],
         geminiApiKeys: Array.isArray(data.geminiApiKeys) ? data.geminiApiKeys : [],
+        telegramBotToken: data.telegramBotToken || '',
+        alertWebhookUrl: data.alertWebhookUrl || '',
         updatedAt: data.updatedAt,
       };
     }
@@ -227,6 +236,8 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
       linkwatcherApiKey: '',
       customLookupApis: [],
       geminiApiKeys: [],
+      telegramBotToken: '',
+      alertWebhookUrl: '',
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -283,6 +294,8 @@ export async function savePrivateSecrets(
     linkwatcherApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
+    telegramBotToken?: string;
+    alertWebhookUrl?: string;
   }
 ): Promise<void> {
   const path = `users/${uid}/private/secrets`;
@@ -302,6 +315,8 @@ export async function savePrivateSecrets(
       linkwatcherApiKey: clampStr(secrets.linkwatcherApiKey ?? '', 256),
       customLookupApis: sanitizeCustomLookupApis(secrets.customLookupApis),
       geminiApiKeys: sanitizeGeminiApiKeys(secrets.geminiApiKeys),
+      telegramBotToken: clampStr(secrets.telegramBotToken ?? '', 256),
+      alertWebhookUrl: clampStr(secrets.alertWebhookUrl ?? '', 500),
       updatedAt: serverTimestamp(),
     });
     trackFirestoreUsage('write', 1, 'other');
@@ -1130,4 +1145,402 @@ export async function saveOrderBatch(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+export function createDefaultWorkspaceSettings(uid: string): WorkspaceSettings {
+  return {
+    ownerId: uid,
+    defaultCurrency: 'USD',
+    minProfitPercent: 15,
+    minFlatProfit: 10,
+    platformCommissions: {
+      growwer: 15,
+      linkio: 10,
+      adsy: 15,
+      whitepress: 12,
+      collaborator: 10,
+      icopify: 15,
+    },
+    fxRates: { ...DEFAULT_FX_RATES },
+    telegramChatId: '',
+    alertsEnabled: false,
+    alertOnOrder: true,
+    alertOnUploadFail: true,
+    alertOnSyncIssue: true,
+    brandName: 'SemitynJournal Media',
+    brandTagline: 'Curated High-Authority Guest Post & Link Insertion Inventory',
+    contactEmail: '',
+  };
+}
+
+export async function fetchWorkspaceSettings(uid: string): Promise<WorkspaceSettings> {
+  const path = `users/${uid}/settings/workspace`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'settings', 'workspace'));
+    trackFirestoreUsage('read', 1, 'other');
+    if (snap.exists()) {
+      const d = snap.data() as Partial<WorkspaceSettings>;
+      const def = createDefaultWorkspaceSettings(uid);
+      return {
+        ownerId: uid,
+        defaultCurrency:
+          d.defaultCurrency === 'EUR' || d.defaultCurrency === 'GBP' ? d.defaultCurrency : 'USD',
+        minProfitPercent: clampNum(d.minProfitPercent ?? def.minProfitPercent, 0, 500),
+        minFlatProfit: clampNum(d.minFlatProfit ?? def.minFlatProfit, 0, 100000),
+        platformCommissions:
+          d.platformCommissions && typeof d.platformCommissions === 'object'
+            ? (d.platformCommissions as Record<string, number>)
+            : def.platformCommissions,
+        fxRates:
+          d.fxRates && typeof d.fxRates === 'object'
+            ? { ...DEFAULT_FX_RATES, ...(d.fxRates as WorkspaceSettings['fxRates']) }
+            : def.fxRates,
+        telegramChatId: clampStr(d.telegramChatId || '', 80),
+        alertsEnabled: Boolean(d.alertsEnabled),
+        alertOnOrder: d.alertOnOrder !== false,
+        alertOnUploadFail: d.alertOnUploadFail !== false,
+        alertOnSyncIssue: d.alertOnSyncIssue !== false,
+        brandName: clampStr(d.brandName || def.brandName, 100),
+        brandTagline: clampStr(d.brandTagline || def.brandTagline, 200),
+        contactEmail: clampStr(d.contactEmail || '', 160),
+        updatedAt: d.updatedAt,
+      };
+    }
+    return createDefaultWorkspaceSettings(uid);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveWorkspaceSettings(
+  uid: string,
+  settings: Omit<WorkspaceSettings, 'ownerId' | 'updatedAt'>
+): Promise<void> {
+  const path = `users/${uid}/settings/workspace`;
+  const cleanCommissions: Record<string, number> = {};
+  for (const [k, v] of Object.entries(settings.platformCommissions || {}).slice(0, 60)) {
+    const safeKey = clampStr(k, 80).toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+    if (safeKey) cleanCommissions[safeKey] = clampNum(v, 0, 80);
+  }
+  const cleanFx = {
+    USD: 1,
+    EUR: clampNum(settings.fxRates?.EUR ?? DEFAULT_FX_RATES.EUR, 0.05, 50),
+    GBP: clampNum(settings.fxRates?.GBP ?? DEFAULT_FX_RATES.GBP, 0.05, 50),
+    CAD: clampNum(settings.fxRates?.CAD ?? DEFAULT_FX_RATES.CAD, 0.05, 50),
+    AUD: clampNum(settings.fxRates?.AUD ?? DEFAULT_FX_RATES.AUD, 0.05, 50),
+    updatedAt: clampStr(settings.fxRates?.updatedAt || new Date().toISOString(), 40),
+    source: clampStr(settings.fxRates?.source || 'manual', 30),
+  };
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'settings', 'workspace'), {
+      ownerId: uid,
+      defaultCurrency:
+        settings.defaultCurrency === 'EUR' || settings.defaultCurrency === 'GBP'
+          ? settings.defaultCurrency
+          : 'USD',
+      minProfitPercent: clampNum(settings.minProfitPercent, 0, 500),
+      minFlatProfit: clampNum(settings.minFlatProfit, 0, 100000),
+      platformCommissions: cleanCommissions,
+      fxRates: cleanFx,
+      telegramChatId: clampStr(settings.telegramChatId, 80),
+      alertsEnabled: Boolean(settings.alertsEnabled),
+      alertOnOrder: Boolean(settings.alertOnOrder),
+      alertOnUploadFail: Boolean(settings.alertOnUploadFail),
+      alertOnSyncIssue: Boolean(settings.alertOnSyncIssue),
+      brandName: clampStr(settings.brandName || 'SemitynJournal Media', 100),
+      brandTagline: clampStr(settings.brandTagline, 200),
+      contactEmail: clampStr(settings.contactEmail, 160),
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchTeamMembers(uid: string): Promise<TeamMember[]> {
+  const path = `users/${uid}/teamMembers`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'teamMembers'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<TeamMember, 'id'>),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveTeamMember(
+  uid: string,
+  member: {
+    email: string;
+    displayName: string;
+    role: TeamRole;
+    status: TeamMember['status'];
+    hideCostPrices: boolean;
+    hideApiKeys: boolean;
+  },
+  existingId?: string
+): Promise<TeamMember> {
+  const id = existingId || makeDocId('mem');
+  const path = `users/${uid}/teamMembers/${id}`;
+  const cleanEmail = clampStr(member.email, 160).toLowerCase();
+  const cleanName = clampStr(member.displayName || cleanEmail.split('@')[0], 100) || 'Member';
+  const safeRole: TeamRole =
+    member.role === 'admin' || member.role === 'manager' || member.role === 'va' || member.role === 'viewer'
+      ? member.role
+      : 'viewer';
+  const safeStatus: TeamMember['status'] =
+    member.status === 'active' || member.status === 'disabled' ? member.status : 'invited';
+
+  try {
+    if (existingId) {
+      await updateDoc(doc(db, 'users', uid, 'teamMembers', id), {
+        email: cleanEmail,
+        displayName: cleanName,
+        role: safeRole,
+        status: safeStatus,
+        hideCostPrices: Boolean(member.hideCostPrices),
+        hideApiKeys: Boolean(member.hideApiKeys),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'users', uid, 'teamMembers', id), {
+        ownerId: uid,
+        email: cleanEmail,
+        displayName: cleanName,
+        role: safeRole,
+        status: safeStatus,
+        hideCostPrices: Boolean(member.hideCostPrices),
+        hideApiKeys: Boolean(member.hideApiKeys),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    trackFirestoreUsage('write', 1, 'other');
+    return {
+      id,
+      ownerId: uid,
+      email: cleanEmail,
+      displayName: cleanName,
+      role: safeRole,
+      status: safeStatus,
+      hideCostPrices: Boolean(member.hideCostPrices),
+      hideApiKeys: Boolean(member.hideApiKeys),
+    };
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function removeTeamMember(uid: string, memberId: string): Promise<void> {
+  const path = `users/${uid}/teamMembers/${memberId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'teamMembers', memberId));
+    trackFirestoreUsage('delete', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchAuditLogs(uid: string): Promise<AuditLogEntry[]> {
+  const path = `users/${uid}/auditLogs`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'auditLogs'),
+      where('ownerId', '==', uid),
+      limit(120)
+    );
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLogEntry, 'id'>) }))
+      .sort((a, b) => {
+        const ta = (a.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        return tb - ta;
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function appendAuditLog(
+  uid: string,
+  entry: {
+    action: string;
+    category: AuditLogEntry['category'];
+    summary: string;
+    actorEmail: string;
+    actorRole: TeamRole;
+  }
+): Promise<AuditLogEntry | null> {
+  const id = makeDocId('log');
+  const path = `users/${uid}/auditLogs/${id}`;
+  const cleanSummary = clampStr(entry.summary, 400);
+  if (!cleanSummary) return null;
+  try {
+    await setDoc(doc(db, 'users', uid, 'auditLogs', id), {
+      ownerId: uid,
+      action: clampStr(entry.action || 'update', 80),
+      category: entry.category,
+      summary: cleanSummary,
+      actorEmail: clampStr(entry.actorEmail, 160),
+      actorRole: entry.actorRole,
+      createdAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'other');
+    return {
+      id,
+      ownerId: uid,
+      action: clampStr(entry.action || 'update', 80),
+      category: entry.category,
+      summary: cleanSummary,
+      actorEmail: clampStr(entry.actorEmail, 160),
+      actorRole: entry.actorRole,
+      createdAt: { seconds: Math.floor(Date.now() / 1000) },
+    };
+  } catch {
+    // Non-blocking audit logging
+    return null;
+  }
+}
+
+function makeShareId(): string {
+  const raw =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 16)}`;
+  return `pl_${raw.slice(0, 22)}`.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+export async function fetchOwnerPitchLists(uid: string): Promise<PitchList[]> {
+  const path = 'pitchLists';
+  try {
+    const q = query(collection(db, 'pitchLists'), where('ownerId', '==', uid), limit(60));
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PitchList, 'id'>) }))
+      .sort((a, b) => {
+        const ta = (a.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        return tb - ta;
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchPublicPitchList(shareId: string): Promise<PitchList | null> {
+  const cleanId = clampStr(shareId, 128).replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleanId.length < 16) return null;
+  const path = `pitchLists/${cleanId}`;
+  try {
+    const snap = await getDoc(doc(db, 'pitchLists', cleanId));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Omit<PitchList, 'id'>;
+    if (!data.active) return null;
+    return { id: snap.id, ...data };
+  } catch {
+    return null;
+  }
+}
+
+export async function createPitchList(
+  uid: string,
+  params: {
+    title: string;
+    clientName: string;
+    brandName: string;
+    brandTagline: string;
+    contactEmail: string;
+    currency: string;
+    markupPercent: number;
+    flatMarkup: number;
+    note: string;
+    sites: PitchSiteSnapshot[];
+  }
+): Promise<PitchList> {
+  const id = makeShareId();
+  const path = `pitchLists/${id}`;
+  const cleanSites: PitchSiteSnapshot[] = params.sites.slice(0, 250).map((s) => ({
+    domain: clampStr(s.domain, 200),
+    niche: clampStr(s.niche || 'General', 100),
+    language: clampStr(s.language || 'English', 40),
+    country: clampStr(s.country || 'Global', 60),
+    dr: clampNum(s.dr, 0, 100),
+    da: clampNum(s.da, 0, 100),
+    traffic: clampNum(s.traffic, 0, 1000000000),
+    turnaroundDays: clampNum(s.turnaroundDays || 3, 1, 365),
+    linkType: clampStr(s.linkType || 'Dofollow', 30),
+    siteType: clampStr(s.siteType || 'Blog', 40),
+    guestPostPrice: clampNum(s.guestPostPrice, 0, 1000000),
+    linkInsertionPrice: clampNum(s.linkInsertionPrice, 0, 1000000),
+    currency: clampStr(s.currency || params.currency || 'USD', 10),
+  }));
+
+  const payload = {
+    ownerId: uid,
+    title: clampStr(params.title || 'Link Building Proposal', 140),
+    clientName: clampStr(params.clientName, 100),
+    brandName: clampStr(params.brandName || 'SemitynJournal Media', 100),
+    brandTagline: clampStr(params.brandTagline, 200),
+    contactEmail: clampStr(params.contactEmail, 160),
+    currency: clampStr(params.currency || 'USD', 10),
+    markupPercent: clampNum(params.markupPercent, -90, 1000),
+    flatMarkup: clampNum(params.flatMarkup, -10000, 100000),
+    note: clampStr(params.note, 600),
+    active: true,
+    sites: cleanSites,
+  };
+
+  try {
+    await setDoc(doc(db, 'pitchLists', id), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'other');
+    return { id, ...payload, createdAt: { seconds: Math.floor(Date.now() / 1000) } };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function togglePitchListActive(
+  uid: string,
+  list: PitchList,
+  active: boolean
+): Promise<void> {
+  const path = `pitchLists/${list.id}`;
+  try {
+    await updateDoc(doc(db, 'pitchLists', list.id), {
+      ownerId: uid,
+      active: Boolean(active),
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deletePitchList(shareId: string): Promise<void> {
+  const path = `pitchLists/${shareId}`;
+  try {
+    await deleteDoc(doc(db, 'pitchLists', shareId));
+    trackFirestoreUsage('delete', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 

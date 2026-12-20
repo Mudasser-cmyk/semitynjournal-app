@@ -14,9 +14,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '2.10.0',
+    version: '3.1.0',
     description:
-      'Multi-platform 1-by-1 publisher auto-uploader with seamless multi-page 1-click step recorder, SPA wizard resume, searchable dropdowns, and AI category matching.',
+      'Human-like AI auto-uploader: understands any webpage (DOM + visual screenshot), auto-resumes Step 2 for Again-Add sites, zero-miss step recorder, self-healing playback, and AI category matching.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
@@ -95,11 +95,28 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
             <input type="checkbox" id="allowReaddCheck" />
             <span>Add / update even if site already exists</span>
           </label>
+          <label class="toggle-row ai-toggle-row">
+            <input type="checkbox" id="aiHumanModeCheck" checked />
+            <span>AI Human Mode (understand any page)</span>
+          </label>
         </div>
-        <label class="delay-row">
-          <span>Delay (sec):</span>
-          <input type="number" id="delayInput" min="1" max="60" value="4" />
-        </label>
+        <div class="right-controls">
+          <label class="delay-row">
+            <span>Delay (sec):</span>
+            <input type="number" id="delayInput" min="1" max="60" value="4" />
+          </label>
+          <label class="start-step-row">
+            <span>Start:</span>
+            <select id="startStepSelect" class="start-step-select">
+              <option value="auto">Auto (S1/S2)</option>
+              <option value="step_1">Always Step 1</option>
+              <option value="step_2">Step 2</option>
+              <option value="step_3">Step 3</option>
+              <option value="step_4">Step 4</option>
+              <option value="step_5">Step 5</option>
+            </select>
+          </label>
+        </div>
       </div>
 
       <div class="action-bar">
@@ -145,7 +162,8 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
       </label>
       <div class="row-between">
         <button type="button" id="saveConfigBtn" class="btn btn-primary">Save Settings</button>
-        <button type="button" id="highlightBtn" class="btn btn-secondary">Test Form Fields</button>
+        <button type="button" id="highlightBtn" class="btn btn-secondary">Test Fields</button>
+        <button type="button" id="aiInspectBtn" class="btn btn-accent">AI Read Page</button>
       </div>
       <div class="row-between">
         <button type="button" id="clearCacheBtn" class="btn btn-secondary">Clear Local Extension Queue</button>
@@ -272,13 +290,23 @@ body {
 }
 .toggle-stack { display: flex; flex-direction: column; gap: 4px; }
 .toggle-row { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-.delay-row { display: flex; align-items: center; gap: 6px; }
+.ai-toggle-row { color: #1d4ed8; font-weight: 600; }
+.right-controls { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.delay-row, .start-step-row { display: flex; align-items: center; gap: 5px; font-size: 11px; }
 .delay-row input {
-  width: 54px;
-  padding: 4px 6px;
+  width: 48px;
+  padding: 3px 5px;
   border: 1px solid #cbd5e1;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11px;
+}
+.start-step-select {
+  padding: 3px 5px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 11px;
+  background: #ffffff;
+  color: #0f172a;
 }
 .action-bar { display: flex; gap: 6px; margin-bottom: 8px; }
 .recorder-box {
@@ -745,8 +773,8 @@ async function sendMessageToTabSafe(tabId, payload) {
   }
 }
 
-async function processNextForPlatform(platformId, tabId, autoSave, allowExistingArg) {
-  const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides']);
+async function processNextForPlatform(platformId, tabId, autoSave, allowExistingArg, startStepModeArg, aiHumanModeArg) {
+  const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides', 'sjStartStepOverrides', 'sjAiHumanOverrides']);
   const queues = stored.sjQueuesByPlatform || {};
   const slice = queues[platformId];
   if (!slice || !Array.isArray(slice.items)) {
@@ -763,6 +791,11 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
         ? 'skip_existing'
         : (slice.campaign?.duplicatePolicy || slice.platform?.duplicatePolicy || 'skip_existing'));
   const allowExisting = policy === 'update_or_readd';
+  const startStepMode = startStepModeArg || (stored.sjStartStepOverrides || {})[platformId] || 'auto';
+  const overrideAiHuman = typeof aiHumanModeArg === 'boolean'
+    ? aiHumanModeArg
+    : (stored.sjAiHumanOverrides || {})[platformId];
+  const aiHumanMode = overrideAiHuman !== false;
 
   const next = slice.items.find(i => i.status === 'pending') ||
     (allowExisting ? slice.items.find(i => i.status === 'already_listed') : null);
@@ -773,6 +806,7 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
 
   const dom = normalizeDomain(next.domain);
   const existsOnPlatform = (slice.knownDomains || []).includes(dom);
+  const isAgainAdd = (existsOnPlatform && allowExisting) || next.status === 'already_listed';
 
   if (existsOnPlatform && policy === 'skip_existing') {
     await updateItemStatusInStorage(platformId, next.id, next.domain, 'already_listed', 'Skipped: Already listed on platform');
@@ -780,30 +814,48 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
     return { continueLoop: true };
   }
 
-  await setAutoRunState({ currentDomain: dom, statusText: (existsOnPlatform ? 'Updating/Re-adding ' : 'Preparing form for ') + dom + '...' });
-  await ensureAddSiteFormReady(tabId, slice.platform);
-
   const cfg = await getConfig();
   const steps = Array.isArray(slice.platform?.automationSteps) ? slice.platform.automationSteps : [];
   let startStepIndex = 0;
+  if (steps.length > 0) {
+    const m = String(startStepMode || 'auto').match(/^step_(\\d+)$/);
+    if (m) {
+      startStepIndex = Math.min(Math.max(0, Number(m[1]) - 1), steps.length - 1);
+    } else if (startStepMode === 'auto' && isAgainAdd && steps.length > 1) {
+      startStepIndex = 1; // Auto-start from Step 2 for Again-Add / already-existing sites
+    }
+  }
+
+  const startLabel = steps.length > 0
+    ? ('Step ' + (startStepIndex + 1) + '/' + steps.length)
+    : 'Smart Form';
+  await setAutoRunState({
+    currentDomain: dom,
+    statusText: (isAgainAdd ? 'Again-Add ' : 'Running ') + dom + ' from ' + startLabel + '...'
+  });
+  await ensureAddSiteFormReady(tabId, slice.platform);
+
   let result = null;
   let hopCount = 0;
 
   try {
     wizardCheckpoints.delete(tabId);
-    while (hopCount < 6) {
+    while (hopCount < 8) {
       hopCount += 1;
       try {
         result = await sendMessageToTabSafe(tabId, {
           type: 'FILL_SITE',
           platformId,
+          platformName: slice.platform?.name || '',
           platformSlug: slice.platform?.slug || '',
           site: next,
           selectors: slice.platform?.selectors || {},
           automationSteps: steps,
           startStepIndex,
+          isAgainAdd,
           autoSave,
-          allowExisting
+          allowExisting,
+          aiHumanMode
         });
         wizardCheckpoints.delete(tabId);
         break;
@@ -850,13 +902,19 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
     }
 
     const finalStatus = existsOnPlatform && policy === 'update_or_readd' ? 'updated' : 'added';
+    const aiSuffix = result?.aiUsed
+      ? (' · AI ' + (result.aiTurns || 1) + ' screen(s)')
+      : '';
+    const stepSuffix = result?.stepsTotal > 0
+      ? (' (' + (result.stepsExecuted || 0) + '/' + result.stepsTotal + ' steps' + (isAgainAdd && startStepIndex > 0 ? ', from Step ' + (startStepIndex + 1) : '') + ')' + aiSuffix)
+      : aiSuffix;
     const note = autoSave
-      ? (result.clickedSubmit ? 'Auto-filled & submitted via ' + cfg.browserProfile : 'Filled; click Save manually')
-      : 'Auto-filled (Auto-Save paused)';
+      ? (result.clickedSubmit ? 'Auto-filled & submitted' + stepSuffix + ' via ' + cfg.browserProfile : 'Filled' + stepSuffix + '; click Save manually')
+      : 'Auto-filled' + stepSuffix + ' (Auto-Save paused)';
     await updateItemStatusInStorage(platformId, next.id, next.domain, finalStatus, note);
     await setAutoRunState({
       currentDomain: dom,
-      statusText: (finalStatus === 'updated' ? 'Updated ' : 'Submitted ') + dom
+      statusText: (finalStatus === 'updated' ? 'Updated ' : 'Submitted ') + dom + stepSuffix
     });
     return { continueLoop: true };
   } catch (err) {
@@ -868,7 +926,7 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
   }
 }
 
-async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExisting) {
+async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExisting, startStepMode, aiHumanMode) {
   if (isLoopRunning) return;
   isLoopRunning = true;
   stopRequested = false;
@@ -886,7 +944,7 @@ async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExist
 
   try {
     while (!stopRequested) {
-      const outcome = await processNextForPlatform(platformId, tabId, autoSave, allowExisting);
+      const outcome = await processNextForPlatform(platformId, tabId, autoSave, allowExisting, startStepMode, aiHumanMode);
       if (!outcome.continueLoop || stopRequested) break;
 
       const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides']);
@@ -962,12 +1020,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'PROCESS_ONE_SITE') {
-    processNextForPlatform(msg.platformId, msg.tabId, Boolean(msg.autoSave), msg.allowExisting).then(res => sendResponse({ ok: true, ...res }));
+    processNextForPlatform(msg.platformId, msg.tabId, Boolean(msg.autoSave), msg.allowExisting, msg.startStepMode, msg.aiHumanMode).then(res => sendResponse({ ok: true, ...res }));
     return true;
   }
 
   if (msg.type === 'START_AUTO_LOOP') {
-    runAutoLoop(msg.platformId, msg.tabId, msg.delaySeconds || 4, msg.autoSave !== false, msg.allowExisting);
+    runAutoLoop(msg.platformId, msg.tabId, msg.delaySeconds || 4, msg.autoSave !== false, msg.allowExisting, msg.startStepMode, msg.aiHumanMode);
     sendResponse({ ok: true });
     return true;
   }
@@ -1030,6 +1088,60 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: resp.ok, bestMatches: matches, reason: data?.reason || '' });
       } catch {
         sendResponse({ ok: false, bestMatches: [] });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'AI_DECIDE_PAGE') {
+    (async () => {
+      try {
+        const cfg = await getConfig();
+        const baseUrl = (cfg.appUrl || '').replace(/\\/+$/, '');
+        const token = (cfg.syncToken || '').trim();
+        if (!baseUrl || !token) {
+          sendResponse({ ok: false, error: 'Configure App URL and Sync Token in Sync & Browser tab.' });
+          return;
+        }
+
+        let screenshotBase64 = '';
+        if (msg.includeScreenshot !== false) {
+          try {
+            const winId = sender?.tab?.windowId ?? null;
+            screenshotBase64 = await chrome.tabs.captureVisibleTab(winId, { format: 'jpeg', quality: 52 });
+          } catch {
+            screenshotBase64 = '';
+          }
+        }
+
+        const resp = await fetch(baseUrl + '/api/extension/ai-decide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sync-token': token },
+          body: JSON.stringify({
+            platformName: msg.platformName || '',
+            url: msg.url || '',
+            title: msg.title || '',
+            headings: msg.headings || [],
+            pageText: msg.pageText || '',
+            alerts: msg.alerts || [],
+            elements: msg.elements || [],
+            screenshotBase64,
+            site: msg.site || null,
+            isAgainAdd: Boolean(msg.isAgainAdd),
+            autoSave: msg.autoSave !== false,
+            history: msg.history || [],
+            mode: msg.mode || 'act',
+            reasonContext: msg.reasonContext || ''
+          })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          sendResponse({ ok: false, error: data?.error || 'AI decision failed (' + resp.status + ')' });
+          return;
+        }
+        sendResponse({ ok: true, decision: data, usedScreenshot: Boolean(screenshotBase64) });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || 'AI request failed' });
       }
     })();
     return true;
@@ -1156,10 +1268,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chrome.tabs.sendMessage(rec.tabId, {
           type: 'SET_RECORDER_STATE',
           active: true,
-          stepCount: steps.length
+          stepCount: steps.length,
+          lastAction: nextStep.action
         }).catch(() => {});
       }
-      sendResponse({ ok: true, stepCount: steps.length });
+      sendResponse({ ok: true, stepCount: steps.length, lastAction: nextStep.action });
     })();
     return true;
   }
@@ -1277,7 +1390,8 @@ let state = {
   knownDomains: [],
   items: [],
   autoRun: { active: false, statusText: '' },
-  recorder: { active: false, steps: [] }
+  recorder: { active: false, steps: [] },
+  aiHumanOverrides: {}
 };
 
 function log(msg) {
@@ -1392,7 +1506,7 @@ function renderQueue() {
     campPolicy.textContent = state.platform
       ? (state.platform.duplicatePolicy === 'update_or_readd' ? 'Update Price / Re-Add if Exists' : 'Skip if Already Exists')
       : '—';
-    campSteps.textContent = stepCount > 0 ? stepCount + ' AI/Recorded Step(s) + Smart Fallback' : 'Smart Auto-Detect (or Record 1 Site)';
+    campSteps.textContent = stepCount > 0 ? ('AI Human + ' + stepCount + ' Step(s)') : 'AI Human Mode (Auto-Understand)';
     campCounts.textContent = '0 pending / 0 total';
     list.innerHTML = state.platform
       ? '<div class="empty-msg">Platform selected from Platforms &amp; Rules. You can click "Record Steps (Add 1 Site)" now, or push a Campaign Queue from SemitynJournal.</div>'
@@ -1405,7 +1519,7 @@ function renderQueue() {
   campPolicy.textContent = state.campaign.duplicatePolicy === 'update_or_readd'
     ? 'Update Price / Re-Add if Exists'
     : 'Skip if Already Exists';
-  campSteps.textContent = stepCount > 0 ? stepCount + ' AI/Recorded Step(s) + Smart Fallback' : 'Smart Auto-Detect';
+  campSteps.textContent = stepCount > 0 ? ('AI Human + ' + stepCount + ' Step(s)') : 'AI Human Mode (Auto-Understand)';
 
   const pending = state.items.filter(i => i.status === 'pending').length;
   campCounts.textContent = pending + ' pending / ' + state.items.length + ' total';
@@ -1459,7 +1573,9 @@ async function hydrateFromStorage() {
     'sjKnown',
     'sjAutoRun',
     'sjRecorder',
-    'sjReaddOverrides'
+    'sjReaddOverrides',
+    'sjStartStepOverrides',
+    'sjAiHumanOverrides'
   ]);
   if (stored.sjConfig) {
     const merged = { ...DEFAULT_CONFIG, ...stored.sjConfig };
@@ -1498,6 +1614,8 @@ async function hydrateFromStorage() {
   state.autoRun = stored.sjAutoRun || { active: false, statusText: '' };
   state.recorder = recState;
   state.readdOverrides = stored.sjReaddOverrides || {};
+  state.startStepOverrides = stored.sjStartStepOverrides || {};
+  state.aiHumanOverrides = stored.sjAiHumanOverrides || {};
 
   document.getElementById('appUrlInput').value = state.config.appUrl || '';
   document.getElementById('syncTokenInput').value = state.config.syncToken || '';
@@ -1515,6 +1633,16 @@ async function hydrateFromStorage() {
     } else {
       readdEl.checked = (state.campaign?.duplicatePolicy || state.platform?.duplicatePolicy) === 'update_or_readd';
     }
+  }
+  const aiHumanEl = document.getElementById('aiHumanModeCheck');
+  if (aiHumanEl) {
+    const pid = state.activePlatformId || '';
+    aiHumanEl.checked = state.aiHumanOverrides[pid] !== false;
+  }
+  const startStepEl = document.getElementById('startStepSelect');
+  if (startStepEl) {
+    const pid = state.activePlatformId || '';
+    startStepEl.value = state.startStepOverrides[pid] || 'auto';
   }
   if (state.autoRun?.statusText) {
     log(state.autoRun.statusText);
@@ -1723,6 +1851,28 @@ if (allowReaddCheckEl) {
   });
 }
 
+const startStepSelectEl = document.getElementById('startStepSelect');
+if (startStepSelectEl) {
+  startStepSelectEl.addEventListener('change', async () => {
+    const pid = state.activePlatformId || 'default';
+    const nextOverrides = { ...(state.startStepOverrides || {}), [pid]: startStepSelectEl.value };
+    state.startStepOverrides = nextOverrides;
+    await chrome.storage.local.set({ sjStartStepOverrides: nextOverrides });
+    log('Start step mode set to: ' + startStepSelectEl.options[startStepSelectEl.selectedIndex].text);
+  });
+}
+
+const aiHumanCheckEl = document.getElementById('aiHumanModeCheck');
+if (aiHumanCheckEl) {
+  aiHumanCheckEl.addEventListener('change', async () => {
+    const pid = state.activePlatformId || 'default';
+    const nextOverrides = { ...(state.aiHumanOverrides || {}), [pid]: aiHumanCheckEl.checked };
+    state.aiHumanOverrides = nextOverrides;
+    await chrome.storage.local.set({ sjAiHumanOverrides: nextOverrides });
+    log('AI Human Mode ' + (aiHumanCheckEl.checked ? 'enabled (auto-understands any page).' : 'disabled (recorded/classic only).'));
+  });
+}
+
 document.getElementById('fillOneBtn').addEventListener('click', async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.id || !state.activePlatformId) {
@@ -1731,12 +1881,16 @@ document.getElementById('fillOneBtn').addEventListener('click', async () => {
   }
   const autoSave = document.getElementById('autoSaveCheck').checked;
   const allowExisting = Boolean(document.getElementById('allowReaddCheck')?.checked);
+  const startStepMode = document.getElementById('startStepSelect')?.value || 'auto';
+  const aiHumanMode = document.getElementById('aiHumanModeCheck')?.checked !== false;
   await chrome.runtime.sendMessage({
     type: 'PROCESS_ONE_SITE',
     platformId: state.activePlatformId,
     tabId: tab.id,
     autoSave,
-    allowExisting
+    allowExisting,
+    startStepMode,
+    aiHumanMode
   });
 });
 
@@ -1749,13 +1903,17 @@ document.getElementById('startLoopBtn').addEventListener('click', async () => {
   const delaySeconds = Math.max(1, Number(document.getElementById('delayInput').value) || 4);
   const autoSave = document.getElementById('autoSaveCheck').checked;
   const allowExisting = Boolean(document.getElementById('allowReaddCheck')?.checked);
+  const startStepMode = document.getElementById('startStepSelect')?.value || 'auto';
+  const aiHumanMode = document.getElementById('aiHumanModeCheck')?.checked !== false;
   await chrome.runtime.sendMessage({
     type: 'START_AUTO_LOOP',
     platformId: state.activePlatformId,
     tabId: tab.id,
     delaySeconds,
     autoSave,
-    allowExisting
+    allowExisting,
+    startStepMode,
+    aiHumanMode
   });
 });
 
@@ -1842,6 +2000,32 @@ document.getElementById('highlightBtn').addEventListener('click', async () => {
     log('Inspect error: ' + err.message);
   }
 });
+
+const aiInspectBtnEl = document.getElementById('aiInspectBtn');
+if (aiInspectBtnEl) {
+  aiInspectBtnEl.addEventListener('click', async () => {
+    try {
+      log('AI is reading this page like a human...');
+      document.querySelector('.tab[data-tab="runner"]').click();
+      const sampleSite = state.items.find(i => i.status === 'pending') || state.items[0] || null;
+      const res = await sendTabMessage({
+        type: 'AI_INSPECT_PAGE',
+        platformName: state.platform?.name || '',
+        site: sampleSite,
+        autoSave: document.getElementById('autoSaveCheck')?.checked !== false
+      });
+      if (res && res.ok) {
+        const d = res.decision || {};
+        const actCount = Array.isArray(d.actions) ? d.actions.length : 0;
+        log('AI [' + (d.stage || 'page') + (res.usedScreenshot ? ' + visual' : '') + ']: ' + (d.pageSummary || 'Analyzed') + ' (' + actCount + ' next action(s))');
+      } else {
+        log('AI Read error: ' + (res?.error || 'Could not inspect page'));
+      }
+    } catch (err) {
+      log('AI Read error: ' + (err?.message || 'Reload webpage and try again'));
+    }
+  });
+}
 
 const clearCacheBtnEl = document.getElementById('clearCacheBtn');
 if (clearCacheBtnEl) {
@@ -2730,9 +2914,11 @@ loadLocalState();
     return false;
   }
 
-  async function executeConfiguredSteps(steps, site, sel, autoSave, platformId, startStepIndex = 0, allowExisting = false) {
+  async function executeConfiguredSteps(steps, site, sel, autoSave, platformId, startStepIndex = 0, allowExisting = false, isAgainAdd = false) {
     let clickedSubmitInSteps = false;
     let blockedValidationError = '';
+    let stepsExecuted = 0;
+    const missedSteps = [];
     const STEP_1_ACTIONS = new Set(['select_site_type', 'select_niche', 'select_language', 'select_country']);
 
     for (let i = Math.max(0, startStepIndex); i < steps.length; i++) {
@@ -2743,116 +2929,162 @@ loadLocalState();
 
       if (action === 'wait') {
         await waitMs(Math.min(8000, Number(step.waitMs) || 600));
+        stepsExecuted += 1;
         continue;
       }
 
-      // Smart Wizard Skip: if platform already jumped to Step 2 (e.g. site already exists), skip remaining Step 1 actions
+      // Smart Wizard Skip: only skip Step 1 when Again-Add is active or platform unmistakably jumped to Step 2+
       const stageBefore = detectWizardStage(sel);
-      if (stageBefore.isStep2OrLater) {
+      if (stageBefore.isStep2OrLater && (isAgainAdd || startStepIndex > 0 || (action === 'fill_url' && !findField(target || sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url'], 'input', { excludeSearch: true })))) {
         if (action === 'fill_url' || STEP_1_ACTIONS.has(action)) {
-          showPageToast('Already on Step 2 — skipping "' + action + '"', false);
+          showPageToast('Step 2+ active — skipping "' + action + '"', false);
+          stepsExecuted += 1;
           continue;
         }
         const isLastStepCheck = i === steps.length - 1;
         const looksLikeStep1NavBtn = action === 'click_button' && !isLastStepCheck && /next|continue|lookup|search|verify|check|continuar/i.test(target + ' ' + hint);
         if (looksLikeStep1NavBtn) {
-          showPageToast('Already on Step 2 — skipping "' + (hint || target) + '"', false);
+          showPageToast('Step 2+ active — skipping "' + (hint || target) + '"', false);
+          stepsExecuted += 1;
           continue;
         }
       }
 
-      if (action === 'fill_url') {
-        const el = await waitForField(target || sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url', 'site'], 'input', 4500, { excludeSearch: true });
-        if (el) {
-          setNativeValue(el, site.url || ('https://' + site.domain));
-          await waitMs(550);
-          const stageAfterUrl = detectWizardStage(sel);
-          if (stageAfterUrl.alreadyExistsPrompt && !stageAfterUrl.isStep2OrLater) {
-            await tryAdvanceIfExistingSite(allowExisting);
-          }
+      let stepSucceeded = false;
+      for (let attempt = 1; attempt <= 2 && !stepSucceeded; attempt++) {
+        if (attempt === 2) {
+          await waitMs(700);
+          showPageToast('Retrying Step ' + (i + 1) + '/' + steps.length + ' (' + action + ')...', false);
         }
-      } else if (action === 'fill_gp_price') {
-        const el = await waitForField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input', 4500, { excludeSearch: true });
-        if (el && Number(site.guestPostPrice) > 0) setNativeValue(el, site.guestPostPrice);
-      } else if (action === 'fill_li_price') {
-        const el = await waitForField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input', 4500, { excludeSearch: true });
-        if (el && Number(site.linkInsertionPrice) > 0) setNativeValue(el, site.linkInsertionPrice);
-      } else if (action === 'select_site_type') {
-        await selectSiteTypeOnPage(site, hint || target, platformId);
-      } else if (action === 'select_niche') {
-        const pickedPill = await selectCategoryPillsOnPage(site, target || hint, platformId);
-        if (!pickedPill) {
-          const el = await waitForField(
-            target || sel.nicheInput,
-            ['niche', 'category', 'topic', 'categor', 'typology'],
-            'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input'
-          );
+
+        if (action === 'fill_url') {
+          const el = await waitForField(target || sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url', 'site'], 'input', attempt === 1 ? 5000 : 6000, { excludeSearch: true });
           if (el) {
-            await selectCustomOrSearchableDropdown(el, 'category', [site.niche || '', hint, 'general'], site, platformId, true);
-          }
-        }
-      } else if (action === 'select_language') {
-        const el = await waitForField(target || sel.languageInput, ['language', 'lang', 'idioma'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
-        if (el) {
-          await selectCustomOrSearchableDropdown(el, 'language', [site.language || 'English', hint, 'english'], site, platformId, true);
-        }
-      } else if (action === 'select_country') {
-        const el = await waitForField(target, ['country', 'pais', 'geo', 'region'], 'select, [role="combobox"], [aria-haspopup="listbox"], input');
-        if (el) {
-          await selectCustomOrSearchableDropdown(el, 'country', [site.country || 'United States', hint, 'global'], site, platformId, true);
-        }
-      } else if (action === 'select_link_type') {
-        const el = await waitForField(target, ['dofollow', 'link type', 'follow'], 'select, [role="combobox"], input');
-        if (el && (el.tagName.toLowerCase() === 'select' || el.getAttribute('role') === 'combobox')) {
-          await selectCustomOrSearchableDropdown(el, 'linkType', [site.linkType || 'Dofollow', hint, 'dofollow', 'yes'], site, platformId, false);
-        } else {
-          clickToggleOrRadio(target, hint || site.linkType || 'yes');
-        }
-      } else if (action === 'fill_notes') {
-        const el = await waitForField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input', 4500, { excludeSearch: true });
-        if (el && (site.editorialNotes || hint)) setNativeValue(el, site.editorialNotes || hint);
-      } else if (action === 'click_toggle_or_radio') {
-        clickToggleOrRadio(target, hint);
-      } else if (action === 'click_button') {
-        const isLastStep = i === steps.length - 1;
-        const looksLikeFinalSave = /save|submit|finish|publish|create|guardar|add site|add website|confirm|done/i.test(target + ' ' + hint);
-        if (isLastStep && looksLikeFinalSave && !autoSave) continue;
-        // Before advancing wizard with Next/Continue, ensure pills/categories aren't missing unless page already jumped
-        if (!isLastStep && /next|continue|continuar/i.test(target + ' ' + hint)) {
-          await selectSiteTypeOnPage(site, '', platformId);
-          await selectCategoryPillsOnPage(site, '', platformId);
-        }
-        const btn = findButtonByHint(target || hint || sel.submitButton, hint, isLastStep);
-        if (btn) {
-          if (!isLastStep) {
-            try {
-              await chrome.runtime.sendMessage({
-                type: 'SJ_STEP_CHECKPOINT',
-                itemId: site.id || '',
-                nextStepIndex: i + 1,
-              });
-            } catch {}
-          }
-          clickElementRealistic(btn);
-          if (looksLikeFinalSave && isLastStep) {
-            clickedSubmitInSteps = true;
-          } else {
-            await waitMs(1000);
-            try {
-              await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
-            } catch {}
-            const stageAfterClick = detectWizardStage(sel);
-            if (stageAfterClick.alreadyExistsPrompt && !stageAfterClick.isStep2OrLater) {
+            try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+            setNativeValue(el, site.url || ('https://' + site.domain));
+            await waitMs(550);
+            const stageAfterUrl = detectWizardStage(sel);
+            if (stageAfterUrl.alreadyExistsPrompt && !stageAfterUrl.isStep2OrLater) {
               await tryAdvanceIfExistingSite(allowExisting);
             }
-            const vErr = findVisibleFormValidationError();
-            if (vErr && !stageAfterClick.isStep2OrLater) {
-              blockedValidationError = vErr;
-              break;
+            stepSucceeded = true;
+          }
+        } else if (action === 'fill_gp_price') {
+          const el = await waitForField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input', attempt === 1 ? 5000 : 6000, { excludeSearch: true });
+          if (el) {
+            try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+            if (Number(site.guestPostPrice) > 0) setNativeValue(el, site.guestPostPrice);
+            stepSucceeded = true;
+          }
+        } else if (action === 'fill_li_price') {
+          const el = await waitForField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input', attempt === 1 ? 5000 : 6000, { excludeSearch: true });
+          if (el) {
+            try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+            if (Number(site.linkInsertionPrice) > 0) setNativeValue(el, site.linkInsertionPrice);
+            stepSucceeded = true;
+          }
+        } else if (action === 'select_site_type') {
+          await selectSiteTypeOnPage(site, hint || target, platformId);
+          stepSucceeded = true;
+        } else if (action === 'select_niche') {
+          const pickedPill = await selectCategoryPillsOnPage(site, target || hint, platformId);
+          if (pickedPill) {
+            stepSucceeded = true;
+          } else {
+            const el = await waitForField(
+              target || sel.nicheInput,
+              ['niche', 'category', 'topic', 'categor', 'typology'],
+              'select, [role="combobox"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select, input',
+              5000
+            );
+            if (el) {
+              await selectCustomOrSearchableDropdown(el, 'category', [site.niche || '', hint, 'general'], site, platformId, true);
+              stepSucceeded = true;
+            }
+          }
+        } else if (action === 'select_language') {
+          const el = await waitForField(target || sel.languageInput, ['language', 'lang', 'idioma'], 'select, [role="combobox"], [aria-haspopup="listbox"], input', 5000);
+          if (el) {
+            await selectCustomOrSearchableDropdown(el, 'language', [site.language || 'English', hint, 'english'], site, platformId, true);
+            stepSucceeded = true;
+          }
+        } else if (action === 'select_country') {
+          const el = await waitForField(target, ['country', 'pais', 'geo', 'region'], 'select, [role="combobox"], [aria-haspopup="listbox"], input', 5000);
+          if (el) {
+            await selectCustomOrSearchableDropdown(el, 'country', [site.country || 'United States', hint, 'global'], site, platformId, true);
+            stepSucceeded = true;
+          }
+        } else if (action === 'select_link_type') {
+          const el = await waitForField(target, ['dofollow', 'link type', 'follow'], 'select, [role="combobox"], input', 4000);
+          if (el && (el.tagName.toLowerCase() === 'select' || el.getAttribute('role') === 'combobox')) {
+            await selectCustomOrSearchableDropdown(el, 'linkType', [site.linkType || 'Dofollow', hint, 'dofollow', 'yes'], site, platformId, false);
+            stepSucceeded = true;
+          } else {
+            clickToggleOrRadio(target, hint || site.linkType || 'yes');
+            stepSucceeded = true;
+          }
+        } else if (action === 'fill_notes') {
+          const el = await waitForField(target || sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea, input', 4500, { excludeSearch: true });
+          if (el) {
+            if (site.editorialNotes || hint) setNativeValue(el, site.editorialNotes || hint);
+            stepSucceeded = true;
+          }
+        } else if (action === 'click_toggle_or_radio') {
+          clickToggleOrRadio(target, hint);
+          stepSucceeded = true;
+        } else if (action === 'click_button') {
+          const isLastStep = i === steps.length - 1;
+          const looksLikeFinalSave = /save|submit|finish|publish|create|guardar|add site|add website|confirm|done/i.test(target + ' ' + hint);
+          if (isLastStep && looksLikeFinalSave && !autoSave) {
+            stepSucceeded = true;
+            break;
+          }
+          if (!isLastStep && /next|continue|continuar/i.test(target + ' ' + hint)) {
+            await selectSiteTypeOnPage(site, '', platformId);
+            await selectCategoryPillsOnPage(site, '', platformId);
+          }
+          const btn = findButtonByHint(target || hint || sel.submitButton, hint, isLastStep);
+          if (btn) {
+            try { btn.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+            if (!isLastStep) {
+              try {
+                await chrome.runtime.sendMessage({
+                  type: 'SJ_STEP_CHECKPOINT',
+                  itemId: site.id || '',
+                  nextStepIndex: i + 1,
+                });
+              } catch {}
+            }
+            clickElementRealistic(btn);
+            stepSucceeded = true;
+            if (looksLikeFinalSave && isLastStep) {
+              clickedSubmitInSteps = true;
+            } else {
+              await waitMs(1100);
+              try {
+                await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
+              } catch {}
+              const stageAfterClick = detectWizardStage(sel);
+              if (stageAfterClick.alreadyExistsPrompt && !stageAfterClick.isStep2OrLater) {
+                await tryAdvanceIfExistingSite(allowExisting);
+              }
+              const vErr = findVisibleFormValidationError();
+              if (vErr && !stageAfterClick.isStep2OrLater) {
+                blockedValidationError = vErr;
+                break;
+              }
             }
           }
         }
       }
+
+      if (stepSucceeded) {
+        stepsExecuted += 1;
+      } else {
+        missedSteps.push('Step ' + (i + 1) + ' (' + action + ')');
+      }
+
+      if (blockedValidationError) break;
 
       if (step.waitMs && Number(step.waitMs) > 0) {
         await waitMs(Math.min(8000, Number(step.waitMs)));
@@ -2860,7 +3092,21 @@ loadLocalState();
         await waitMs(300);
       }
     }
-    return { clickedSubmit: clickedSubmitInSteps, blockedValidationError };
+
+    if (!blockedValidationError && missedSteps.length > 0) {
+      const hasCriticalMiss = missedSteps.some(m => /fill_url|fill_gp_price|fill_li_price/.test(m));
+      if (hasCriticalMiss && !clickedSubmitInSteps) {
+        blockedValidationError = 'Missed ' + missedSteps.join(', ');
+      }
+    }
+
+    return {
+      clickedSubmit: clickedSubmitInSteps,
+      blockedValidationError,
+      stepsExecuted,
+      stepsTotal: Math.max(0, steps.length - Math.max(0, startStepIndex)),
+      missedSteps
+    };
   }
 
   function extractDomains(rowSelector) {
@@ -2888,6 +3134,8 @@ loadLocalState();
   let isRecordingSteps = false;
   let lastDropdownContext = '';
   let lastRecStepCount = 0;
+  let lastRecActionLabel = '';
+  const recentRecordedMap = new Map();
 
   function buildUniqueSelector(el) {
     if (!el || el.nodeType !== 1) return '';
@@ -2934,8 +3182,9 @@ loadLocalState();
     return parts.join(' > ').slice(0, 280);
   }
 
-  function renderRecorderBar(active, stepCount) {
+  function renderRecorderBar(active, stepCount, lastAction) {
     lastRecStepCount = typeof stepCount === 'number' ? stepCount : lastRecStepCount;
+    if (lastAction) lastRecActionLabel = String(lastAction);
     let bar = document.getElementById('__sj_recorder_bar');
     if (!active) {
       if (bar) bar.remove();
@@ -2969,7 +3218,7 @@ loadLocalState();
     }
     const txtEl = document.getElementById('__sj_rec_text');
     if (txtEl) {
-      txtEl.textContent = 'REC (' + (lastRecStepCount || 0) + ' steps) — Add 1 website & click Stop & Save';
+      txtEl.textContent = 'REC (' + (lastRecStepCount || 0) + '/20)' + (lastRecActionLabel ? ' · Last: ' + lastRecActionLabel : ' — Add 1 website & Save');
     }
   }
 
@@ -2992,9 +3241,15 @@ loadLocalState();
 
   function pushRecordedStep(action, labelOrSelector, valueHint, selectorKey, selectorVal) {
     if (!isRecordingSteps || !labelOrSelector) return;
+    const dedupKey = action + '::' + String(labelOrSelector).slice(0, 120);
+    const prevRec = recentRecordedMap.get(dedupKey);
+    const now = Date.now();
+    if (prevRec && prevRec.val === (valueHint || '') && now - prevRec.ts < 1000) return;
+    recentRecordedMap.set(dedupKey, { val: valueHint || '', ts: now });
+    renderRecorderBar(true, lastRecStepCount, action);
     chrome.runtime.sendMessage({
       type: 'RECORDER_STEP_CAPTURED',
-      step: { action, labelOrSelector, valueHint: valueHint || '', waitMs: 400 },
+      step: { action, labelOrSelector, valueHint: valueHint || '', waitMs: 450 },
       selectorKey: selectorKey || '',
       selectorVal: selectorVal || ''
     }).catch(() => {});
@@ -3057,6 +3312,16 @@ loadLocalState();
 
   document.addEventListener('change', (e) => {
     if (!isRecordingSteps) return;
+    recordFieldElementChange(e.target);
+  }, true);
+
+  document.addEventListener('blur', (e) => {
+    if (!isRecordingSteps) return;
+    recordFieldElementChange(e.target);
+  }, true);
+
+  document.addEventListener('keydown', (e) => {
+    if (!isRecordingSteps || e.key !== 'Enter') return;
     recordFieldElementChange(e.target);
   }, true);
 
@@ -3139,7 +3404,7 @@ loadLocalState();
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === 'SET_RECORDER_STATE') {
       isRecordingSteps = Boolean(msg.active);
-      renderRecorderBar(isRecordingSteps, Number(msg.stepCount) || 0);
+      renderRecorderBar(isRecordingSteps, Number(msg.stepCount) || 0, msg.lastAction || '');
       sendResponse({ ok: true });
       return true;
     }
@@ -3192,17 +3457,46 @@ loadLocalState();
       return true;
     }
 
+    if (msg.type === 'AI_INSPECT_PAGE') {
+      (async () => {
+        try {
+          const snap = capturePageSnapshot();
+          const resp = await chrome.runtime.sendMessage({
+            type: 'AI_DECIDE_PAGE',
+            platformName: msg.platformName || '',
+            ...snap,
+            site: msg.site || null,
+            autoSave: msg.autoSave !== false,
+            mode: 'inspect',
+            includeScreenshot: true
+          });
+          sendResponse(resp || { ok: false, error: 'No response from AI background worker' });
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || 'AI inspect failed' });
+        }
+      })();
+      return true;
+    }
+
     if (msg.type === 'FILL_SITE') {
       (async () => {
         const site = msg.site || {};
         const sel = msg.selectors || {};
         const platformId = msg.platformId || msg.platformSlug || 'default';
+        const platformName = msg.platformName || '';
         const steps = Array.isArray(msg.automationSteps) ? msg.automationSteps : [];
+        const aiHumanMode = msg.aiHumanMode !== false;
+        const isAgainAdd = Boolean(msg.isAgainAdd);
 
         showPageToast('Filling ' + (site.domain || 'website') + '...', false);
 
         let clickedSubmit = false;
         let blockedErr = '';
+        let stepsExecuted = 0;
+        let stepsTotal = 0;
+        let aiUsed = false;
+        let aiTurns = 0;
+
         if (steps.length > 0) {
           const stepRes = await executeConfiguredSteps(
             steps,
@@ -3211,10 +3505,64 @@ loadLocalState();
             Boolean(msg.autoSave),
             platformId,
             Number(msg.startStepIndex) || 0,
-            Boolean(msg.allowExisting)
+            Boolean(msg.allowExisting),
+            isAgainAdd
           );
           clickedSubmit = Boolean(stepRes?.clickedSubmit);
           blockedErr = stepRes?.blockedValidationError || '';
+          stepsExecuted = Number(stepRes?.stepsExecuted) || 0;
+          stepsTotal = Number(stepRes?.stepsTotal) || 0;
+        }
+
+        // Human-Like AI Mode: runs full flow when no recorded steps exist, OR self-heals when a recorded step got blocked/incomplete!
+        const shouldRunAi = aiHumanMode && (
+          steps.length === 0 ||
+          Boolean(blockedErr) ||
+          (!clickedSubmit && msg.autoSave)
+        );
+        if (shouldRunAi) {
+          const reasonContext = blockedErr
+            ? ('Recorded steps got stuck or missed something: ' + blockedErr)
+            : (steps.length === 0 ? 'No recorded steps configured for this platform.' : 'Recorded steps finished without final submission.');
+          const aiRes = await runAiHumanAgent({
+            site,
+            platformId,
+            platformName,
+            isAgainAdd,
+            autoSave: Boolean(msg.autoSave),
+            reasonContext
+          });
+          if (aiRes && aiRes.aiRan) {
+            aiUsed = true;
+            aiTurns = Number(aiRes.turns) || 1;
+            if (aiRes.ok) {
+              clickedSubmit = Boolean(aiRes.clickedSubmit) || clickedSubmit;
+              blockedErr = '';
+              showPageToast((site.domain || 'Site') + ' handled by AI Human Mode!', false);
+              sendResponse({
+                ok: true,
+                clickedSubmit,
+                stepsExecuted,
+                stepsTotal,
+                aiUsed,
+                aiTurns
+              });
+              return;
+            }
+            if (aiRes.needsManualReview) {
+              showPageToast('AI paused: ' + (aiRes.error || 'Review needed'), true);
+              sendResponse({
+                ok: false,
+                needsManualReview: true,
+                stepsExecuted,
+                stepsTotal,
+                aiUsed,
+                aiTurns,
+                error: aiRes.error || 'AI paused for human review'
+              });
+              return;
+            }
+          }
         }
 
         if (blockedErr) {
@@ -3222,6 +3570,10 @@ loadLocalState();
           sendResponse({
             ok: false,
             needsManualReview: true,
+            stepsExecuted,
+            stepsTotal,
+            aiUsed,
+            aiTurns,
             error: blockedErr
           });
           return;
@@ -3327,15 +3679,291 @@ loadLocalState();
         }
 
         showPageToast((site.domain || 'Site') + ' filled cleanly!', false);
-        sendResponse({ ok: true, clickedSubmit });
+        sendResponse({ ok: true, clickedSubmit, stepsExecuted, stepsTotal, aiUsed, aiTurns });
       })();
       return true;
     }
   });
+
+  // === Human-Like Multimodal AI Page Understanding & Autonomous Agent ===
+  function capturePageSnapshot() {
+    document.querySelectorAll('[data-sj-ai-id]').forEach(el => el.removeAttribute('data-sj-ai-id'));
+
+    const candidates = Array.from(document.querySelectorAll(
+      'input:not([type="hidden"]), textarea, select, button, a.btn, [role="button"], [role="combobox"], [role="switch"], [role="radio"], [role="checkbox"], [role="tab"], [aria-haspopup="listbox"], .select2-selection, [class*="select__control"], .ant-select'
+    )).filter(el => {
+      if (!isVisible(el) || !isSafeFormElement(el)) return false;
+      if (el.closest('#__sj_recorder_bar')) return false;
+      const t = (el.getAttribute('type') || '').toLowerCase();
+      if (t === 'password') return false;
+      return true;
+    }).slice(0, 120);
+
+    const elements = candidates.map((el, idx) => {
+      const id = 'e' + (idx + 1);
+      el.setAttribute('data-sj-ai-id', id);
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      const role = el.getAttribute('role') || '';
+      const label = (findLabelText(el) || '').slice(0, 120);
+      const placeholder = (el.getAttribute('placeholder') || '').slice(0, 100);
+      const text = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+      const val = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value || '').slice(0, 120) : '';
+      const checked = (type === 'checkbox' || type === 'radio') ? Boolean(el.checked) : (role === 'switch' || role === 'radio' ? el.getAttribute('aria-checked') === 'true' : undefined);
+      const section = (findSectionHeadingText(el) || '').slice(0, 80);
+      let options;
+      if (tag === 'select') {
+        options = Array.from(el.options || []).slice(0, 30).map(o => (o.text || o.value || '').trim()).filter(Boolean);
+      }
+      return {
+        id,
+        tag,
+        type,
+        role,
+        label,
+        placeholder,
+        text,
+        value: val,
+        checked,
+        required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
+        disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+        section,
+        options
+      };
+    });
+
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, legend'))
+      .filter(h => isVisible(h) && !h.closest('#__sj_recorder_bar'))
+      .map(h => (h.innerText || h.textContent || '').replace(/\\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 12);
+
+    const alerts = Array.from(document.querySelectorAll('[role="alert"], .alert, .toast, .invalid-feedback, .is-invalid, .field-error, .text-red-500, .text-red-600, .text-danger, .text-green-600, .text-emerald-600'))
+      .filter(a => isVisible(a) && !a.closest('#__sj_recorder_bar'))
+      .map(a => (a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim())
+      .filter(t => t.length >= 2 && t.length <= 200)
+      .slice(0, 10);
+
+    const mainNode = document.querySelector('main, form, [role="dialog"], .modal.show') || document.body;
+    const pageText = ((mainNode?.innerText || '').replace(/\\s+/g, ' ').trim()).slice(0, 1800);
+
+    return {
+      url: location.href,
+      title: document.title || '',
+      headings,
+      alerts,
+      pageText,
+      elements
+    };
+  }
+
+  function isDangerousElementOrAction(el, action) {
+    if (!el) return true;
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    const nameId = ((el.getAttribute('name') || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || '')).toLowerCase();
+    if (t === 'password' || /card|cvv|cc-|ssn|iban|routing/.test(nameId)) return true;
+    const txt = ((el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '') + ' ' + (action?.reason || '')).toLowerCase();
+    if (action?.type === 'click' && /\\b(log\\s?out|sign\\s?out|delete\\s*(account|site|website|listing)|remove\\s*(account|site|website)|unsubscribe|cancel\\s*(plan|subscription)|pay\\s*now|checkout|upgrade\\s*plan)\\b/.test(txt)) {
+      return true;
+    }
+    return false;
+  }
+
+  async function executeSingleAiAction(action, site, platformId) {
+    if (!action || !action.type) return false;
+    if (action.type === 'wait') {
+      await waitMs(1200);
+      return true;
+    }
+    const el = document.querySelector('[data-sj-ai-id="' + action.targetId + '"]');
+    if (!el || !isVisible(el) || isDangerousElementOrAction(el, action)) return false;
+
+    try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+
+    if (action.type === 'fill') {
+      const val = String(action.value ?? '');
+      if (!val) return false;
+      setNativeValue(el, val);
+      await waitMs(180);
+      return true;
+    }
+
+    if (action.type === 'select') {
+      const tag = el.tagName.toLowerCase();
+      const desired = String(action.value || '').trim();
+      if (!desired) return false;
+      if (tag === 'select') {
+        const opts = Array.from(el.options || []);
+        const exact = opts.find(o => o.text.trim().toLowerCase() === desired.toLowerCase() || String(o.value).trim().toLowerCase() === desired.toLowerCase());
+        const partial = opts.find(o => o.text.trim().toLowerCase().includes(desired.toLowerCase()) || desired.toLowerCase().includes(o.text.trim().toLowerCase()));
+        const pick = exact || partial;
+        if (pick) {
+          el.value = pick.value;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.dispatchEvent(new Event('blur', { bubbles: true }));
+          await waitMs(180);
+          return true;
+        }
+        await selectSmartOptionAsync(el, 'category', [desired, site.niche || ''], site, platformId, true);
+        return true;
+      }
+      await selectCustomOrSearchableDropdown(el, 'category', [desired, site.niche || ''], site, platformId, true);
+      await waitMs(220);
+      return true;
+    }
+
+    if (action.type === 'toggle') {
+      const wantOn = !/^(false|no|0|off|uncheck)$/i.test(String(action.value || 'true').trim());
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      const role = el.getAttribute('role') || '';
+      if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+        if (Boolean(el.checked) !== wantOn) clickElementRealistic(el);
+        await waitMs(150);
+        return true;
+      }
+      if (role === 'switch' || role === 'radio' || role === 'checkbox') {
+        const isOn = el.getAttribute('aria-checked') === 'true';
+        if (isOn !== wantOn) clickElementRealistic(el);
+        await waitMs(150);
+        return true;
+      }
+      clickElementRealistic(el);
+      await waitMs(150);
+      return true;
+    }
+
+    if (action.type === 'click') {
+      clickElementRealistic(el);
+      await waitMs(action.isFinalSubmit ? 1100 : 750);
+      return true;
+    }
+
+    return false;
+  }
+
+  async function runAiHumanAgent({ site, platformId, platformName, isAgainAdd, autoSave, reasonContext }) {
+    const MAX_TURNS = 6;
+    const history = [];
+    let clickedFinalSubmit = false;
+    let turns = 0;
+
+    for (let turn = 1; turn <= MAX_TURNS; turn++) {
+      turns = turn;
+      showPageToast('AI reading screen ' + turn + '/' + MAX_TURNS + '...', false);
+      const snap = capturePageSnapshot();
+      let resp = null;
+      try {
+        resp = await chrome.runtime.sendMessage({
+          type: 'AI_DECIDE_PAGE',
+          platformName: platformName || '',
+          ...snap,
+          site,
+          isAgainAdd,
+          autoSave,
+          history,
+          mode: 'act',
+          reasonContext: turn === 1 ? (reasonContext || '') : 'Continue after previous actions.',
+          includeScreenshot: true
+        });
+      } catch (err) {
+        return { aiRan: turn > 1, ok: false, turns, error: err?.message || 'AI request failed' };
+      }
+
+      if (!resp || !resp.ok || !resp.decision) {
+        return { aiRan: false, ok: false, turns, error: resp?.error || 'AI unavailable' };
+      }
+
+      const d = resp.decision;
+      showPageToast('AI: ' + (d.pageSummary || d.stage || 'Analyzing...'), false);
+
+      if (d.isDone || d.stage === 'success_done') {
+        return { aiRan: true, ok: true, clickedSubmit: clickedFinalSubmit || true, turns };
+      }
+
+      if (d.needsHuman) {
+        return {
+          aiRan: true,
+          ok: false,
+          needsManualReview: true,
+          turns,
+          error: d.humanReason || d.pageSummary || 'Human review needed'
+        };
+      }
+
+      const actions = Array.isArray(d.actions) ? d.actions : [];
+      if (actions.length === 0) {
+        if (clickedFinalSubmit) {
+          return { aiRan: true, ok: true, clickedSubmit: true, turns };
+        }
+        return {
+          aiRan: true,
+          ok: false,
+          needsManualReview: true,
+          turns,
+          error: d.pageSummary || 'AI could not determine next action'
+        };
+      }
+
+      let didAny = false;
+      for (const act of actions) {
+        if (act.type === 'click' && act.isFinalSubmit && !autoSave) {
+          return {
+            aiRan: true,
+            ok: false,
+            needsManualReview: true,
+            turns,
+            error: 'Filled via AI — Auto-Save is paused. Click Save manually.'
+          };
+        }
+        const okAct = await executeSingleAiAction(act, site, platformId);
+        if (okAct) {
+          didAny = true;
+          history.push('T' + turn + ':' + act.type + ' ' + act.targetId + ' (' + (act.reason || '') + ')');
+          if (act.type === 'click' && act.isFinalSubmit) {
+            clickedFinalSubmit = true;
+          }
+        } else {
+          history.push('T' + turn + ':SKIPPED ' + act.type + ' ' + act.targetId);
+        }
+      }
+
+      if (clickedFinalSubmit) {
+        await waitMs(900);
+        const vErr = findVisibleFormValidationError();
+        if (!vErr) {
+          return { aiRan: true, ok: true, clickedSubmit: true, turns };
+        }
+        history.push('T' + turn + ':VALIDATION_ERROR ' + vErr.slice(0, 100));
+        clickedFinalSubmit = false;
+      }
+
+      if (!didAny) {
+        return {
+          aiRan: true,
+          ok: false,
+          needsManualReview: true,
+          turns,
+          error: 'AI actions did not match visible controls on ' + (d.pageSummary || 'page')
+        };
+      }
+
+      await waitMs(700);
+    }
+
+    return {
+      aiRan: true,
+      ok: clickedFinalSubmit,
+      needsManualReview: !clickedFinalSubmit,
+      clickedSubmit: clickedFinalSubmit,
+      turns,
+      error: clickedFinalSubmit ? '' : 'Reached AI step limit — review screen and finish.'
+    };
+  }
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v2.10.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.1.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

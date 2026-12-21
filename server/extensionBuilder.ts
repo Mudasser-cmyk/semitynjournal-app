@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.4',
+    version: '3.2.5',
     description:
       'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.4</span></div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.5</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -4438,9 +4438,14 @@ loadLocalState();
   }
 
   function findLinkioFieldByLabel(labelRegex, selector = 'input, select, textarea', excludeSet = null) {
+    const wantsCheck = /checkbox|radio/i.test(selector);
     const isMatchEl = (el) => {
       if (!isVisible(el) || !isSafeFormElement(el) || el.closest('#__sj_recorder_bar')) return false;
       if (excludeSet && excludeSet.has(el)) return false;
+      if (!wantsCheck && el.tagName.toLowerCase() === 'input') {
+        const it = String(el.type || '').toLowerCase();
+        if (it === 'checkbox' || it === 'radio' || it === 'hidden' || it === 'button' || it === 'submit') return false;
+      }
       return true;
     };
     const nodes = Array.from(document.querySelectorAll(selector)).filter(isMatchEl);
@@ -4719,7 +4724,41 @@ loadLocalState();
       setCheckboxState(nofollowBox, wantNoFollow);
     }
 
-    // 12. Max Links Per Post -> select-all / MAIN-world React sync replace default "3" with "1"
+    // 12. Max Links Per Post -> strictly non-checkbox input/select; replace default "3" with "1"
+    const findMaxLinksEl = (excludeSet) => {
+      const nonCheckSel = 'input[type="number"], input[type="text"], input:not([type]), select';
+      // Pass A: direct <label> "Max Links Per Post" -> nearest non-checkbox input/select in its own column container
+      const labels = Array.from(document.querySelectorAll('label, span, p, div')).filter(n => {
+        if (!isVisible(n) || n.closest('#__sj_recorder_bar')) return false;
+        const t = (n.textContent || '').replace(/\\s+/g, ' ').trim();
+        return t.length >= 6 && t.length <= 40 && /^max(?:imum)?\\s*links?\\s*(?:per\\s*post)?\\s*\\*?$/i.test(t);
+      });
+      for (const lbl of labels) {
+        let cur = lbl.parentElement;
+        for (let d = 0; d < 3 && cur && cur !== document.body; d++) {
+          const candidates = Array.from(cur.querySelectorAll(nonCheckSel)).filter(node =>
+            isVisible(node) && isSafeFormElement(node) && !excludeSet.has(node) &&
+            !/^(checkbox|radio|hidden|button|submit)$/i.test(String(node.type || ''))
+          );
+          if (candidates.length === 1) return candidates[0];
+          if (candidates.length > 1) break;
+          cur = cur.parentElement;
+        }
+      }
+      // Pass B: generic label-aware search (now guaranteed to skip checkboxes/radios!)
+      let el = findLinkioFieldByLabel(/max(?:imum)?\\s*links?\\s*(?:per\\s*post)?/i, nonCheckSel, excludeSet);
+      if (el) return el;
+      // Pass C: fallback numeric/text input whose current value is default "3"
+      const allNums = Array.from(document.querySelectorAll(nonCheckSel))
+        .filter(node =>
+          isVisible(node) && isSafeFormElement(node) && !excludeSet.has(node) &&
+          !/^(checkbox|radio|hidden|button|submit)$/i.test(String(node.type || '')) &&
+          !/image/i.test(findLabelText(node))
+        );
+      return allNums.find(node => String(node.value || '').trim() === '3') ||
+        allNums.find(node => /link/i.test((node.name || '') + ' ' + (node.id || ''))) || null;
+    };
+
     const applyMaxLinksOne = async () => {
       const curPrice = findLinkioFieldByLabel(/base price/i, 'input');
       const curTat = findLinkioFieldByLabel(/turnaround/i, 'input', curPrice ? new Set([curPrice]) : null);
@@ -4727,18 +4766,13 @@ loadLocalState();
       const imgCountExclude = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select');
       const excludeSet = new Set([curPrice, curTat, curSample, imgCountExclude].filter(Boolean));
       usedWordEls.forEach(e => excludeSet.add(e));
-      let el = findLinkioFieldByLabel(/max(?:imum)?\\s*links?\\s*(?:per\\s*post)?/i, 'input, select', excludeSet);
-      if (!el) {
-        const allNums = Array.from(document.querySelectorAll('input[type="number"], input[type="text"], input:not([type])'))
-          .filter(node => isVisible(node) && isSafeFormElement(node) && !excludeSet.has(node) && !/image/i.test(findLabelText(node)));
-        el = allNums.find(node => String(node.value || '').trim() === '3') || allNums.find(node => node.getAttribute('max') || /link/i.test((node.name || '') + (node.id || ''))) || null;
-      }
+      const el = findMaxLinksEl(excludeSet);
       if (!el) return null;
       if (el.tagName.toLowerCase() === 'select') {
         const mwSel = await mainWorldSetValue(el, '1', false);
         if (!mwSel || !mwSel.ok) setNativeValue(el, '1');
       } else {
-        await setNumberInputStrong(el, '1');
+        await setNumberInputStrong(el, '1', { strictString: true, forceReactChange: true });
       }
       await waitMs(120);
       return el;
@@ -4963,7 +4997,7 @@ loadLocalState();
           handled: true,
           ok: false,
           needsManualReview: true,
-          error: '[v3.2.4] Offer 1 Validate disabled | Price="' + (diag1?.priceVal || '?') + '" (' + (diag1?.priceType || '?') + ', ' + mwInfo + ') | TAT="' + (diag1?.tatVal || '?') + '" | MaxLinks="' + (diag1?.maxLinksVal || '?') + '"' + (diag1?.errBox ? (' | ' + diag1.errBox) : '')
+          error: '[v3.2.5] Offer 1 Validate disabled | Price="' + (diag1?.priceVal || '?') + '" (' + (diag1?.priceType || '?') + ', ' + mwInfo + ') | TAT="' + (diag1?.tatVal || '?') + '" | MaxLinks="' + (diag1?.maxLinksVal || '?') + '"' + (diag1?.errBox ? (' | ' + diag1.errBox) : '')
         };
       }
       clickElementRealistic(valBtn1);
@@ -5060,7 +5094,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.4)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.5)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

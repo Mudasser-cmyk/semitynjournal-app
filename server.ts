@@ -2912,6 +2912,142 @@ async function createApp() {
     }
   });
 
+  // 16c. Chrome Extension -> Fetch a real live blog post / article URL from a publisher domain
+  const samplePostCache = new Map<string, { url: string; ts: number }>();
+  app.post('/api/extension/find-sample-post', async (req, res) => {
+    try {
+      const token = req.headers['x-sync-token'] || req.body?.syncToken;
+      if (!isValidToken(token)) {
+        res.status(401).json({ error: 'Missing or invalid syncToken.' });
+        return;
+      }
+
+      const rawDomain = String(req.body?.domain || req.body?.url || '').trim();
+      const domain = normalizeDomain(rawDomain);
+      if (!domain || !domain.includes('.')) {
+        res.status(400).json({ error: 'Valid domain is required.' });
+        return;
+      }
+
+      const fallbackUrl = `https://${domain}`;
+      const cached = samplePostCache.get(domain);
+      if (cached && Date.now() - cached.ts < 24 * 60 * 60 * 1000) {
+        res.json({ ok: true, sampleUrl: cached.url, cached: true });
+        return;
+      }
+
+      const badPathRe =
+        /(\/(tag|tags|category|categories|author|authors|page|pages|wp-content|wp-admin|wp-includes|feed|rss|cart|checkout|account|login|register|signup|signin|privacy|terms|cookie|policy|disclaimer|contact|about|advertise|write-for-us|search|sitemap)(\/|$|\?)|\.(jpg|jpeg|png|gif|svg|webp|ico|css|js|xml|pdf|zip|mp4|mp3)$)/i;
+
+      const scoreCandidate = (u: URL): number => {
+        const p = u.pathname || '/';
+        if (p === '/' || p.length < 6) return -1;
+        if (badPathRe.test(p)) return -1;
+        let score = 0;
+        if (/\/20\d{2}\/\d{2}\//.test(p)) score += 6;
+        else if (/\/(blog|article|articles|news|post|posts|guide|guides|tips|story|stories)\//i.test(p)) score += 4;
+        const segments = p.split('/').filter(Boolean);
+        const last = segments[segments.length - 1] || '';
+        const hyphens = (last.match(/-/g) || []).length;
+        if (hyphens >= 3) score += 5;
+        else if (hyphens >= 2) score += 3;
+        else if (hyphens >= 1) score += 1;
+        if (last.length >= 16 && last.length <= 120) score += 2;
+        if (segments.length <= 3) score += 1;
+        return score;
+      };
+
+      const fetchTextSafe = async (target: string, timeoutMs = 4500): Promise<string> => {
+        if (!isSafePublicHttpUrl(target)) return '';
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          const r = await fetch(target, {
+            method: 'GET',
+            redirect: 'follow',
+            signal: ctrl.signal,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              Accept: 'text/html,application/xml;q=0.9,*/*;q=0.8',
+            },
+          });
+          if (!r.ok) return '';
+          if (r.url && !isSafePublicHttpUrl(r.url)) return '';
+          return (await r.text()).slice(0, 180_000);
+        } catch {
+          return '';
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const candidates = new Map<string, number>();
+      const addUrl = (rawHref: string, base: string) => {
+        try {
+          const u = new URL(rawHref, base);
+          if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
+          const h = normalizeDomain(u.hostname);
+          if (h !== domain && !h.endsWith(`.${domain}`)) return;
+          u.hash = '';
+          u.search = '';
+          const clean = u.toString();
+          const sc = scoreCandidate(u);
+          if (sc >= 3) {
+            const prev = candidates.get(clean) || 0;
+            if (sc > prev) candidates.set(clean, sc);
+          }
+        } catch {
+          // Skip invalid href
+        }
+      };
+
+      const homeHtml = await fetchTextSafe(`https://${domain}/`, 4500);
+      if (homeHtml) {
+        const hrefRe = /href\s*=\s*["']([^"'#]+)["']/gi;
+        let m: RegExpExecArray | null;
+        while ((m = hrefRe.exec(homeHtml)) !== null) {
+          addUrl(m[1], `https://${domain}/`);
+        }
+      }
+
+      if (candidates.size === 0) {
+        const blogHtml = await fetchTextSafe(`https://${domain}/blog/`, 3500);
+        if (blogHtml) {
+          const hrefRe = /href\s*=\s*["']([^"'#]+)["']/gi;
+          let m: RegExpExecArray | null;
+          while ((m = hrefRe.exec(blogHtml)) !== null) {
+            addUrl(m[1], `https://${domain}/blog/`);
+          }
+        }
+      }
+
+      if (candidates.size === 0) {
+        const smXml = await fetchTextSafe(`https://${domain}/post-sitemap.xml`, 3000)
+          || await fetchTextSafe(`https://${domain}/sitemap.xml`, 3000);
+        if (smXml) {
+          const locRe = /<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi;
+          let m: RegExpExecArray | null;
+          while ((m = locRe.exec(smXml)) !== null) {
+            addUrl(m[1], `https://${domain}/`);
+          }
+        }
+      }
+
+      const ranked = Array.from(candidates.entries()).sort((a, b) => b[1] - a[1]);
+      const chosen = ranked[0]?.[0] || fallbackUrl;
+      samplePostCache.set(domain, { url: chosen, ts: Date.now() });
+      if (samplePostCache.size > 500) {
+        const firstKey = samplePostCache.keys().next().value;
+        if (firstKey) samplePostCache.delete(firstKey);
+      }
+
+      res.json({ ok: true, sampleUrl: chosen, foundArticle: ranked.length > 0 });
+    } catch {
+      const domain = normalizeDomain(String(req.body?.domain || ''));
+      res.json({ ok: true, sampleUrl: domain ? `https://${domain}` : '', foundArticle: false });
+    }
+  });
+
   // 17. Collaborator.pro API v2 Quick Token Verification (Zero Gemini / Zero Firestore)
   app.post('/api/platforms/collaborator/test', async (req, res) => {
     try {

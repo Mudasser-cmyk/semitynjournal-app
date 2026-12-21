@@ -14,9 +14,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.1.0',
+    version: '3.2.0',
     description:
-      'Human-like AI auto-uploader: understands any webpage (DOM + visual screenshot), auto-resumes Step 2 for Again-Add sites, zero-miss step recorder, self-healing playback, and AI category matching.',
+      'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
@@ -98,6 +98,10 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
           <label class="toggle-row ai-toggle-row">
             <input type="checkbox" id="aiHumanModeCheck" checked />
             <span>AI Human Mode (understand any page)</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="skipErrorsCheck" checked />
+            <span>Skip errors &amp; keep going</span>
           </label>
         </div>
         <div class="right-controls">
@@ -773,8 +777,8 @@ async function sendMessageToTabSafe(tabId, payload) {
   }
 }
 
-async function processNextForPlatform(platformId, tabId, autoSave, allowExistingArg, startStepModeArg, aiHumanModeArg) {
-  const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides', 'sjStartStepOverrides', 'sjAiHumanOverrides']);
+async function processNextForPlatform(platformId, tabId, autoSave, allowExistingArg, startStepModeArg, aiHumanModeArg, skipErrorsArg) {
+  const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides', 'sjStartStepOverrides', 'sjAiHumanOverrides', 'sjSkipErrorsOverrides']);
   const queues = stored.sjQueuesByPlatform || {};
   const slice = queues[platformId];
   if (!slice || !Array.isArray(slice.items)) {
@@ -796,6 +800,10 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
     ? aiHumanModeArg
     : (stored.sjAiHumanOverrides || {})[platformId];
   const aiHumanMode = overrideAiHuman !== false;
+  const overrideSkipErrors = typeof skipErrorsArg === 'boolean'
+    ? skipErrorsArg
+    : (stored.sjSkipErrorsOverrides || {})[platformId];
+  const skipErrors = overrideSkipErrors !== false;
 
   const next = slice.items.find(i => i.status === 'pending') ||
     (allowExisting ? slice.items.find(i => i.status === 'already_listed') : null);
@@ -880,6 +888,22 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
     if (!result || !result.ok) {
       if (result?.needsManualReview) {
         const msg = result.error || 'Complete highlighted dropdowns & click Save';
+        const isHardStop = /captcha|cloudflare|log\\s?in|sign\\s?in|2fa|payment|billing|auto-save is paused/i.test(msg);
+        if (isLoopRunning && skipErrors && !isHardStop) {
+          await updateItemStatusInStorage(platformId, next.id, next.domain, 'failed', 'Auto-skipped: ' + msg);
+          await setAutoRunState({
+            currentDomain: dom,
+            statusText: 'Skipped error on ' + dom + ' — moving to next...'
+          });
+          const addUrl = (slice.platform?.addSiteUrl || '').trim();
+          if (addUrl) {
+            try {
+              await chrome.tabs.update(tabId, { url: addUrl });
+              await waitForTabComplete(tabId, 12000);
+            } catch {}
+          }
+          return { continueLoop: true };
+        }
         const queuesUpdated = { ...(stored.sjQueuesByPlatform || {}) };
         if (queuesUpdated[platformId]) {
           queuesUpdated[platformId].items = queuesUpdated[platformId].items.map(it =>
@@ -898,6 +922,12 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
       const failMsg = result?.error || 'Could not locate form fields on tab';
       await updateItemStatusInStorage(platformId, next.id, next.domain, 'failed', failMsg);
       await setAutoRunState({ currentDomain: dom, statusText: 'Failed ' + dom + ': ' + failMsg });
+      if (isLoopRunning && skipErrors && (slice.platform?.addSiteUrl || '').trim()) {
+        try {
+          await chrome.tabs.update(tabId, { url: slice.platform.addSiteUrl.trim() });
+          await waitForTabComplete(tabId, 12000);
+        } catch {}
+      }
       return { continueLoop: true };
     }
 
@@ -926,7 +956,7 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
   }
 }
 
-async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExisting, startStepMode, aiHumanMode) {
+async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExisting, startStepMode, aiHumanMode, skipErrors) {
   if (isLoopRunning) return;
   isLoopRunning = true;
   stopRequested = false;
@@ -944,7 +974,7 @@ async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExist
 
   try {
     while (!stopRequested) {
-      const outcome = await processNextForPlatform(platformId, tabId, autoSave, allowExisting, startStepMode, aiHumanMode);
+      const outcome = await processNextForPlatform(platformId, tabId, autoSave, allowExisting, startStepMode, aiHumanMode, skipErrors);
       if (!outcome.continueLoop || stopRequested) break;
 
       const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides']);
@@ -1020,12 +1050,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'PROCESS_ONE_SITE') {
-    processNextForPlatform(msg.platformId, msg.tabId, Boolean(msg.autoSave), msg.allowExisting, msg.startStepMode, msg.aiHumanMode).then(res => sendResponse({ ok: true, ...res }));
+    processNextForPlatform(msg.platformId, msg.tabId, Boolean(msg.autoSave), msg.allowExisting, msg.startStepMode, msg.aiHumanMode, msg.skipErrors).then(res => sendResponse({ ok: true, ...res }));
     return true;
   }
 
   if (msg.type === 'START_AUTO_LOOP') {
-    runAutoLoop(msg.platformId, msg.tabId, msg.delaySeconds || 4, msg.autoSave !== false, msg.allowExisting, msg.startStepMode, msg.aiHumanMode);
+    runAutoLoop(msg.platformId, msg.tabId, msg.delaySeconds || 4, msg.autoSave !== false, msg.allowExisting, msg.startStepMode, msg.aiHumanMode, msg.skipErrors);
     sendResponse({ ok: true });
     return true;
   }
@@ -1142,6 +1172,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, decision: data, usedScreenshot: Boolean(screenshotBase64) });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || 'AI request failed' });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'FIND_SAMPLE_POST') {
+    (async () => {
+      const cleanDom = normalizeDomain(msg.domain || msg.url || '');
+      const fallback = cleanDom ? ('https://' + cleanDom) : '';
+      try {
+        const cfg = await getConfig();
+        const baseUrl = (cfg.appUrl || '').replace(/\\/+$/, '');
+        const token = (cfg.syncToken || '').trim();
+        if (!baseUrl || !token || !cleanDom) {
+          sendResponse({ ok: true, sampleUrl: fallback, foundArticle: false });
+          return;
+        }
+        const resp = await fetch(baseUrl + '/api/extension/find-sample-post', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sync-token': token },
+          body: JSON.stringify({ domain: cleanDom, url: msg.url || '' })
+        });
+        const data = await resp.json().catch(() => ({}));
+        sendResponse({
+          ok: true,
+          sampleUrl: (data && data.sampleUrl) || fallback,
+          foundArticle: Boolean(data && data.foundArticle)
+        });
+      } catch {
+        sendResponse({ ok: true, sampleUrl: fallback, foundArticle: false });
       }
     })();
     return true;
@@ -1391,7 +1451,8 @@ let state = {
   items: [],
   autoRun: { active: false, statusText: '' },
   recorder: { active: false, steps: [] },
-  aiHumanOverrides: {}
+  aiHumanOverrides: {},
+  skipErrorsOverrides: {}
 };
 
 function log(msg) {
@@ -1575,7 +1636,8 @@ async function hydrateFromStorage() {
     'sjRecorder',
     'sjReaddOverrides',
     'sjStartStepOverrides',
-    'sjAiHumanOverrides'
+    'sjAiHumanOverrides',
+    'sjSkipErrorsOverrides'
   ]);
   if (stored.sjConfig) {
     const merged = { ...DEFAULT_CONFIG, ...stored.sjConfig };
@@ -1616,6 +1678,7 @@ async function hydrateFromStorage() {
   state.readdOverrides = stored.sjReaddOverrides || {};
   state.startStepOverrides = stored.sjStartStepOverrides || {};
   state.aiHumanOverrides = stored.sjAiHumanOverrides || {};
+  state.skipErrorsOverrides = stored.sjSkipErrorsOverrides || {};
 
   document.getElementById('appUrlInput').value = state.config.appUrl || '';
   document.getElementById('syncTokenInput').value = state.config.syncToken || '';
@@ -1638,6 +1701,11 @@ async function hydrateFromStorage() {
   if (aiHumanEl) {
     const pid = state.activePlatformId || '';
     aiHumanEl.checked = state.aiHumanOverrides[pid] !== false;
+  }
+  const skipErrEl = document.getElementById('skipErrorsCheck');
+  if (skipErrEl) {
+    const pid = state.activePlatformId || '';
+    skipErrEl.checked = state.skipErrorsOverrides[pid] !== false;
   }
   const startStepEl = document.getElementById('startStepSelect');
   if (startStepEl) {
@@ -1873,6 +1941,17 @@ if (aiHumanCheckEl) {
   });
 }
 
+const skipErrorsCheckEl = document.getElementById('skipErrorsCheck');
+if (skipErrorsCheckEl) {
+  skipErrorsCheckEl.addEventListener('change', async () => {
+    const pid = state.activePlatformId || 'default';
+    const nextOverrides = { ...(state.skipErrorsOverrides || {}), [pid]: skipErrorsCheckEl.checked };
+    state.skipErrorsOverrides = nextOverrides;
+    await chrome.storage.local.set({ sjSkipErrorsOverrides: nextOverrides });
+    log('Auto-skip errors ' + (skipErrorsCheckEl.checked ? 'enabled (queue continues on error).' : 'disabled (pauses on error).'));
+  });
+}
+
 document.getElementById('fillOneBtn').addEventListener('click', async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.id || !state.activePlatformId) {
@@ -1883,6 +1962,7 @@ document.getElementById('fillOneBtn').addEventListener('click', async () => {
   const allowExisting = Boolean(document.getElementById('allowReaddCheck')?.checked);
   const startStepMode = document.getElementById('startStepSelect')?.value || 'auto';
   const aiHumanMode = document.getElementById('aiHumanModeCheck')?.checked !== false;
+  const skipErrors = document.getElementById('skipErrorsCheck')?.checked !== false;
   await chrome.runtime.sendMessage({
     type: 'PROCESS_ONE_SITE',
     platformId: state.activePlatformId,
@@ -1890,7 +1970,8 @@ document.getElementById('fillOneBtn').addEventListener('click', async () => {
     autoSave,
     allowExisting,
     startStepMode,
-    aiHumanMode
+    aiHumanMode,
+    skipErrors
   });
 });
 
@@ -1905,6 +1986,7 @@ document.getElementById('startLoopBtn').addEventListener('click', async () => {
   const allowExisting = Boolean(document.getElementById('allowReaddCheck')?.checked);
   const startStepMode = document.getElementById('startStepSelect')?.value || 'auto';
   const aiHumanMode = document.getElementById('aiHumanModeCheck')?.checked !== false;
+  const skipErrors = document.getElementById('skipErrorsCheck')?.checked !== false;
   await chrome.runtime.sendMessage({
     type: 'START_AUTO_LOOP',
     platformId: state.activePlatformId,
@@ -1913,7 +1995,8 @@ document.getElementById('startLoopBtn').addEventListener('click', async () => {
     autoSave,
     allowExisting,
     startStepMode,
-    aiHumanMode
+    aiHumanMode,
+    skipErrors
   });
 });
 
@@ -2243,7 +2326,14 @@ loadLocalState();
       const exact = options.find(o => o.text.toLowerCase().trim() === target || o.value.toLowerCase().trim() === target);
       const partial = exact || options.find(o => target && (o.text.toLowerCase().includes(target) || target.includes(o.text.toLowerCase())));
       if (partial) {
-        el.value = partial.value;
+        const lastSel = el.value;
+        const selSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+        if (selSetter) selSetter.call(el, partial.value);
+        else el.value = partial.value;
+        if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+          try { el._valueTracker.setValue(lastSel); } catch {}
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         el.dispatchEvent(new Event('blur', { bubbles: true }));
         return true;
@@ -2251,14 +2341,20 @@ loadLocalState();
       return false;
     }
 
+    const nextStr = String(value ?? '');
+    const lastVal = el.value;
     const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
     if (setter) {
-      setter.call(el, String(value ?? ''));
+      setter.call(el, nextStr);
     } else {
-      el.value = String(value ?? '');
+      el.value = nextStr;
     }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+      try { el._valueTracker.setValue(lastVal); } catch {}
+    }
+    try { el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: nextStr, inputType: 'insertText' })); }
+    catch { el.dispatchEvent(new Event('input', { bubbles: true })); }
     el.dispatchEvent(new Event('change', { bubbles: true }));
     el.dispatchEvent(new Event('blur', { bubbles: true }));
     return true;
@@ -2439,7 +2535,9 @@ loadLocalState();
   function clickElementRealistic(el) {
     if (!el) return;
     try { el.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse' })); } catch {}
     el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    try { el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerType: 'mouse' })); } catch {}
     el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
     el.click();
   }
@@ -3490,6 +3588,38 @@ loadLocalState();
 
         showPageToast('Filling ' + (site.domain || 'website') + '...', false);
 
+        // Exact Linkio 3-Page Publisher Portal Automator (Step 1 -> Guest Post -> optional Link Insertion -> Create -> Add Another Website)
+        const isLinkioPage = /linkio\\.com$/i.test(location.hostname) || location.hostname.toLowerCase().includes('linkio.') || String(msg.platformSlug || '').toLowerCase() === 'linkio';
+        if (isLinkioPage) {
+          const lkRes = await runLinkioExactFlow({
+            site,
+            platformId,
+            autoSave: Boolean(msg.autoSave),
+            isAgainAdd,
+            allowExisting: Boolean(msg.allowExisting),
+            startStepIndex: Number(msg.startStepIndex) || 0
+          });
+          if (lkRes && lkRes.handled) {
+            if (lkRes.ok) {
+              showPageToast((site.domain || 'Site') + ' added on Linkio!', false);
+              sendResponse({
+                ok: true,
+                clickedSubmit: Boolean(lkRes.clickedSubmit),
+                stepsExecuted: lkRes.stepsExecuted || 3,
+                stepsTotal: lkRes.stepsTotal || 3
+              });
+              return;
+            }
+            showPageToast('Linkio: ' + (lkRes.error || 'Step needs check'), true);
+            sendResponse({
+              ok: false,
+              needsManualReview: Boolean(lkRes.needsManualReview),
+              error: lkRes.error || 'Linkio flow stopped'
+            });
+            return;
+          }
+        }
+
         let clickedSubmit = false;
         let blockedErr = '';
         let stepsExecuted = 0;
@@ -3960,10 +4090,563 @@ loadLocalState();
       error: clickedFinalSubmit ? '' : 'Reached AI step limit — review screen and finish.'
     };
   }
+
+  // === Dedicated Exact 3-Page Linkio Publisher Portal Automator ===
+  function inferLinkioLanguage(site) {
+    const raw = String(site?.language || '').trim();
+    if (raw && !/^(any|all|multi|unknown)$/i.test(raw)) {
+      const m = raw.toLowerCase();
+      const map = [
+        ['english', 'English'], ['en', 'English'],
+        ['spanish', 'Spanish'], ['espanol', 'Spanish'], ['español', 'Spanish'], ['es', 'Spanish'],
+        ['french', 'French'], ['francais', 'French'], ['français', 'French'], ['fr', 'French'],
+        ['german', 'German'], ['deutsch', 'German'], ['de', 'German'],
+        ['italian', 'Italian'], ['italiano', 'Italian'], ['it', 'Italian'],
+        ['portuguese', 'Portuguese'], ['portugues', 'Portuguese'], ['português', 'Portuguese'], ['pt', 'Portuguese'],
+        ['dutch', 'Dutch'], ['nederlands', 'Dutch'], ['nl', 'Dutch'],
+        ['polish', 'Polish'], ['polski', 'Polish'], ['pl', 'Polish'],
+        ['russian', 'Russian'], ['ru', 'Russian'],
+        ['turkish', 'Turkish'], ['tr', 'Turkish'],
+        ['swedish', 'Swedish'], ['sv', 'Swedish'],
+        ['norwegian', 'Norwegian'], ['no', 'Norwegian'],
+        ['danish', 'Danish'], ['da', 'Danish'],
+        ['finnish', 'Finnish'], ['fi', 'Finnish'],
+        ['czech', 'Czech'], ['cs', 'Czech'],
+        ['romanian', 'Romanian'], ['ro', 'Romanian'],
+        ['greek', 'Greek'], ['el', 'Greek'],
+        ['hungarian', 'Hungarian'], ['hu', 'Hungarian'],
+        ['chinese', 'Chinese'], ['zh', 'Chinese'],
+        ['japanese', 'Japanese'], ['ja', 'Japanese'],
+        ['korean', 'Korean'], ['ko', 'Korean'],
+        ['thai', 'Thai'], ['th', 'Thai'],
+        ['vietnamese', 'Vietnamese'], ['vi', 'Vietnamese'],
+        ['indonesian', 'Indonesian'], ['id', 'Indonesian'],
+        ['hindi', 'Hindi'], ['hi', 'Hindi'],
+        ['arabic', 'Arabic'], ['ar', 'Arabic'],
+        ['hebrew', 'Hebrew'], ['he', 'Hebrew']
+      ];
+      for (const [k, label] of map) {
+        if (m === k || m.includes(k)) return label;
+      }
+    }
+    const dom = String(site?.domain || '').toLowerCase();
+    const tldMap = {
+      '.de': 'German', '.at': 'German', '.ch': 'German',
+      '.es': 'Spanish', '.mx': 'Spanish', '.ar': 'Spanish', '.co': 'Spanish',
+      '.fr': 'French', '.it': 'Italian', '.nl': 'Dutch', '.pl': 'Polish',
+      '.pt': 'Portuguese', '.br': 'Portuguese', '.ru': 'Russian', '.tr': 'Turkish',
+      '.se': 'Swedish', '.no': 'Norwegian', '.dk': 'Danish', '.fi': 'Finnish',
+      '.cz': 'Czech', '.ro': 'Romanian', '.gr': 'Greek', '.hu': 'Hungarian',
+      '.jp': 'Japanese', '.kr': 'Korean', '.cn': 'Chinese', '.th': 'Thai',
+      '.vn': 'Vietnamese', '.id': 'Indonesian', '.il': 'Hebrew', '.sa': 'Arabic', '.ae': 'Arabic'
+    };
+    for (const [tld, lang] of Object.entries(tldMap)) {
+      if (dom.endsWith(tld)) return lang;
+    }
+    return 'English';
+  }
+
+  function inferLinkioSiteTypes(site) {
+    const raw = [site?.siteType || '', site?.niche || '', site?.domain || '', site?.editorialNotes || ''].join(' ').toLowerCase();
+    if (/\\bdirectory\\b|\\blisting\\s*site\\b|\\bcatalog\\b/.test(raw)) return ['Directory'];
+    if (/\\bsaas\\b|\\bsoftware\\b/.test(raw)) return ['Blog', 'SaaS'];
+    return ['Blog'];
+  }
+
+  function findLinkioButton(regex, opts = {}) {
+    const deadline = Date.now() + (opts.timeoutMs || 0);
+    const scan = () => {
+      const btns = Array.from(document.querySelectorAll('button, a.btn, [role="button"]'))
+        .filter(b => isVisible(b) && isSafeFormElement(b) && !b.closest('#__sj_recorder_bar'));
+      for (const b of btns) {
+        if (opts.requireEnabled && (b.disabled || b.getAttribute('aria-disabled') === 'true')) continue;
+        const txt = (b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        if (regex.test(txt)) return b;
+      }
+      return null;
+    };
+    let hit = scan();
+    if (hit || !deadline) return Promise.resolve(hit);
+    return new Promise(resolve => {
+      const tick = async () => {
+        while (Date.now() < deadline) {
+          await waitMs(220);
+          const found = scan();
+          if (found) { resolve(found); return; }
+        }
+        resolve(null);
+      };
+      tick();
+    });
+  }
+
+  function findLinkioFieldByLabel(labelRegex, selector = 'input, select, textarea') {
+    const nodes = Array.from(document.querySelectorAll(selector))
+      .filter(el => isVisible(el) && isSafeFormElement(el) && !el.closest('#__sj_recorder_bar'));
+    for (const el of nodes) {
+      const selfId = el.id || '';
+      if (selfId) {
+        const lab = document.querySelector('label[for="' + CSS.escape(selfId) + '"]');
+        if (lab && labelRegex.test((lab.textContent || '').replace(/\\s+/g, ' ').trim())) return el;
+      }
+      const lbl = findLabelText(el);
+      if (lbl && labelRegex.test(lbl)) return el;
+      // Check immediately preceding sibling label/heading inside parent container
+      let parent = el.parentElement;
+      for (let d = 0; d < 3 && parent && parent !== document.body; d++) {
+        const directLabels = Array.from(parent.querySelectorAll(':scope > label, :scope > div > label, :scope > span'));
+        for (const dl of directLabels) {
+          const dt = (dl.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (dt && dt.length <= 80 && labelRegex.test(dt)) return el;
+        }
+        parent = parent.parentElement;
+      }
+    }
+    return null;
+  }
+
+  function findLinkioCheckboxByText(labelRegex) {
+    const boxes = Array.from(document.querySelectorAll('input[type="checkbox"]'))
+      .filter(el => isVisible(el) && isSafeFormElement(el));
+    for (const box of boxes) {
+      const wrapLabel = box.closest('label');
+      const wrapTxt = wrapLabel ? (wrapLabel.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      const selfTxt = findLabelText(box);
+      const nextTxt = (box.nextSibling?.textContent || box.nextElementSibling?.textContent || '').replace(/\\s+/g, ' ').trim();
+      const combined = [wrapTxt, nextTxt, selfTxt].join(' ').trim();
+      if (combined && labelRegex.test(combined)) return box;
+    }
+    return null;
+  }
+
+  function setCheckboxState(box, shouldCheck) {
+    if (!box) return false;
+    if (Boolean(box.checked) !== Boolean(shouldCheck)) {
+      clickElementRealistic(box);
+      if (Boolean(box.checked) !== Boolean(shouldCheck)) {
+        box.checked = Boolean(shouldCheck);
+        box.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    return true;
+  }
+
+  function clickLinkioPillInSection(sectionTitleRe, targetTextList, exactOnly = false) {
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, label, div, span, p'))
+      .filter(el => {
+        if (!isVisible(el)) return false;
+        const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return t.length > 0 && t.length <= 60 && sectionTitleRe.test(t);
+      });
+    let container = null;
+    for (const h of headings) {
+      let cur = h.parentElement;
+      for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+        const pills = cur.querySelectorAll('button');
+        if (pills.length >= 2) { container = cur; break; }
+        cur = cur.parentElement;
+      }
+      if (container) break;
+    }
+    const scope = container || document;
+    const pills = Array.from(scope.querySelectorAll('button'))
+      .filter(b => isVisible(b) && !b.closest('#__sj_recorder_bar'))
+      .filter(b => {
+        const t = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+        return t.length > 0 && t.length <= 50 && !/^(next|cancel|back|add|show\\s+\\d+)/i.test(t);
+      });
+
+    for (const want of targetTextList) {
+      const wLow = String(want || '').trim().toLowerCase();
+      if (!wLow) continue;
+      // Prefer exact capitalized match (e.g. "Blog" over duplicate "blog")
+      const exactCase = pills.find(b => (b.innerText || b.textContent || '').trim() === want);
+      const exactCi = exactCase || pills.find(b => (b.innerText || b.textContent || '').trim().toLowerCase() === wLow);
+      const pick = exactCi || (exactOnly ? null : pills.find(b => {
+        const bt = (b.innerText || b.textContent || '').trim().toLowerCase();
+        return bt.includes(wLow) || wLow.includes(bt);
+      }));
+      if (pick) {
+        const alreadySelected = pick.getAttribute('aria-pressed') === 'true' ||
+          /bg-(blue|indigo|emerald|green)-(500|600|700)|border-(blue|indigo|emerald|green)-(500|600)|text-white/.test(pick.className || '');
+        if (!alreadySelected) clickElementRealistic(pick);
+        return (pick.innerText || pick.textContent || '').trim();
+      }
+    }
+    return '';
+  }
+
+  function isLinkioStep1Visible() {
+    const hasDomainInp = Boolean(findLinkioFieldByLabel(/website domain/i, 'input'));
+    const hasWebsiteType = /classify your website|website type/i.test(document.body?.innerText || '');
+    return hasDomainInp && hasWebsiteType;
+  }
+
+  function isLinkioStep2Visible() {
+    const hasOfferType = Boolean(findLinkioFieldByLabel(/offering type/i, 'select'));
+    const hasBasePrice = Boolean(findLinkioFieldByLabel(/base price/i, 'input'));
+    return hasOfferType || (hasBasePrice && /offering details/i.test(document.body?.innerText || ''));
+  }
+
+  async function selectLinkioCurrency(selectEl, currency) {
+    if (!selectEl) return;
+    const c = String(currency || 'USD').toUpperCase();
+    if (c.includes('EUR')) setNativeValue(selectEl, 'EUR');
+    else if (c.includes('GBP')) setNativeValue(selectEl, 'GBP');
+    else setNativeValue(selectEl, 'USD');
+  }
+
+  async function getLinkioSamplePostUrl(site) {
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        type: 'FIND_SAMPLE_POST',
+        domain: site.domain || '',
+        url: site.url || ''
+      });
+      if (resp && resp.sampleUrl) return resp.sampleUrl;
+    } catch {}
+    const cleanDom = String(site.domain || '').replace(/^https?:\\/\\//i, '').replace(/\\/+$/, '');
+    return cleanDom ? ('https://' + cleanDom) : (site.url || '');
+  }
+
+  async function fillLinkioOfferingForm({ offeringTypeLabel, currency, price, turnaroundDays, minWords, maxWords, language, contentReq, linkReq, sampleUrl, linkType, requireImages }) {
+    // 1. Offering Type dropdown (must trigger React change first so fields adapt!)
+    const typeSelect = findLinkioFieldByLabel(/offering type/i, 'select');
+    if (typeSelect) {
+      setNativeValue(typeSelect, offeringTypeLabel);
+      await waitMs(450);
+    }
+
+    // 2. Currency dropdown
+    const currencySelect = findLinkioFieldByLabel(/currency/i, 'select');
+    if (currencySelect && currency) {
+      await selectLinkioCurrency(currencySelect, currency);
+      await waitMs(150);
+    }
+
+    // 3. Base Price
+    const priceInput = findLinkioFieldByLabel(/base price/i, 'input');
+    if (priceInput && Number(price) > 0) {
+      setNativeValue(priceInput, String(price));
+      await waitMs(150);
+    }
+
+    // 4. Turnaround Days (7)
+    const tatInput = findLinkioFieldByLabel(/turnaround/i, 'input');
+    if (tatInput) {
+      setNativeValue(tatInput, String(turnaroundDays || 7));
+      await waitMs(150);
+    }
+
+    // 5. Active checkbox (keep checked)
+    const activeBox = findLinkioCheckboxByText(/active\\s*\\(visible/i);
+    if (activeBox) setCheckboxState(activeBox, true);
+
+    // 6. Min / Max Word Count (Guest Post only)
+    if (minWords) {
+      const minInp = findLinkioFieldByLabel(/minimum word count/i, 'input');
+      if (minInp) setNativeValue(minInp, String(minWords));
+    }
+    if (maxWords) {
+      const maxInp = findLinkioFieldByLabel(/maximum word count/i, 'input');
+      if (maxInp) setNativeValue(maxInp, String(maxWords));
+    }
+
+    // 7. Accepted Languages checkboxes (Guest Post only)
+    if (language && /accepted languages/i.test(document.body?.innerText || '')) {
+      const isEnglish = /^english$/i.test(language);
+      const targetBox = findLinkioCheckboxByText(new RegExp('^' + language + '$', 'i'));
+      if (targetBox) setCheckboxState(targetBox, true);
+      if (!isEnglish) {
+        const engBox = findLinkioCheckboxByText(/^english$/i);
+        if (engBox) setCheckboxState(engBox, false);
+      }
+      await waitMs(150);
+    }
+
+    // 8. Content Requirements textarea
+    const contentArea = findLinkioFieldByLabel(/content requirements/i, 'textarea');
+    if (contentArea && contentReq) {
+      setNativeValue(contentArea, contentReq);
+      await waitMs(150);
+    }
+
+    // 9. Link Requirements textarea
+    const linkArea = findLinkioFieldByLabel(/link requirements/i, 'textarea');
+    if (linkArea && linkReq) {
+      setNativeValue(linkArea, linkReq);
+      await waitMs(150);
+    }
+
+    // 10. Sample Post URL
+    const sampleInp = findLinkioFieldByLabel(/sample post url|sample.*url/i, 'input');
+    if (sampleInp && sampleUrl) {
+      setNativeValue(sampleInp, sampleUrl);
+      await waitMs(150);
+    }
+
+    // 11. Only NoFollow Links checkbox (unchecked for DoFollow!)
+    const nofollowBox = findLinkioCheckboxByText(/only nofollow/i);
+    if (nofollowBox) {
+      const wantNoFollow = String(linkType || 'Dofollow').toLowerCase().includes('nofollow');
+      setCheckboxState(nofollowBox, wantNoFollow);
+    }
+
+    // 12. Max Links Per Post -> clear existing (default 3) & set 1
+    const maxLinksInp = findLinkioFieldByLabel(/max links per post|maximum links/i, 'input, select');
+    if (maxLinksInp) {
+      if (maxLinksInp.tagName.toLowerCase() === 'select') {
+        setNativeValue(maxLinksInp, '1');
+      } else {
+        setNativeValue(maxLinksInp, '');
+        await waitMs(80);
+        setNativeValue(maxLinksInp, '1');
+      }
+      await waitMs(120);
+    }
+
+    // 13. Images Required checkbox
+    const imgBox = findLinkioCheckboxByText(/images? required/i);
+    if (imgBox) {
+      setCheckboxState(imgBox, Boolean(requireImages));
+      if (requireImages) {
+        await waitMs(350);
+        const imgCountEl = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select');
+        if (imgCountEl) setNativeValue(imgCountEl, '1');
+      }
+    }
+
+    await waitMs(350);
+  }
+
+  async function runLinkioExactFlow({ site, autoSave, isAgainAdd, startStepIndex }) {
+    // Check if we're even on Linkio's Add Website & Create Offering wizard
+    const bodyText = document.body?.innerText || '';
+    const onWizard = /add website\\s*&\\s*create offering|website information|offering details/i.test(bodyText);
+    if (!onWizard) {
+      // If we're on Linkio's My Websites / dashboard list, try clicking "Add Website"
+      const addStartBtn = await findLinkioButton(/^(?:\\+\\s*)?add (?:new |another )?website$/i, { timeoutMs: 1200 });
+      if (addStartBtn) {
+        clickElementRealistic(addStartBtn);
+        await waitMs(1200);
+      } else {
+        return { handled: false };
+      }
+    }
+
+    const niche = String(site.niche || 'General').split(/[,/|]+/)[0].trim() || 'General';
+    const wantTypes = inferLinkioSiteTypes(site);
+    const language = inferLinkioLanguage(site);
+    const allowLinkInsertion = Number(site.linkInsertionPrice) > 0;
+    const gpPrice = Number(site.guestPostPrice) || 0;
+    const liPrice = Number(site.linkInsertionPrice) || 0;
+    const domainClean = String(site.domain || '').replace(/^https?:\\/\\//i, '').replace(/\\/+$/, '');
+
+    // === PAGE 1: STEP 1 WEBSITE INFO ===
+    if (isLinkioStep1Visible() && !isAgainAdd && startStepIndex === 0) {
+      showPageToast('Linkio Step 1: Filling ' + domainClean + '...', false);
+      const domainInput = findLinkioFieldByLabel(/website domain/i, 'input');
+      if (domainInput) {
+        setNativeValue(domainInput, domainClean);
+        await waitMs(250);
+        // Click magnifying glass lookup button right next to Website Domain input
+        const lookupBtn = domainInput.parentElement?.querySelector('button') ||
+          domainInput.closest('div')?.parentElement?.querySelector('button');
+        if (lookupBtn && isVisible(lookupBtn) && !lookupBtn.disabled) {
+          clickElementRealistic(lookupBtn);
+          await waitMs(900);
+        }
+      }
+
+      // Website Type pills: Blog / Directory / (Blog + SaaS)
+      for (const wt of wantTypes) {
+        clickLinkioPillInSection(/website type/i, [wt], true);
+        await waitMs(180);
+      }
+
+      // Broad Categories * (search box + click relevant pill)
+      const catSearch = Array.from(document.querySelectorAll('input[placeholder*="Search categories" i]')).find(isVisible);
+      let pickedBroad = '';
+      if (catSearch) {
+        setNativeValue(catSearch, niche);
+        await waitMs(550);
+        pickedBroad = clickLinkioPillInSection(/broad categories/i, [niche], false);
+        if (!pickedBroad) {
+          // Try first word of niche or common broad category fallback so required * field is satisfied
+          const firstWord = niche.split(/\\s+/)[0];
+          const fallbacks = [firstWord, 'Business', 'Technology', 'News', 'Lifestyle', 'Marketing', 'Health', 'General'];
+          for (const fb of fallbacks) {
+            if (!fb || fb.length < 3) continue;
+            setNativeValue(catSearch, fb);
+            await waitMs(450);
+            pickedBroad = clickLinkioPillInSection(/broad categories/i, [fb], false);
+            if (pickedBroad) break;
+          }
+        }
+      } else {
+        pickedBroad = clickLinkioPillInSection(/broad categories/i, [niche, 'Business', 'News'], false);
+      }
+
+      // Specific Niches (optional — fill if Broad Categories didn't have exact niche)
+      const nicheSearch = Array.from(document.querySelectorAll('input[placeholder*="Search niches" i]')).find(isVisible);
+      if (nicheSearch && niche && niche.toLowerCase() !== pickedBroad.toLowerCase()) {
+        setNativeValue(nicheSearch, niche);
+        await waitMs(450);
+        clickLinkioPillInSection(/specific niches/i, [niche], false);
+      }
+
+      // Click Next >
+      const nextBtn = await findLinkioButton(/^next\\s*>?$/i, { requireEnabled: true, timeoutMs: 4500 });
+      if (!nextBtn) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Linkio Step 1: "Next" button stayed disabled (check Domain/Category).'
+        };
+      }
+      clickElementRealistic(nextBtn);
+      // Wait for Step 2 (Offering Details) to mount
+      const s2Deadline = Date.now() + 8000;
+      while (!isLinkioStep2Visible() && Date.now() < s2Deadline) {
+        await waitMs(250);
+      }
+      if (!isLinkioStep2Visible()) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Linkio did not advance to Step 2 after clicking Next.'
+        };
+      }
+    }
+
+    // Fetch real live blog post URL from the publisher domain once (reused for GP + LI offers)
+    showPageToast('Finding live sample post on ' + domainClean + '...', false);
+    const sampleUrl = await getLinkioSamplePostUrl(site);
+
+    // === PAGE 2: OFFERING 1 (GUEST POST) ===
+    if (isLinkioStep2Visible()) {
+      showPageToast('Linkio Step 2: Filling Guest Post offer...', false);
+      await fillLinkioOfferingForm({
+        offeringTypeLabel: 'Guest Post',
+        currency: site.currency || 'USD',
+        price: gpPrice > 0 ? gpPrice : liPrice,
+        turnaroundDays: 7,
+        minWords: 700,
+        maxWords: 2000,
+        language,
+        contentReq: 'Website is relevant to ' + niche + ' topics.',
+        linkReq: 'Maximum 20% allow for plagiarism and AI, Grammar score should be minimum 85%.',
+        sampleUrl,
+        linkType: site.linkType || 'Dofollow',
+        requireImages: true
+      });
+
+      const valBtn1 = await findLinkioButton(/validate offering/i, { requireEnabled: true, timeoutMs: 4000 });
+      if (!valBtn1) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Linkio Offer 1: "Validate Offering" stayed disabled (check Price/Turnaround).'
+        };
+      }
+      clickElementRealistic(valBtn1);
+      await waitMs(1100);
+
+      // Branch: Link Insertion allowed vs Guest Post only
+      if (allowLinkInsertion) {
+        const addAnotherOfferBtn = await findLinkioButton(/add another offer/i, { requireEnabled: true, timeoutMs: 4500 });
+        if (addAnotherOfferBtn) {
+          clickElementRealistic(addAnotherOfferBtn);
+          await waitMs(1000);
+
+          // === PAGE 3: OFFERING 2 (LINK INSERTION) ===
+          showPageToast('Linkio Page 3: Filling Link Insertion offer...', false);
+          await fillLinkioOfferingForm({
+            offeringTypeLabel: 'Link Insertion',
+            currency: site.currency || 'USD',
+            price: liPrice,
+            turnaroundDays: 7,
+            minWords: 0,
+            maxWords: 0,
+            language: '',
+            contentReq: 'Website is relevant to ' + niche + ' topics.',
+            linkReq: 'Targeted URL should be relevant to the website category.',
+            sampleUrl,
+            linkType: site.linkType || 'Dofollow',
+            requireImages: false
+          });
+
+          const valBtn2 = await findLinkioButton(/validate offering/i, { requireEnabled: true, timeoutMs: 4000 });
+          if (!valBtn2) {
+            return {
+              handled: true,
+              ok: false,
+              needsManualReview: true,
+              error: 'Linkio Offer 2 (LI): "Validate Offering" stayed disabled.'
+            };
+          }
+          clickElementRealistic(valBtn2);
+          await waitMs(1100);
+        } else {
+          return {
+            handled: true,
+            ok: false,
+            needsManualReview: true,
+            error: 'Could not find "Add Another Offer" button after validating Offer 1.'
+          };
+        }
+      }
+
+      if (!autoSave) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Linkio offers filled & validated — Auto-Save is paused. Click Create Website manually.'
+        };
+      }
+
+      // Click final Create / Add Website button (handles both 1-offer and 2-offer labels!)
+      const finalBtn = await findLinkioButton(
+        /(create|add)\\s*website\\s*(&|with)\\s*(1|2|\\d+)?\\s*offer/i,
+        { requireEnabled: true, timeoutMs: 5000 }
+      );
+      if (!finalBtn) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Could not find final "Create Website & Offer(s)" button.'
+        };
+      }
+      clickElementRealistic(finalBtn);
+      await waitMs(1800);
+
+      // Click "Add Another Website" on the success screen so next queued site starts fresh!
+      const anotherSiteBtn = await findLinkioButton(/add another website/i, { timeoutMs: 6500 });
+      if (anotherSiteBtn) {
+        clickElementRealistic(anotherSiteBtn);
+        await waitMs(1000);
+      }
+
+      return {
+        handled: true,
+        ok: true,
+        clickedSubmit: true,
+        stepsExecuted: allowLinkInsertion ? 3 : 2,
+        stepsTotal: allowLinkInsertion ? 3 : 2
+      };
+    }
+
+    return { handled: false };
+  }
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.1.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

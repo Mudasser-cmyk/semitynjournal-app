@@ -94,7 +94,7 @@ const ALLOWED_STEP_ACTIONS = new Set([
 
 function sanitizeAutomationSteps(steps?: PlatformConfig['automationSteps']) {
   if (!Array.isArray(steps)) return [];
-  return steps.slice(0, 20).map((s, idx) => ({
+  return steps.slice(0, 50).map((s, idx) => ({
     id: clampStr(s?.id || `step_${idx + 1}`, 40) || `step_${idx + 1}`,
     action: ALLOWED_STEP_ACTIONS.has(String(s?.action)) ? s.action : 'click_button',
     labelOrSelector: clampStr(s?.labelOrSelector, 240),

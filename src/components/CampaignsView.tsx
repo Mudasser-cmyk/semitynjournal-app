@@ -2,6 +2,10 @@ import { Check, Copy, Download, Play, RefreshCw, Search, Send, Trash2 } from 'lu
 import React, { useEffect, useMemo, useState } from 'react';
 import { computePlatformPrice, inferSiteType, normalizeDomain } from '../data/platformPresets';
 import { downloadCsv } from '../utils/exportCsv';
+import {
+  exportGuestPostNowFromCampaign,
+  isGuestPostNowPlatform,
+} from '../utils/guestPostNowExport';
 import type {
   CampaignQueueItem,
   CampaignRun,
@@ -947,6 +951,28 @@ export function CampaignsView({
                   <Send className="w-3.5 h-3.5" />
                   Push to Extension
                 </button>
+                {isGuestPostNowPlatform(activeCampaign.platformName) && (
+                  <button
+                    type="button"
+                    disabled={activeItems.length === 0}
+                    onClick={() => {
+                      const { exportedCount, fileCount } = exportGuestPostNowFromCampaign(
+                        activeItems,
+                        sites,
+                        activeCampaign.name
+                      );
+                      setStatusNotice(
+                        exportedCount > 0
+                          ? `Exported ${exportedCount} row(s) in exact GuestPostNow template (${fileCount} file${fileCount > 1 ? 's' : ''}). Upload at GuestPostNow /add-new-website.`
+                          : 'No eligible items with a valid domain and Guest Post price to export.'
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 disabled:opacity-40"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    GuestPostNow CSV
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={activeItems.length === 0}

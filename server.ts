@@ -304,7 +304,7 @@ async function createApp() {
         priceMarkupPercent: Number(p.priceMarkupPercent) || 0,
         priceFlatMarkup: Number(p.priceFlatMarkup) || 0,
         selectors: p.selectors && typeof p.selectors === 'object' ? p.selectors : {},
-        automationSteps: Array.isArray(p.automationSteps) ? p.automationSteps.slice(0, 20) : [],
+        automationSteps: Array.isArray(p.automationSteps) ? p.automationSteps.slice(0, 50) : [],
       }))
       .filter((p) => p.id);
 
@@ -555,7 +555,7 @@ async function createApp() {
     const cleanPlatformId = String(platformId || cleanHost || 'custom').slice(0, 128);
     const cleanName = String(platformName || cleanHost || 'Recorded Platform').slice(0, 100);
     const cleanUrl = String(addSiteUrl || '').slice(0, 500);
-    const cleanSteps = automationSteps.slice(0, 20).map((s: Record<string, unknown>, idx: number) => ({
+    const cleanSteps = automationSteps.slice(0, 50).map((s: Record<string, unknown>, idx: number) => ({
       id: String(s?.id || `rec_${idx + 1}`).slice(0, 60),
       action: String(s?.action || 'click_button').slice(0, 40),
       labelOrSelector: String(s?.labelOrSelector || '').slice(0, 300),
@@ -2539,7 +2539,7 @@ async function createApp() {
           ai.interactions.create({
             model: 'gemini-4-hydrogen',
             system_instruction:
-              'You configure an automated Chrome Extension form-filler for a link-building marketplace from screenshots and/or step-by-step instructions. Inspect the visible UI flow including: Site Type choices (Blog, SaaS, News, Magazine), searchable category/niche dropdowns, multi-step Next/Continue wizards, conditional toggles (like Dofollow -> Yes -> Price appears), and Save/Submit buttons. Return: (1) CSS selectors or keyword hints in `selectors`, (2) ordered `automationSteps` (max 15 steps) using `select_site_type` for Blog/SaaS type pickers, `select_niche` for category/niche dropdowns/search boxes, `click_toggle_or_radio`, `click_button` (e.g. "Next", "Save"), etc., where `labelOrSelector` is either a CSS selector OR the exact visible field label/button text, and (3) `recommendedMode`, `delaySeconds` (3-8), and a short `setupSummary`.',
+              'You configure an automated Chrome Extension form-filler for a link-building marketplace from screenshots and/or step-by-step instructions. Inspect the visible UI flow including: Site Type choices (Blog, SaaS, News, Magazine), searchable category/niche dropdowns, multi-step Next/Continue wizards, conditional toggles (like Dofollow -> Yes -> Price appears), and Save/Submit buttons. Return: (1) CSS selectors or keyword hints in `selectors`, (2) ordered `automationSteps` (max 50 steps) using `select_site_type` for Blog/SaaS type pickers, `select_niche` for category/niche dropdowns/search boxes, `click_toggle_or_radio`, `click_button` (e.g. "Next", "Save"), etc., where `labelOrSelector` is either a CSS selector OR the exact visible field label/button text, and (3) `recommendedMode`, `delaySeconds` (3-8), and a short `setupSummary`.',
             input: inputBlocks,
             store: false,
             response_format: {
@@ -3447,6 +3447,161 @@ async function createApp() {
         ok: false,
         error: error instanceof Error ? error.message : 'Opportunity analysis failed',
       });
+    }
+  });
+
+  // 27. Live Platform Finder (Google Search grounded discovery via Gemini Interactions API)
+  app.post('/api/platforms/discover', async (req, res) => {
+    try {
+      const country = String(req.body?.country || 'Global').trim().slice(0, 80);
+      const roleFocus = String(req.body?.roleFocus || 'any').trim().slice(0, 60);
+      const verificationFocus = String(req.body?.verificationFocus || 'easy').trim().slice(0, 60);
+      const uploadFocus = String(req.body?.uploadFocus || 'any').trim().slice(0, 60);
+      const customKeyword = String(req.body?.customKeyword || '').trim().slice(0, 120);
+      const excludeDomains: string[] = Array.isArray(req.body?.excludeDomains)
+        ? req.body.excludeDomains.map((d: unknown) => normalizeDomain(String(d || ''))).filter(Boolean).slice(0, 80)
+        : [];
+
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const promptLines = [
+        `Search the web RIGHT NOW for REAL, lesser-known, newer, or underrated guest post / link insertion / publisher / webmaster / author / contributor marketplaces where website owners can list or submit websites to sell guest posts, sponsored articles, or backlinks.`,
+        `Target Country/Region: ${country}.`,
+        `Role Focus: ${roleFocus === 'any' ? 'Publisher, Webmaster, Author, or Contributor' : roleFocus}.`,
+        `Verification Preference: ${
+          verificationFocus === 'no_admin'
+            ? 'Prioritize platforms with NO manual admin domain-ownership gate or self-serve author/contributor/webmaster signup where you can add sites fast'
+            : verificationFocus === 'light'
+              ? 'Prioritize fast/light verification (email, author/contributor profile, simple meta/file check)'
+              : 'Any verification level'
+        }.`,
+        `Upload Mode Preference: ${
+          uploadFocus === 'bulk'
+            ? 'Prioritize platforms that support Bulk CSV/Excel site upload'
+            : uploadFocus === 'single'
+              ? 'Single website submission portals'
+              : 'Both Bulk CSV/Excel and single-site submission'
+        }.`,
+        customKeyword ? `Extra Footprint / Topic Hint: ${customKeyword}.` : '',
+        excludeDomains.length > 0
+          ? `DO NOT include these already-known domains: ${excludeDomains.slice(0, 45).join(', ')}.`
+          : '',
+        `Also check whether each platform appears indexed and readable on the public web/AI search.`,
+        `Return ONLY a valid JSON object (no markdown commentary outside JSON) with this exact shape:`,
+        `{`,
+        `  "platforms": [`,
+        `    {`,
+        `      "name": "Platform Name",`,
+        `      "domain": "example.com",`,
+        `      "url": "https://example.com/...",`,
+        `      "country": "Global / Germany / UK / etc.",`,
+        `      "roles": ["Publisher", "Author"],`,
+        `      "verification": "No Admin Gate | Light / Self-Serve | Email/Meta/DNS | Manual Review",`,
+        `      "uploadType": "Bulk CSV/XLSX | Single Form | Both | Unknown",`,
+        `      "aiVisibility": "High | Medium | Low",`,
+        `      "howToAdd": "Short 1-line note on where to add a site/portal (e.g. /add-website, contributor signup)",`,
+        `      "footprintMatched": "add your website / become a publisher / contributor / etc.",`,
+        `      "caution": "Short honest note if low-quality/risky or empty string"`,
+        `    }`,
+        `  ],`,
+        `  "searchNotes": "Brief 1-sentence note on what search queries surfaced the best matches"`,
+        `}`,
+        `Return 6 to 10 REAL verified platforms found via search. Never invent fake domains.`,
+      ].filter(Boolean);
+
+      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
+        { endpoint: 'discover-platforms', syncToken, inlineKeys },
+        (ai) =>
+          ai.interactions.create({
+            model: 'gemini-helium',
+            system_instruction:
+              'You are a careful SEO marketplace researcher. Always use Google Search to verify real, active guest-post / link-building / publisher / contributor portals. Never invent URLs or claim zero verification if a platform requires verification — state what search results actually show honestly. Output strictly valid JSON.',
+            input: promptLines.join('\n'),
+            tools: [{ type: 'google_search' }],
+            store: false,
+          })
+      );
+
+      const rawText = String(interaction.output_text || '').trim();
+      const sourcesMap = new Map<string, { url: string; title: string }>();
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url) {
+                  sourcesMap.set(ann.url, {
+                    url: ann.url,
+                    title: String(ann.title || ann.url).slice(0, 120),
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      let parsed: { platforms?: unknown[]; searchNotes?: string } = {};
+      try {
+        const cleaned = rawText
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        const jsonSlice =
+          firstBrace !== -1 && lastBrace > firstBrace
+            ? cleaned.slice(firstBrace, lastBrace + 1)
+            : cleaned;
+        parsed = JSON.parse(jsonSlice);
+      } catch {
+        parsed = { platforms: [], searchNotes: rawText.slice(0, 260) };
+      }
+
+      const excludeSet = new Set(excludeDomains);
+      const seenOut = new Set<string>();
+      const platforms = (Array.isArray(parsed.platforms) ? parsed.platforms : [])
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => {
+          const dom = normalizeDomain(String(item.domain || item.url || ''));
+          const rawUrl = String(item.url || '').trim();
+          const safeUrl = /^https?:\/\//i.test(rawUrl)
+            ? rawUrl
+            : dom
+              ? `https://${dom}`
+              : '';
+          return {
+            name: String(item.name || dom || 'Platform').slice(0, 100),
+            domain: dom,
+            url: safeUrl.slice(0, 400),
+            country: String(item.country || country).slice(0, 60),
+            roles: Array.isArray(item.roles)
+              ? item.roles.map((r) => String(r || '').slice(0, 30)).filter(Boolean).slice(0, 4)
+              : ['Publisher'],
+            verification: String(item.verification || 'Unknown').slice(0, 80),
+            uploadType: String(item.uploadType || 'Unknown').slice(0, 50),
+            aiVisibility: String(item.aiVisibility || 'Medium').slice(0, 30),
+            howToAdd: String(item.howToAdd || '').slice(0, 240),
+            footprintMatched: String(item.footprintMatched || '').slice(0, 100),
+            caution: String(item.caution || '').slice(0, 200),
+          };
+        })
+        .filter((p) => {
+          if (!p.domain || excludeSet.has(p.domain) || seenOut.has(p.domain)) return false;
+          seenOut.add(p.domain);
+          return true;
+        });
+
+      res.json({
+        ok: true,
+        platforms,
+        sources: Array.from(sourcesMap.values()).slice(0, 20),
+        searchNotes: String(parsed.searchNotes || '').slice(0, 400),
+        keyUsedLabel,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Platform discovery failed';
+      res.status(500).json({ ok: false, error: msg });
     }
   });
 

@@ -21,6 +21,7 @@ import {
   parseSmartCsvInventory,
   type CsvColumnMapping,
 } from '../data/platformPresets';
+import { exportGuestPostNowFromSites } from '../utils/guestPostNowExport';
 import type { PublisherSite } from '../types';
 
 interface InventoryViewProps {
@@ -716,6 +717,26 @@ export function InventoryView({
           >
             <Download className="w-3.5 h-3.5" />
             Export CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const target =
+                selectedSiteIds.size > 0
+                  ? sites.filter((s) => selectedSiteIds.has(s.id))
+                  : filtered;
+              const { exportedCount, fileCount } = exportGuestPostNowFromSites(target);
+              setDupNotice(
+                exportedCount > 0
+                  ? `Exported ${exportedCount} site(s) in exact GuestPostNow template (${fileCount} CSV file${fileCount > 1 ? 's' : ''}).`
+                  : 'No eligible sites with a valid domain and Guest Post price to export.'
+              );
+            }}
+            disabled={filtered.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 disabled:opacity-40 whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            GuestPostNow CSV{selectedSiteIds.size > 0 ? ` (${selectedSiteIds.size})` : ''}
           </button>
           {sites.length > 0 && onRemoveDuplicateSites && (
             <button

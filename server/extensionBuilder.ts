@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.5',
+    version: '3.2.6',
     description:
       'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.5</span></div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.6</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -1482,7 +1482,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         prev.labelOrSelector === nextStep.labelOrSelector
       ) {
         steps[steps.length - 1] = { ...prev, valueHint: nextStep.valueHint };
-      } else if (steps.length < 20) {
+      } else if (steps.length < 50) {
         steps.push(nextStep);
       }
 
@@ -1514,7 +1514,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chrome.tabs.sendMessage(tabId, { type: 'SET_RECORDER_STATE', active: false, stepCount: 0 }).catch(() => {});
       }
 
-      const finalSteps = Array.isArray(rec.steps) ? rec.steps.slice(0, 20) : [];
+      const finalSteps = Array.isArray(rec.steps) ? rec.steps.slice(0, 50) : [];
       const finalSelectors = rec.selectors || {};
 
       // Persist locally in queue slice and configured platforms so Start Auto works immediately
@@ -5094,7 +5094,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.5)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.6)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

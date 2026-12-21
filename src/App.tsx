@@ -13,6 +13,7 @@ import {
 import {
   Activity,
   BarChart3,
+  Compass,
   Download,
   Globe,
   Layers,
@@ -38,6 +39,7 @@ import { DomainHealthView } from './components/DomainHealthView';
 import { ExtensionHubView } from './components/ExtensionHubView';
 import { InventoryView } from './components/InventoryView';
 import { OrdersView } from './components/OrdersView';
+import { PlatformFinderView } from './components/PlatformFinderView';
 import { PlatformsView } from './components/PlatformsView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { normalizeDomain } from './data/platformPresets';
@@ -111,6 +113,7 @@ type NavSection =
   | 'check'
   | 'orders'
   | 'platforms'
+  | 'discover'
   | 'campaigns'
   | 'health'
   | 'portal'
@@ -293,7 +296,7 @@ export default function App() {
 
       const savedNames: string[] = [];
       for (const flow of flows) {
-        const flowSteps = Array.isArray(flow.automationSteps) ? flow.automationSteps.slice(0, 20) : [];
+        const flowSteps = Array.isArray(flow.automationSteps) ? flow.automationSteps.slice(0, 50) : [];
         if (flowSteps.length === 0) continue;
 
         const flowHost = normHost(flow.host) || hostFromUrl(flow.addSiteUrl);
@@ -1066,6 +1069,7 @@ export default function App() {
       icon: ShoppingBag,
     },
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
+    { id: 'discover', label: 'Platform Finder', icon: Compass },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
     { id: 'health', label: 'Domain Health', icon: ShieldCheck },
     { id: 'portal', label: 'Client Portal', icon: Share2 },
@@ -1084,6 +1088,7 @@ export default function App() {
     check: 'Check From Platform',
     orders: 'Multi-Platform Orders & Checkout',
     platforms: 'Platforms & Duplicate Rules',
+    discover: 'Platform Finder & Daily Discovery',
     campaigns: 'Campaign Runner',
     health: 'Domain Health & Quality Check',
     portal: 'Client Portal & Pitch Lists',
@@ -1399,6 +1404,15 @@ export default function App() {
               onDeleteKnownSite={handleDeleteKnownSite}
               onDeduplicateKnownSites={handleDeduplicateKnownSites}
               onSaveSecrets={handleSaveSecrets}
+            />
+          )}
+
+          {section === 'discover' && (
+            <PlatformFinderView
+              syncToken={syncToken}
+              platforms={platforms}
+              secrets={secrets}
+              onSavePlatform={handleSavePlatform}
             />
           )}
 

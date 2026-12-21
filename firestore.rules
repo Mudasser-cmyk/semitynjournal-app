@@ -162,7 +162,7 @@ service cloud.firestore {
         && (data.delaySeconds is int || data.delaySeconds is float) && data.delaySeconds >= 1 && data.delaySeconds <= 120
         && isValidSelectors(data.selectors)
         && (!('setupNotes' in data) || (data.setupNotes is string && data.setupNotes.size() <= 1000))
-        && (!('automationSteps' in data) || (data.automationSteps is list && data.automationSteps.size() <= 20 && (data.automationSteps.size() == 0 || data.automationSteps[0] is map)))
+        && (!('automationSteps' in data) || (data.automationSteps is list && data.automationSteps.size() <= 50 && (data.automationSteps.size() == 0 || data.automationSteps[0] is map)))
         && (data.knownExistingDomainsCount is int || data.knownExistingDomainsCount is float) && data.knownExistingDomainsCount >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

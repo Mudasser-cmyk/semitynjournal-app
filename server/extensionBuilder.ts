@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.1',
+    version: '3.2.2',
     description:
       'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal</div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.2</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -2316,6 +2316,13 @@ loadLocalState();
     ].join(' ').toLowerCase();
   }
 
+  function formatWholePrice(raw) {
+    const cleaned = String(raw ?? '').replace(/[^0-9.-]/g, '');
+    const num = Number(cleaned);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    return Math.round(num).toFixed(2);
+  }
+
   function setNativeValue(el, value) {
     if (!el) return false;
     el.focus();
@@ -2358,6 +2365,65 @@ loadLocalState();
     el.dispatchEvent(new Event('change', { bubbles: true }));
     el.dispatchEvent(new Event('blur', { bubbles: true }));
     return true;
+  }
+
+  async function setNumberInputStrong(el, targetValue, options = {}) {
+    if (!el) return false;
+    const targetStr = String(targetValue ?? '').trim();
+    const targetNum = Number(targetStr);
+    const strictString = Boolean(options.strictString);
+    const matches = () => {
+      const cur = String(el.value ?? '').trim();
+      if (strictString) return cur === targetStr;
+      if (cur === targetStr) return true;
+      const curNum = Number(cur);
+      return Number.isFinite(targetNum) && Number.isFinite(curNum) && Math.abs(curNum - targetNum) < 0.0001 && !/\\.(?!00$)\\d+/.test(cur);
+    };
+
+    try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+    try { el.focus(); } catch {}
+    try { if (typeof el.select === 'function') el.select(); } catch {}
+
+    // Attempt 1: direct native setter + React _valueTracker reset (no intermediate empty value)
+    setNativeValue(el, targetStr);
+    await waitMs(100);
+    if (matches()) return true;
+
+    // Attempt 2: select-all + execCommand insertText (mimics Ctrl+A then typing digits)
+    try {
+      el.focus();
+      if (typeof el.select === 'function') el.select();
+      if (document.execCommand) {
+        document.execCommand('selectAll', false, null);
+        document.execCommand('insertText', false, targetStr);
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+    } catch {}
+    await waitMs(100);
+    if (matches()) return true;
+
+    // Attempt 3: stepUp / stepDown for stubborn <input type="number"> spinners (e.g. 3 -> 1)
+    if (String(el.type || '').toLowerCase() === 'number' && Number.isFinite(targetNum)) {
+      try {
+        el.focus();
+        let guard = 0;
+        while (guard < 25) {
+          const curNum = Number(String(el.value ?? '').trim());
+          if (!Number.isFinite(curNum) || curNum === targetNum) break;
+          if (curNum > targetNum && typeof el.stepDown === 'function') el.stepDown();
+          else if (curNum < targetNum && typeof el.stepUp === 'function') el.stepUp();
+          else break;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          guard += 1;
+        }
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+      } catch {}
+      await waitMs(80);
+    }
+
+    return matches();
   }
 
   function waitMs(ms) {
@@ -3071,14 +3137,14 @@ loadLocalState();
           const el = await waitForField(target || sel.gpPriceInput, ['guest post', 'article price', 'post price', 'price', 'precio'], 'input', attempt === 1 ? 5000 : 6000, { excludeSearch: true });
           if (el) {
             try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
-            if (Number(site.guestPostPrice) > 0) setNativeValue(el, site.guestPostPrice);
+            if (Number(site.guestPostPrice) > 0) setNativeValue(el, formatWholePrice(site.guestPostPrice));
             stepSucceeded = true;
           }
         } else if (action === 'fill_li_price') {
           const el = await waitForField(target || sel.liPriceInput, ['link insertion', 'niche edit', 'insertion', 'link price'], 'input', attempt === 1 ? 5000 : 6000, { excludeSearch: true });
           if (el) {
             try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
-            if (Number(site.linkInsertionPrice) > 0) setNativeValue(el, site.linkInsertionPrice);
+            if (Number(site.linkInsertionPrice) > 0) setNativeValue(el, formatWholePrice(site.linkInsertionPrice));
             stepSucceeded = true;
           }
         } else if (action === 'select_site_type') {
@@ -3744,10 +3810,10 @@ loadLocalState();
         }
 
         if (gpField && !String(gpField.value || '').trim() && Number(site.guestPostPrice) > 0) {
-          setNativeValue(gpField, site.guestPostPrice);
+          setNativeValue(gpField, formatWholePrice(site.guestPostPrice));
         }
         if (liField && !String(liField.value || '').trim() && Number(site.linkInsertionPrice) > 0) {
-          setNativeValue(liField, site.linkInsertionPrice);
+          setNativeValue(liField, formatWholePrice(site.linkInsertionPrice));
         }
         if (nicheField && site.niche && !String(nicheField.value || '').trim()) {
           await selectCustomOrSearchableDropdown(nicheField, 'category', [site.niche, 'general'], site, platformId, true);
@@ -4358,42 +4424,48 @@ loadLocalState();
       await waitMs(150);
     }
 
-    // 3. Base Price — ALWAYS whole number with .00 (e.g. 51.26 -> "51.00")
+    // 3. Base Price — ALWAYS whole number with .00 (e.g. 275.83 -> "276.00", 51.26 -> "51.00")
     const priceInput = findLinkioFieldByLabel(/base price/i, 'input');
     if (priceInput && Number(price) > 0) {
-      const wholePriceStr = Math.round(Number(price)).toFixed(2);
-      setNativeValue(priceInput, wholePriceStr);
-      await waitMs(150);
+      const wholePriceStr = formatWholePrice(price);
+      await setNumberInputStrong(priceInput, wholePriceStr, { strictString: true });
+      await waitMs(120);
     }
 
     // 4. Turnaround Days (7)
     const tatInput = findLinkioFieldByLabel(/turnaround/i, 'input', priceInput ? new Set([priceInput]) : null);
     if (tatInput) {
-      setNativeValue(tatInput, String(turnaroundDays || 7));
-      await waitMs(150);
+      await setNumberInputStrong(tatInput, String(turnaroundDays || 7));
+      await waitMs(120);
     }
 
     // 5. Active checkbox (keep checked)
     const activeBox = findLinkioCheckboxByText(/active\\s*\\(visible/i);
     if (activeBox) setCheckboxState(activeBox, true);
 
-    // 6. Min / Max Word Count (Guest Post only — strict separate elements!)
+    // 6. Min / Max Word Count (Guest Post only — strict separate elements, never swapped!)
     const usedWordEls = new Set();
-    if (minWords) {
-      let minInp = findLinkioFieldByLabel(/minimum\\s*word\\s*count/i, 'input');
+    let minInp = null;
+    let maxInp = null;
+    if (minWords || maxWords) {
+      minInp = findLinkioFieldByLabel(/minimum\\s*word\\s*count/i, 'input', priceInput ? new Set([priceInput, tatInput].filter(Boolean)) : null);
+      if (minInp && (String(minInp.getAttribute('placeholder') || '').trim() === '2000')) minInp = null;
       if (!minInp) minInp = Array.from(document.querySelectorAll('input[placeholder="500"]')).find(isVisible) || null;
-      if (minInp) {
-        setNativeValue(minInp, String(minWords));
-        usedWordEls.add(minInp);
-        await waitMs(120);
+      if (minInp) usedWordEls.add(minInp);
+
+      const excludeForMax = new Set([priceInput, tatInput, minInp].filter(Boolean));
+      maxInp = findLinkioFieldByLabel(/maximum\\s*word\\s*count/i, 'input', excludeForMax);
+      if (maxInp && (String(maxInp.getAttribute('placeholder') || '').trim() === '500')) maxInp = null;
+      if (!maxInp) maxInp = Array.from(document.querySelectorAll('input[placeholder="2000"]')).find(el => isVisible(el) && !excludeForMax.has(el)) || null;
+      if (maxInp) usedWordEls.add(maxInp);
+
+      if (minInp && minWords) {
+        await setNumberInputStrong(minInp, String(minWords));
+        await waitMs(100);
       }
-    }
-    if (maxWords) {
-      let maxInp = findLinkioFieldByLabel(/maximum\\s*word\\s*count/i, 'input', usedWordEls);
-      if (!maxInp) maxInp = Array.from(document.querySelectorAll('input[placeholder="2000"]')).find(el => isVisible(el) && !usedWordEls.has(el)) || null;
-      if (maxInp) {
-        setNativeValue(maxInp, String(maxWords));
-        await waitMs(120);
+      if (maxInp && maxWords && maxInp !== minInp) {
+        await setNumberInputStrong(maxInp, String(maxWords));
+        await waitMs(100);
       }
     }
 
@@ -4409,25 +4481,27 @@ loadLocalState();
       await waitMs(150);
     }
 
-    // 8 & 9. Content Requirements & Link Requirements textareas (guaranteed distinct textareas!)
+    // 8 & 9. Content Requirements & Link Requirements textareas (guaranteed distinct & never swapped!)
     const visibleAreas = Array.from(document.querySelectorAll('textarea'))
       .filter(el => isVisible(el) && isSafeFormElement(el) && !el.closest('#__sj_recorder_bar'));
     const usedAreas = new Set();
 
     let contentArea = findLinkioFieldByLabel(/content\\s*requirements/i, 'textarea');
+    if (contentArea && /link placement|anchor text/i.test(contentArea.getAttribute('placeholder') || '')) contentArea = null;
     if (!contentArea) contentArea = visibleAreas.find(t => /content guideline|quality standard|tone requirement/i.test(t.getAttribute('placeholder') || '')) || visibleAreas[0] || null;
     if (contentArea && contentReq) {
       setNativeValue(contentArea, contentReq);
       usedAreas.add(contentArea);
-      await waitMs(150);
+      await waitMs(120);
     }
 
     let linkArea = findLinkioFieldByLabel(/link\\s*requirements/i, 'textarea', usedAreas);
+    if (linkArea && /content guideline|quality standard|tone requirement/i.test(linkArea.getAttribute('placeholder') || '')) linkArea = null;
     if (!linkArea) linkArea = visibleAreas.find(t => !usedAreas.has(t) && /link placement|anchor text/i.test(t.getAttribute('placeholder') || '')) || visibleAreas.find(t => !usedAreas.has(t)) || null;
-    if (linkArea && linkReq) {
+    if (linkArea && linkReq && linkArea !== contentArea) {
       setNativeValue(linkArea, linkReq);
       usedAreas.add(linkArea);
-      await waitMs(150);
+      await waitMs(120);
     }
 
     // 10. Sample Post URL
@@ -4435,7 +4509,7 @@ loadLocalState();
     if (!sampleInp) sampleInp = Array.from(document.querySelectorAll('input[placeholder*="sample-article" i], input[placeholder*="sample" i]')).find(isVisible) || null;
     if (sampleInp && sampleUrl) {
       setNativeValue(sampleInp, sampleUrl);
-      await waitMs(150);
+      await waitMs(120);
     }
 
     // 11. Only NoFollow Links checkbox (unchecked for DoFollow!)
@@ -4445,23 +4519,21 @@ loadLocalState();
       setCheckboxState(nofollowBox, wantNoFollow);
     }
 
-    // 12. Max Links Per Post -> clear existing (default 3) & set 1
-    const excludeForMaxLinks = new Set([priceInput, tatInput, sampleInp].filter(Boolean));
+    // 12. Max Links Per Post -> select-all / replace default "3" with "1" (never touch Minimum Images!)
+    const imgCountExclude = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select');
+    const excludeForMaxLinks = new Set([priceInput, tatInput, sampleInp, imgCountExclude].filter(Boolean));
     usedWordEls.forEach(e => excludeForMaxLinks.add(e));
-    let maxLinksInp = findLinkioFieldByLabel(/max\\s*links\\s*per\\s*post|maximum\\s*links/i, 'input, select', excludeForMaxLinks);
+    let maxLinksInp = findLinkioFieldByLabel(/max(?:imum)?\\s*links?\\s*(?:per\\s*post)?/i, 'input, select', excludeForMaxLinks);
     if (!maxLinksInp) {
-      // Fallback: numeric/text input inside Requirements & Guidelines whose value is default "3" or sits right after Sample Post URL
       const allNums = Array.from(document.querySelectorAll('input[type="number"], input[type="text"], input:not([type])'))
-        .filter(el => isVisible(el) && isSafeFormElement(el) && !excludeForMaxLinks.has(el) && el.value !== String(minWords || '') && el.value !== String(maxWords || ''));
+        .filter(el => isVisible(el) && isSafeFormElement(el) && !excludeForMaxLinks.has(el) && !/image/i.test(findLabelText(el)));
       maxLinksInp = allNums.find(el => String(el.value || '').trim() === '3') || allNums.find(el => el.getAttribute('max') || /link/i.test((el.name || '') + (el.id || ''))) || null;
     }
     if (maxLinksInp) {
       if (maxLinksInp.tagName.toLowerCase() === 'select') {
         setNativeValue(maxLinksInp, '1');
       } else {
-        setNativeValue(maxLinksInp, '');
-        await waitMs(80);
-        setNativeValue(maxLinksInp, '1');
+        await setNumberInputStrong(maxLinksInp, '1');
       }
       await waitMs(120);
     }
@@ -4472,8 +4544,13 @@ loadLocalState();
       setCheckboxState(imgBox, Boolean(requireImages));
       if (requireImages) {
         await waitMs(350);
-        const imgCountEl = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select', excludeForMaxLinks);
-        if (imgCountEl) setNativeValue(imgCountEl, '1');
+        const imgExclude = new Set([priceInput, tatInput, sampleInp, maxLinksInp].filter(Boolean));
+        usedWordEls.forEach(e => imgExclude.add(e));
+        const imgCountEl = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select', imgExclude);
+        if (imgCountEl) {
+          if (imgCountEl.tagName.toLowerCase() === 'select') setNativeValue(imgCountEl, '1');
+          else await setNumberInputStrong(imgCountEl, '1');
+        }
       }
     }
 
@@ -4495,7 +4572,9 @@ loadLocalState();
       }
     }
 
-    const niche = String(site.niche || 'General').split(/[,/|]+/)[0].trim() || 'General';
+    const rawTopics = String(site.niche || 'General').split(/[,/|]+/).map(t => t.trim()).filter(Boolean);
+    const niche = rawTopics[0] || 'General';
+    const topicsText = rawTopics.length > 0 ? rawTopics.slice(0, 3).join(', ') : 'General';
     const wantTypes = inferLinkioSiteTypes(site);
     const language = inferLinkioLanguage(site);
     const allowLinkInsertion = Number(site.linkInsertionPrice) > 0;
@@ -4597,7 +4676,7 @@ loadLocalState();
         minWords: 700,
         maxWords: 2000,
         language,
-        contentReq: 'Website is relevant to ' + niche + ' topics.',
+        contentReq: 'This website is relevant to ' + topicsText + ' topics.',
         linkReq: 'Maximum 20% allow for plagiarism and AI, Grammar score should be minimum 85%.',
         sampleUrl,
         linkType: site.linkType || 'Dofollow',
@@ -4633,7 +4712,7 @@ loadLocalState();
             minWords: 0,
             maxWords: 0,
             language: '',
-            contentReq: 'Website is relevant to ' + niche + ' topics.',
+            contentReq: 'This website is relevant to ' + topicsText + ' topics.',
             linkReq: 'Targeted URL should be relevant to the website category.',
             sampleUrl,
             linkType: site.linkType || 'Dofollow',
@@ -4707,7 +4786,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.1)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.2)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

@@ -93,6 +93,12 @@ export function InventoryView({
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
   const [form, setForm] = useState(EMPTY_SITE);
   const [saving, setSaving] = useState(false);
+  const [selectedSiteIds, setSelectedSiteIds] = useState<Set<string>>(new Set());
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<{
+    ids: string[];
+    label: string;
+  } | null>(null);
 
   const [aiImportOpen, setAiImportOpen] = useState(false);
   const [sheetUrl, setSheetUrl] = useState('');
@@ -711,6 +717,22 @@ export function InventoryView({
             <Download className="w-3.5 h-3.5" />
             Export CSV
           </button>
+          {sites.length > 0 && onRemoveDuplicateSites && (
+            <button
+              type="button"
+              onClick={() =>
+                setConfirmDelete({
+                  ids: sites.map((s) => s.id),
+                  label: `ALL ${sites.length} website(s)`,
+                })
+              }
+              disabled={bulkDeleting}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-40 whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Delete All ({sites.length})
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -1051,9 +1073,74 @@ export function InventoryView({
           </div>
         ) : (
           <div className="overflow-x-auto">
+            {selectedSiteIds.size > 0 && onRemoveDuplicateSites && (
+              <div className="px-4 py-2.5 bg-red-50 border-b border-red-200 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900">
+                <span>
+                  <strong>{selectedSiteIds.size}</strong> website(s) selected
+                  {selectedSiteIds.size < filtered.length && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSiteIds(new Set(filtered.map((s) => s.id)))}
+                      className="ml-2 underline text-red-700 hover:text-red-950 font-medium"
+                    >
+                      Select all {filtered.length} visible
+                    </button>
+                  )}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSiteIds(new Set())}
+                    className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+                  >
+                    Clear Selection
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkDeleting}
+                    onClick={() => {
+                      const ids = Array.from(selectedSiteIds).filter((id) =>
+                        sites.some((s) => s.id === id)
+                      );
+                      if (ids.length === 0) return;
+                      setConfirmDelete({
+                        ids,
+                        label: `${ids.length} selected website(s)`,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Selected ({selectedSiteIds.size})
+                  </button>
+                </div>
+              </div>
+            )}
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
+                  <th className="py-2.5 pl-4 pr-2 w-9">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible websites"
+                      checked={
+                        filtered.length > 0 &&
+                        filtered.every((s) => selectedSiteIds.has(s.id))
+                      }
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          setSelectedSiteIds(new Set(filtered.map((s) => s.id)));
+                        } else {
+                          setSelectedSiteIds((prev) => {
+                            const next = new Set(prev);
+                            filtered.forEach((s) => next.delete(s.id));
+                            return next;
+                          });
+                        }
+                      }}
+                      className="rounded border-slate-300 text-slate-900 focus:ring-slate-500 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-2.5 px-4">Domain</th>
                   <th className="py-2.5 px-4">Niche &amp; Locale</th>
                   <th className="py-2.5 px-4 text-right">GP Price</th>
@@ -1065,8 +1152,29 @@ export function InventoryView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
-                {filtered.map((site) => (
-                  <tr key={site.id} className="hover:bg-slate-50/80 transition-colors">
+                {filtered.map((site) => {
+                  const isChecked = selectedSiteIds.has(site.id);
+                  return (
+                  <tr
+                    key={site.id}
+                    className={`${isChecked ? 'bg-red-50/50' : 'hover:bg-slate-50/80'} transition-colors`}
+                  >
+                    <td className="py-2.5 pl-4 pr-2 w-9">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${site.domain}`}
+                        checked={isChecked}
+                        onChange={(e) => {
+                          setSelectedSiteIds((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(site.id);
+                            else next.delete(site.id);
+                            return next;
+                          });
+                        }}
+                        className="rounded border-slate-300 text-slate-900 focus:ring-slate-500 cursor-pointer"
+                      />
+                    </td>
                     <td className="py-2.5 px-4">
                       <div className="font-mono text-xs font-semibold text-slate-900">
                         {site.domain}
@@ -1108,6 +1216,11 @@ export function InventoryView({
                         type="button"
                         onClick={async () => {
                           await onDeleteSite(site.id);
+                          setSelectedSiteIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(site.id);
+                            return next;
+                          });
                           setLastDeletedDomain(site.domain);
                         }}
                         aria-label={`Delete ${site.domain}`}
@@ -1117,12 +1230,68 @@ export function InventoryView({
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
+
+      {/* Safe In-App Confirmation Modal for Bulk / Delete All */}
+      {confirmDelete && onRemoveDuplicateSites && (
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Delete {confirmDelete.label}?
+                </h2>
+                <p className="mt-1 text-xs text-slate-600">
+                  This permanently removes {confirmDelete.ids.length} website(s) from your Master Inventory. This cannot be undone.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => setConfirmDelete(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => setConfirmDelete(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={async () => {
+                  setBulkDeleting(true);
+                  try {
+                    const removed = await onRemoveDuplicateSites(confirmDelete.ids);
+                    setSelectedSiteIds(new Set());
+                    setConfirmDelete(null);
+                    setDupNotice(`Deleted ${removed} website(s) from Master Inventory.`);
+                  } finally {
+                    setBulkDeleting(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {bulkDeleting ? 'Deleting...' : `Confirm Delete (${confirmDelete.ids.length})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add / Edit Site Modal */}
       {editorOpen && (

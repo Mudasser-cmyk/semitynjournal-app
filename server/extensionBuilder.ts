@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.0',
+    version: '3.2.1',
     description:
       'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -4180,28 +4180,62 @@ loadLocalState();
     });
   }
 
-  function findLinkioFieldByLabel(labelRegex, selector = 'input, select, textarea') {
-    const nodes = Array.from(document.querySelectorAll(selector))
-      .filter(el => isVisible(el) && isSafeFormElement(el) && !el.closest('#__sj_recorder_bar'));
+  function findLinkioFieldByLabel(labelRegex, selector = 'input, select, textarea', excludeSet = null) {
+    const isMatchEl = (el) => {
+      if (!isVisible(el) || !isSafeFormElement(el) || el.closest('#__sj_recorder_bar')) return false;
+      if (excludeSet && excludeSet.has(el)) return false;
+      return true;
+    };
+    const nodes = Array.from(document.querySelectorAll(selector)).filter(isMatchEl);
+
+    // Pass 1: exact <label for="..."> association
     for (const el of nodes) {
       const selfId = el.id || '';
       if (selfId) {
         const lab = document.querySelector('label[for="' + CSS.escape(selfId) + '"]');
         if (lab && labelRegex.test((lab.textContent || '').replace(/\\s+/g, ' ').trim())) return el;
       }
-      const lbl = findLabelText(el);
-      if (lbl && labelRegex.test(lbl)) return el;
-      // Check immediately preceding sibling label/heading inside parent container
-      let parent = el.parentElement;
-      for (let d = 0; d < 3 && parent && parent !== document.body; d++) {
-        const directLabels = Array.from(parent.querySelectorAll(':scope > label, :scope > div > label, :scope > span'));
-        for (const dl of directLabels) {
-          const dt = (dl.textContent || '').replace(/\\s+/g, ' ').trim();
-          if (dt && dt.length <= 80 && labelRegex.test(dt)) return el;
+      const aria = el.getAttribute('aria-label') || '';
+      if (aria && labelRegex.test(aria)) return el;
+    }
+
+    // Pass 2: closest ancestor that wraps ONLY THIS single text/number/select/textarea field
+    // (Prevents 2-column grid collisions like Minimum vs Maximum Word Count or Content vs Link Requirements!)
+    for (const el of nodes) {
+      let cur = el.parentElement;
+      for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+        const siblingFields = Array.from(cur.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select, textarea'))
+          .filter(f => isVisible(f) && !f.closest('#__sj_recorder_bar'));
+        if (siblingFields.length > 1) break; // Stop immediately before crossing into a shared grid/section container!
+        const lblNodes = Array.from(cur.querySelectorAll('label, span, p, div')).filter(n => {
+          if (n.contains(el)) return false;
+          const t = (n.textContent || '').replace(/\\s+/g, ' ').trim();
+          return t.length > 0 && t.length <= 70;
+        });
+        for (const ln of lblNodes) {
+          const lt = (ln.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (labelRegex.test(lt)) return el;
         }
-        parent = parent.parentElement;
+        cur = cur.parentElement;
       }
     }
+
+    // Pass 3: wrapping <label> directly containing the element
+    for (const el of nodes) {
+      const wrap = el.closest('label');
+      if (wrap && labelRegex.test((wrap.textContent || '').replace(/\\s+/g, ' ').trim())) return el;
+    }
+
+    // Pass 4: placeholder / name / id fallback
+    for (const el of nodes) {
+      const meta = [
+        el.getAttribute('placeholder') || '',
+        el.getAttribute('name') || '',
+        el.id || ''
+      ].join(' ');
+      if (meta && labelRegex.test(meta)) return el;
+    }
+
     return null;
   }
 
@@ -4324,15 +4358,16 @@ loadLocalState();
       await waitMs(150);
     }
 
-    // 3. Base Price
+    // 3. Base Price — ALWAYS whole number with .00 (e.g. 51.26 -> "51.00")
     const priceInput = findLinkioFieldByLabel(/base price/i, 'input');
     if (priceInput && Number(price) > 0) {
-      setNativeValue(priceInput, String(price));
+      const wholePriceStr = Math.round(Number(price)).toFixed(2);
+      setNativeValue(priceInput, wholePriceStr);
       await waitMs(150);
     }
 
     // 4. Turnaround Days (7)
-    const tatInput = findLinkioFieldByLabel(/turnaround/i, 'input');
+    const tatInput = findLinkioFieldByLabel(/turnaround/i, 'input', priceInput ? new Set([priceInput]) : null);
     if (tatInput) {
       setNativeValue(tatInput, String(turnaroundDays || 7));
       await waitMs(150);
@@ -4342,14 +4377,24 @@ loadLocalState();
     const activeBox = findLinkioCheckboxByText(/active\\s*\\(visible/i);
     if (activeBox) setCheckboxState(activeBox, true);
 
-    // 6. Min / Max Word Count (Guest Post only)
+    // 6. Min / Max Word Count (Guest Post only — strict separate elements!)
+    const usedWordEls = new Set();
     if (minWords) {
-      const minInp = findLinkioFieldByLabel(/minimum word count/i, 'input');
-      if (minInp) setNativeValue(minInp, String(minWords));
+      let minInp = findLinkioFieldByLabel(/minimum\\s*word\\s*count/i, 'input');
+      if (!minInp) minInp = Array.from(document.querySelectorAll('input[placeholder="500"]')).find(isVisible) || null;
+      if (minInp) {
+        setNativeValue(minInp, String(minWords));
+        usedWordEls.add(minInp);
+        await waitMs(120);
+      }
     }
     if (maxWords) {
-      const maxInp = findLinkioFieldByLabel(/maximum word count/i, 'input');
-      if (maxInp) setNativeValue(maxInp, String(maxWords));
+      let maxInp = findLinkioFieldByLabel(/maximum\\s*word\\s*count/i, 'input', usedWordEls);
+      if (!maxInp) maxInp = Array.from(document.querySelectorAll('input[placeholder="2000"]')).find(el => isVisible(el) && !usedWordEls.has(el)) || null;
+      if (maxInp) {
+        setNativeValue(maxInp, String(maxWords));
+        await waitMs(120);
+      }
     }
 
     // 7. Accepted Languages checkboxes (Guest Post only)
@@ -4364,22 +4409,30 @@ loadLocalState();
       await waitMs(150);
     }
 
-    // 8. Content Requirements textarea
-    const contentArea = findLinkioFieldByLabel(/content requirements/i, 'textarea');
+    // 8 & 9. Content Requirements & Link Requirements textareas (guaranteed distinct textareas!)
+    const visibleAreas = Array.from(document.querySelectorAll('textarea'))
+      .filter(el => isVisible(el) && isSafeFormElement(el) && !el.closest('#__sj_recorder_bar'));
+    const usedAreas = new Set();
+
+    let contentArea = findLinkioFieldByLabel(/content\\s*requirements/i, 'textarea');
+    if (!contentArea) contentArea = visibleAreas.find(t => /content guideline|quality standard|tone requirement/i.test(t.getAttribute('placeholder') || '')) || visibleAreas[0] || null;
     if (contentArea && contentReq) {
       setNativeValue(contentArea, contentReq);
+      usedAreas.add(contentArea);
       await waitMs(150);
     }
 
-    // 9. Link Requirements textarea
-    const linkArea = findLinkioFieldByLabel(/link requirements/i, 'textarea');
+    let linkArea = findLinkioFieldByLabel(/link\\s*requirements/i, 'textarea', usedAreas);
+    if (!linkArea) linkArea = visibleAreas.find(t => !usedAreas.has(t) && /link placement|anchor text/i.test(t.getAttribute('placeholder') || '')) || visibleAreas.find(t => !usedAreas.has(t)) || null;
     if (linkArea && linkReq) {
       setNativeValue(linkArea, linkReq);
+      usedAreas.add(linkArea);
       await waitMs(150);
     }
 
     // 10. Sample Post URL
-    const sampleInp = findLinkioFieldByLabel(/sample post url|sample.*url/i, 'input');
+    let sampleInp = findLinkioFieldByLabel(/sample\\s*post\\s*url|sample.*url/i, 'input');
+    if (!sampleInp) sampleInp = Array.from(document.querySelectorAll('input[placeholder*="sample-article" i], input[placeholder*="sample" i]')).find(isVisible) || null;
     if (sampleInp && sampleUrl) {
       setNativeValue(sampleInp, sampleUrl);
       await waitMs(150);
@@ -4393,7 +4446,15 @@ loadLocalState();
     }
 
     // 12. Max Links Per Post -> clear existing (default 3) & set 1
-    const maxLinksInp = findLinkioFieldByLabel(/max links per post|maximum links/i, 'input, select');
+    const excludeForMaxLinks = new Set([priceInput, tatInput, sampleInp].filter(Boolean));
+    usedWordEls.forEach(e => excludeForMaxLinks.add(e));
+    let maxLinksInp = findLinkioFieldByLabel(/max\\s*links\\s*per\\s*post|maximum\\s*links/i, 'input, select', excludeForMaxLinks);
+    if (!maxLinksInp) {
+      // Fallback: numeric/text input inside Requirements & Guidelines whose value is default "3" or sits right after Sample Post URL
+      const allNums = Array.from(document.querySelectorAll('input[type="number"], input[type="text"], input:not([type])'))
+        .filter(el => isVisible(el) && isSafeFormElement(el) && !excludeForMaxLinks.has(el) && el.value !== String(minWords || '') && el.value !== String(maxWords || ''));
+      maxLinksInp = allNums.find(el => String(el.value || '').trim() === '3') || allNums.find(el => el.getAttribute('max') || /link/i.test((el.name || '') + (el.id || ''))) || null;
+    }
     if (maxLinksInp) {
       if (maxLinksInp.tagName.toLowerCase() === 'select') {
         setNativeValue(maxLinksInp, '1');
@@ -4411,7 +4472,7 @@ loadLocalState();
       setCheckboxState(imgBox, Boolean(requireImages));
       if (requireImages) {
         await waitMs(350);
-        const imgCountEl = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select');
+        const imgCountEl = findLinkioFieldByLabel(/number of images|min(?:imum)? images|image count|how many images/i, 'input, select', excludeForMaxLinks);
         if (imgCountEl) setNativeValue(imgCountEl, '1');
       }
     }
@@ -4646,7 +4707,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.0)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.1)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

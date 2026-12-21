@@ -14,7 +14,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.3',
+    version: '3.2.4',
     description:
       'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.3</span></div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.4</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -1211,67 +1211,83 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const tabId = sender?.tab?.id;
       if (!tabId || !msg.tagId) {
-        sendResponse({ ok: false });
+        sendResponse({ ok: false, error: 'missing_tab_or_tag' });
         return;
       }
       try {
         const results = await chrome.scripting.executeScript({
           target: { tabId },
           world: 'MAIN',
-          args: [String(msg.tagId), String(msg.value ?? ''), Boolean(msg.isNumber)],
-          func: (tagId, nextVal, isNumber) => {
+          args: [String(msg.tagId), String(msg.value ?? ''), Boolean(msg.isNumber), Boolean(msg.forceReactChange)],
+          func: (tagId, nextVal, isNumber, forceReactChange) => {
             const el = document.querySelector('[data-sj-target="' + tagId + '"]');
-            if (!el) return { ok: false, reason: 'not_found' };
+            if (!el) return { ok: false, error: 'not_found' };
             try {
               const tag = el.tagName.toLowerCase();
               const prevVal = String(el.value ?? '');
               el.focus();
+              try { el.dispatchEvent(new FocusEvent('focus', { bubbles: false })); } catch {}
+              try { el.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); } catch {}
+
               if (tag === 'select') {
                 const target = nextVal.toLowerCase().trim();
                 const options = Array.from(el.options || []).filter(o => !o.disabled);
                 const pick = options.find(o => o.text.toLowerCase().trim() === target || o.value.toLowerCase().trim() === target) ||
                   options.find(o => target && (o.text.toLowerCase().includes(target) || target.includes(o.text.toLowerCase())));
-                if (!pick) return { ok: false, reason: 'no_option' };
+                if (!pick) return { ok: false, error: 'no_option' };
                 const selSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
                 if (selSetter) selSetter.call(el, pick.value);
                 else el.value = pick.value;
                 if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
-                  try { el._valueTracker.setValue(prevVal === pick.value ? '' : prevVal); } catch {}
+                  try { el._valueTracker.setValue(prevVal === pick.value ? '__sj__' : prevVal); } catch {}
                 }
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 el.dispatchEvent(new Event('blur', { bubbles: true }));
-                return { ok: true, value: el.value };
+                return { ok: true, value: el.value, type: 'select' };
               }
 
               const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
               const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-              const applyVal = (valStr) => {
+              const lastChar = nextVal.length > 0 ? nextVal[nextVal.length - 1] : '';
+              const numVal = nextVal === '' ? NaN : Number(nextVal.replace(/[^0-9.-]/g, ''));
+
+              const findReactProps = (node) => {
+                const keys = Object.keys(node || {});
+                const pk = keys.find(k => k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$'));
+                if (pk && node[pk]) return node[pk];
+                const fk = keys.find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+                if (fk && node[fk] && node[fk].memoizedProps) return node[fk].memoizedProps;
+                return null;
+              };
+              const rProps = findReactProps(el);
+
+              const setTrackerDiff = (targetStr) => {
+                if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+                  try { el._valueTracker.setValue(prevVal === targetStr ? '__sj__' : prevVal); } catch {}
+                }
+              };
+
+              const fireNativeSequence = (valStr) => {
+                try { el.dispatchEvent(new KeyboardEvent('keydown', { key: lastChar, bubbles: true, cancelable: true })); } catch {}
+                try { el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: valStr, inputType: 'insertReplacementText' })); } catch {}
                 if (setter) setter.call(el, valStr);
                 else el.value = valStr;
-                if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
-                  try { el._valueTracker.setValue(prevVal === valStr ? '' : prevVal); } catch {}
-                }
+                setTrackerDiff(valStr);
                 try {
                   el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: valStr, inputType: 'insertText' }));
                 } catch {
                   el.dispatchEvent(new Event('input', { bubbles: true }));
                 }
                 el.dispatchEvent(new Event('change', { bubbles: true }));
+                try { el.dispatchEvent(new KeyboardEvent('keyup', { key: lastChar, bubbles: true })); } catch {}
               };
 
-              // Apply directly via native setter while in MAIN world (React _valueTracker IS visible here!)
-              applyVal(nextVal);
-
-              // Direct React props invocation fallback (handles React 16/17/18/19 controlled inputs that drop synthetic InputEvents)
-              const propsKey = Object.keys(el).find(k => k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$'));
-              const rProps = propsKey ? el[propsKey] : null;
-              const numVal = nextVal === '' ? NaN : Number(nextVal.replace(/[^0-9.-]/g, ''));
               const makeSynth = (evType) => ({
                 type: evType,
                 bubbles: true,
                 cancelable: true,
-                target: Object.assign(el, {}),
+                target: el,
                 currentTarget: el,
                 nativeEvent: { target: el, currentTarget: el, data: nextVal, inputType: 'insertText' },
                 persist: () => {},
@@ -1291,16 +1307,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 return false;
               };
 
-              if (rProps && typeof rProps.onChange === 'function') {
-                // Force React's controlled value updater if DOM didn't stick OR ensure state sync for validation!
+              // 1) Fire full native focus/keydown/beforeinput/value/input/change/keyup sequence in MAIN world
+              fireNativeSequence(nextVal);
+
+              // 2) Explicitly invoke React onChange if requested or DOM didn't stick (handles React 16/17/18/19 controlled inputs)
+              let invokedReactOnChange = false;
+              if (rProps && typeof rProps.onChange === 'function' && (forceReactChange || !valueMatches() || !el._valueTracker)) {
                 try {
                   if (setter) setter.call(el, nextVal);
                   else el.value = nextVal;
                   rProps.onChange(makeSynth('change'));
+                  invokedReactOnChange = true;
                 } catch {}
               }
 
-              // Extra spinner fallback for stubborn <input type="number"> (e.g. Max Links 3 -> 1)
+              // 3) Extra stepDown/stepUp fallback for stubborn <input type="number"> (e.g. Max Links Per Post 3 -> 1)
               if (isNumber && !valueMatches() && String(el.type || '').toLowerCase() === 'number' && Number.isFinite(numVal)) {
                 let guard = 0;
                 while (guard < 25) {
@@ -1315,25 +1336,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   el.dispatchEvent(new Event('input', { bubbles: true }));
                   el.dispatchEvent(new Event('change', { bubbles: true }));
                   if (rProps && typeof rProps.onChange === 'function') {
-                    try { rProps.onChange(makeSynth('change')); } catch {}
+                    try { rProps.onChange(makeSynth('change')); invokedReactOnChange = true; } catch {}
                   }
                   guard += 1;
                 }
               }
 
-              el.dispatchEvent(new Event('blur', { bubbles: true }));
+              try { el.dispatchEvent(new FocusEvent('blur', { bubbles: false })); } catch { el.dispatchEvent(new Event('blur', { bubbles: true })); }
+              try { el.dispatchEvent(new FocusEvent('focusout', { bubbles: true })); } catch {}
               if (rProps && typeof rProps.onBlur === 'function') {
                 try { rProps.onBlur(makeSynth('blur')); } catch {}
               }
-              return { ok: true, value: el.value, hadReactProps: Boolean(rProps), hadTracker: Boolean(el._valueTracker) };
+
+              return {
+                ok: true,
+                value: String(el.value ?? ''),
+                type: String(el.type || tag),
+                hadReactProps: Boolean(rProps),
+                hasOnChange: Boolean(rProps && typeof rProps.onChange === 'function'),
+                invokedReactOnChange,
+                hadTracker: Boolean(el._valueTracker),
+                prevVal
+              };
             } finally {
               el.removeAttribute('data-sj-target');
             }
           }
         });
-        sendResponse(results?.[0]?.result || { ok: false });
+        sendResponse(results?.[0]?.result || { ok: false, error: 'empty_result' });
       } catch (err) {
-        sendResponse({ ok: false, error: String(err?.message || '') });
+        sendResponse({ ok: false, error: String(err?.message || 'exec_error') });
       }
     })();
     return true;
@@ -2499,8 +2531,8 @@ loadLocalState();
     return true;
   }
 
-  async function mainWorldSetValue(el, value, isNumber = false) {
-    if (!el) return { ok: false };
+  async function mainWorldSetValue(el, value, isNumber = false, forceReactChange = false) {
+    if (!el) return { ok: false, error: 'no_el' };
     const tagId = 'sj_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
     el.setAttribute('data-sj-target', tagId);
     try {
@@ -2508,12 +2540,16 @@ loadLocalState();
         type: 'MAIN_WORLD_SET_FIELD',
         tagId,
         value: String(value ?? ''),
-        isNumber: Boolean(isNumber)
+        isNumber: Boolean(isNumber),
+        forceReactChange: Boolean(forceReactChange)
       });
-      if (resp && resp.ok) return resp;
-    } catch {}
+      if (resp) return resp;
+    } catch (err) {
+      try { el.removeAttribute('data-sj-target'); } catch {}
+      return { ok: false, error: String(err?.message || 'msg_err') };
+    }
     try { el.removeAttribute('data-sj-target'); } catch {}
-    return { ok: false };
+    return { ok: false, error: 'no_resp' };
   }
 
   async function setNumberInputStrong(el, targetValue, options = {}) {
@@ -2521,6 +2557,7 @@ loadLocalState();
     const targetStr = String(targetValue ?? '').trim();
     const targetNum = Number(targetStr);
     const strictString = Boolean(options.strictString);
+    const forceReactChange = options.forceReactChange !== false;
     const matches = () => {
       const cur = String(el.value ?? '').trim();
       if (strictString) return cur === targetStr;
@@ -2532,7 +2569,7 @@ loadLocalState();
     try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
 
     // Attempt 1 (BEST): Execute in page MAIN world where React _valueTracker & __reactProps$ actually live!
-    const mw = await mainWorldSetValue(el, targetStr, true);
+    const mw = await mainWorldSetValue(el, targetStr, true, forceReactChange);
     await waitMs(120);
     if (mw && mw.ok && matches()) return true;
 
@@ -4579,17 +4616,23 @@ loadLocalState();
     }
 
     // 3. Base Price — ALWAYS whole number with .00 (e.g. 275.83 -> "276.00", 51.26 -> "51.00")
-    const priceInput = findLinkioFieldByLabel(/base price/i, 'input');
+    let priceInput = findLinkioFieldByLabel(/base price/i, 'input');
+    if (!priceInput) priceInput = Array.from(document.querySelectorAll('input[placeholder="100.00"], input[name*="price" i], input[id*="price" i]')).find(el => isVisible(el) && isSafeFormElement(el)) || null;
+    let lastPriceMw = null;
     if (priceInput && Number(price) > 0) {
       const wholePriceStr = formatWholePrice(price);
-      await setNumberInputStrong(priceInput, wholePriceStr, { strictString: true });
+      lastPriceMw = await mainWorldSetValue(priceInput, wholePriceStr, true, true);
+      await waitMs(160);
+      if (!lastPriceMw || !lastPriceMw.ok || String(priceInput.value || '').trim() === '') {
+        await setNumberInputStrong(priceInput, wholePriceStr, { strictString: false, forceReactChange: true });
+      }
       await waitMs(120);
     }
 
     // 4. Turnaround Days (7)
     const tatInput = findLinkioFieldByLabel(/turnaround/i, 'input', priceInput ? new Set([priceInput]) : null);
     if (tatInput) {
-      await setNumberInputStrong(tatInput, String(turnaroundDays || 7));
+      await setNumberInputStrong(tatInput, String(turnaroundDays || 7), { forceReactChange: true });
       await waitMs(120);
     }
 
@@ -4724,32 +4767,49 @@ loadLocalState();
 
     // 14. Post-render safety pass: toggling checkboxes/selects can trigger React re-renders that revert Base Price validation or Max Links back to 3!
     await waitMs(220);
-    const livePriceEl = findLinkioFieldByLabel(/base price/i, 'input');
+    let livePriceEl = findLinkioFieldByLabel(/base price/i, 'input');
+    if (!livePriceEl) livePriceEl = Array.from(document.querySelectorAll('input[placeholder="100.00"], input[name*="price" i], input[id*="price" i]')).find(el => isVisible(el) && isSafeFormElement(el)) || null;
     const wholePriceCheck = formatWholePrice(price);
+    const getErrBoxText = () => {
+      const nodes = Array.from(document.querySelectorAll('div, section, aside, p')).filter(n => {
+        if (!isVisible(n)) return false;
+        const t = (n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim();
+        return t.length > 0 && t.length < 240 && /please complete the following/i.test(t);
+      });
+      return nodes.length > 0 ? (nodes[nodes.length - 1].innerText || '').replace(/\\s+/g, ' ').trim() : '';
+    };
     if (livePriceEl && wholePriceCheck) {
       const stillShowsPriceErr = /base price is required|enter a valid.*price/i.test(document.body?.innerText || '');
       const curPriceVal = String(livePriceEl.value || '').trim();
-      if (stillShowsPriceErr || curPriceVal !== wholePriceCheck) {
-        await mainWorldSetValue(livePriceEl, wholePriceCheck, true);
-        await waitMs(180);
-        if (/base price is required/i.test(document.body?.innerText || '')) {
+      if (stillShowsPriceErr || curPriceVal === '' || /\\.(?!00$)\\d+/.test(curPriceVal)) {
+        lastPriceMw = await mainWorldSetValue(livePriceEl, wholePriceCheck, true, true);
+        await waitMs(220);
+        if (/base price is required|enter a valid.*price/i.test(document.body?.innerText || '')) {
           // If Linkio's number validator rejects trailing ".00", re-send clean whole integer string
           const intPriceStr = String(Math.round(Number(wholePriceCheck)));
-          await mainWorldSetValue(livePriceEl, intPriceStr, true);
-          await waitMs(180);
+          lastPriceMw = await mainWorldSetValue(livePriceEl, intPriceStr, true, true);
+          await waitMs(220);
         }
       }
     }
     const liveTatEl = findLinkioFieldByLabel(/turnaround/i, 'input', livePriceEl ? new Set([livePriceEl]) : null);
-    if (liveTatEl && /turnaround days is required/i.test(document.body?.innerText || '')) {
-      await mainWorldSetValue(liveTatEl, String(turnaroundDays || 7), true);
+    if (liveTatEl && (/turnaround days is required/i.test(document.body?.innerText || '') || String(liveTatEl.value || '').trim() === '')) {
+      await mainWorldSetValue(liveTatEl, String(turnaroundDays || 7), true, true);
       await waitMs(160);
     }
     if (!maxLinksInp || !document.contains(maxLinksInp) || String(maxLinksInp.value || '').trim() !== '1') {
-      await applyMaxLinksOne();
+      maxLinksInp = await applyMaxLinksOne();
     }
 
-    await waitMs(350);
+    await waitMs(300);
+    return {
+      priceVal: livePriceEl ? String(livePriceEl.value || '').trim() : 'MISSING',
+      priceType: livePriceEl ? String(livePriceEl.type || 'text') : 'none',
+      priceMw: lastPriceMw,
+      tatVal: liveTatEl ? String(liveTatEl.value || '').trim() : 'MISSING',
+      maxLinksVal: maxLinksInp && document.contains(maxLinksInp) ? String(maxLinksInp.value || '').trim() : 'MISSING',
+      errBox: getErrBoxText()
+    };
   }
 
   async function runLinkioExactFlow({ site, autoSave, isAgainAdd, startStepIndex }) {
@@ -4863,7 +4923,7 @@ loadLocalState();
     // === PAGE 2: OFFERING 1 (GUEST POST) ===
     if (isLinkioStep2Visible()) {
       showPageToast('Linkio Step 2: Filling Guest Post offer...', false);
-      await fillLinkioOfferingForm({
+      const diag1 = await fillLinkioOfferingForm({
         offeringTypeLabel: 'Guest Post',
         currency: site.currency || 'USD',
         price: gpPrice > 0 ? gpPrice : liPrice,
@@ -4878,13 +4938,32 @@ loadLocalState();
         requireImages: true
       });
 
-      const valBtn1 = await findLinkioButton(/validate offering/i, { requireEnabled: true, timeoutMs: 4000 });
+      let valBtn1 = await findLinkioButton(/validate offering/i, { requireEnabled: true, timeoutMs: 3000 });
       if (!valBtn1) {
+        // One automatic recovery pass using clean whole integer price + re-synced Turnaround + Max Links = 1
+        const retryPriceEl = findLinkioFieldByLabel(/base price/i, 'input') ||
+          Array.from(document.querySelectorAll('input[placeholder="100.00"], input[name*="price" i], input[id*="price" i]')).find(isVisible) || null;
+        const rawWhole = Math.round(Number(gpPrice > 0 ? gpPrice : liPrice) || 0);
+        if (retryPriceEl && rawWhole > 0) {
+          await mainWorldSetValue(retryPriceEl, String(rawWhole), true, true);
+          await waitMs(220);
+        }
+        const retryTatEl = findLinkioFieldByLabel(/turnaround/i, 'input', retryPriceEl ? new Set([retryPriceEl]) : null);
+        if (retryTatEl) {
+          await mainWorldSetValue(retryTatEl, '7', true, true);
+          await waitMs(180);
+        }
+        valBtn1 = await findLinkioButton(/validate offering/i, { requireEnabled: true, timeoutMs: 2500 });
+      }
+      if (!valBtn1) {
+        const mwInfo = diag1?.priceMw
+          ? ('mw=' + (diag1.priceMw.ok ? 'ok' : (diag1.priceMw.error || 'fail')) + ',rp=' + (diag1.priceMw.hadReactProps ? 'y' : 'n') + ',oc=' + (diag1.priceMw.hasOnChange ? 'y' : 'n') + ',inv=' + (diag1.priceMw.invokedReactOnChange ? 'y' : 'n'))
+          : 'mw=none';
         return {
           handled: true,
           ok: false,
           needsManualReview: true,
-          error: 'Linkio Offer 1: "Validate Offering" stayed disabled (check Price/Turnaround).'
+          error: '[v3.2.4] Offer 1 Validate disabled | Price="' + (diag1?.priceVal || '?') + '" (' + (diag1?.priceType || '?') + ', ' + mwInfo + ') | TAT="' + (diag1?.tatVal || '?') + '" | MaxLinks="' + (diag1?.maxLinksVal || '?') + '"' + (diag1?.errBox ? (' | ' + diag1.errBox) : '')
         };
       }
       clickElementRealistic(valBtn1);
@@ -4981,7 +5060,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.3)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.4)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

@@ -424,7 +424,7 @@ async function createApp() {
     );
 
     const norm = domain ? normalizeDomain(String(domain)) : '';
-    if ((status === 'added' || status === 'updated') && norm) {
+    if ((status === 'added' || status === 'updated' || status === 'already_listed') && norm) {
       if (!workspace.knownDomains.includes(norm)) {
         workspace.knownDomains.push(norm);
       }
@@ -436,7 +436,7 @@ async function createApp() {
       slice.items = slice.items.map((it) =>
         it.id === itemId ? { ...it, status, message: msgSlice } : it
       );
-      if ((status === 'added' || status === 'updated') && norm && !slice.knownDomains.includes(norm)) {
+      if ((status === 'added' || status === 'updated' || status === 'already_listed') && norm && !slice.knownDomains.includes(norm)) {
         slice.knownDomains.push(norm);
       }
       slice.updatedAt = new Date().toISOString();

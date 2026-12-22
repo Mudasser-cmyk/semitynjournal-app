@@ -14,9 +14,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.6',
+    version: '3.2.7',
     description:
-      'Human-like AI auto-uploader with exact Linkio 3-page flow, live Sample Post URL fetcher, React-safe input/select/click engine, auto-skip error recovery, and Step-2 Again-Add resume.',
+      'Human-like AI auto-uploader with exact Linkio 3-page flow, auto-skip for already-added sites across all platforms, live Sample Post URL fetcher, React-safe input/select/click engine, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.6</span></div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.7</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -414,6 +414,16 @@ function normalizeDomain(url) {
     .split('?')[0];
 }
 
+const DUPLICATE_SITE_REGEX = /\\b(?:already\\s+(?:exists?|added|listed|registered|submitted|published|claimed|present|verified|on\\s+(?:our|your|this)\\s+(?:platform|site|catalog|catalogue|list|account)|in\\s+(?:your|our|the)\\s+(?:account|catalog|catalogue|database|system|inventory|list|portfolio|websites?|sites?|marketplace))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed|claimed|created|published)|(?:domain|website|site|url|listing)\\s+(?:already\\s+exists?|is\\s+already\\s+(?:added|listed|registered|in\\s+use|submitted|claimed|present|active|pending|in\\s+(?:your|our)\\s+(?:account|system|catalog|database))|already\\s+in\\s+(?:use|your\\s+account|our\\s+(?:system|catalog|database))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed))|duplicate\\s+(?:domain|website|site|url|listing|entry)|you(?:'ve|\\s+have)?\\s+already\\s+(?:have|added|own|submitted|listed|registered)\\s+(?:this|the)\\s+(?:website|domain|site|url|listing)|you\\s+already\\s+(?:have|added|own)\\s+this|existing\\s+(?:website|domain|listing|site)\\s+(?:found|detected|in\\s+your\\s+account)|ya\\s+existe|ya\\s+est[aá]\\s+(?:registrada?|agregada?|a[nñ]adida?|listada?)|bereits\\s+(?:vorhanden|eingetragen|hinzugef[uü]gt|registriert)|existe\\s+d[eé]j[aà]|d[eé]j[aà]\\s+(?:ajout[eé]|enregistr[eé]|list[eé]))(?=$|[\\s.,;:!?()\\[\\]"'/-])/i;
+
+const DUPLICATE_FALSE_POSITIVE_REGEX = /\\b(?:already\\s+have\\s+an\\s+account|already\\s+(?:logged|signed)\\s+in|already\\s+a\\s+member|if\\s+(?:your|a|the)\\s+(?:website|site|domain)\\s+already|websites?\\s+that\\s+are\\s+already|domains?\\s+that\\s+are\\s+already|what\\s+if\\s+.*already)\\b/i;
+
+function isDuplicateSiteMessage(msg) {
+  const t = String(msg || '').replace(/\\s+/g, ' ').trim();
+  if (!t || DUPLICATE_FALSE_POSITIVE_REGEX.test(t)) return false;
+  return DUPLICATE_SITE_REGEX.test(t);
+}
+
 function getPlatformKey(payload) {
   if (!payload) return 'default';
   return String(payload.platform?.id || payload.campaign?.platformId || payload.platform?.slug || 'default');
@@ -674,7 +684,7 @@ async function updateItemStatusInStorage(platformId, itemId, domain, status, mes
   if (slice) {
     slice.items = (slice.items || []).map(it => it.id === itemId ? { ...it, status, message } : it);
     const norm = normalizeDomain(domain);
-    if ((status === 'added' || status === 'updated') && norm) {
+    if ((status === 'added' || status === 'updated' || status === 'already_listed') && norm) {
       slice.knownDomains = Array.from(new Set([...(slice.knownDomains || []), norm]));
     }
     queues[platformId] = slice;
@@ -843,6 +853,26 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
   });
   await ensureAddSiteFormReady(tabId, slice.platform);
 
+  async function skipAlreadyAddedAndReset(reasonMsg) {
+    const cleanReason = String(reasonMsg || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+    const note = cleanReason
+      ? ('Skipped: Already added on platform (' + cleanReason + ')')
+      : 'Skipped: Already added on platform';
+    await updateItemStatusInStorage(platformId, next.id, next.domain, 'already_listed', note);
+    await setAutoRunState({
+      currentDomain: dom,
+      statusText: 'Skipped already added: ' + dom + ' — moving to next...'
+    });
+    const addUrl = (slice.platform?.addSiteUrl || '').trim();
+    if (addUrl) {
+      try {
+        await chrome.tabs.update(tabId, { url: addUrl });
+        await waitForTabComplete(tabId, 12000);
+      } catch {}
+    }
+    return { continueLoop: true };
+  }
+
   let result = null;
   let hopCount = 0;
 
@@ -883,6 +913,11 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
         }
         throw hopErr;
       }
+    }
+
+    // Always gracefully skip sites already added in the user's account — never fail or pause!
+    if (result?.alreadyExists === true || (!allowExisting && !result?.ok && isDuplicateSiteMessage(result?.error || result?.message || ''))) {
+      return await skipAlreadyAddedAndReset(result?.message || result?.error || '');
     }
 
     if (!result || !result.ok) {
@@ -950,6 +985,9 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
   } catch (err) {
     wizardCheckpoints.delete(tabId);
     const errMsg = err?.message || 'Tab execution error';
+    if (!allowExisting && isDuplicateSiteMessage(errMsg)) {
+      return await skipAlreadyAddedAndReset(errMsg);
+    }
     await updateItemStatusInStorage(platformId, next.id, next.domain, 'failed', errMsg);
     await setAutoRunState({ currentDomain: dom, statusText: 'Error ' + dom + ': ' + errMsg });
     return { continueLoop: true };
@@ -2407,6 +2445,79 @@ loadLocalState();
     return true;
   }
 
+  const DUPLICATE_SITE_REGEX = /\\b(?:already\\s+(?:exists?|added|listed|registered|submitted|published|claimed|present|verified|on\\s+(?:our|your|this)\\s+(?:platform|site|catalog|catalogue|list|account)|in\\s+(?:your|our|the)\\s+(?:account|catalog|catalogue|database|system|inventory|list|portfolio|websites?|sites?|marketplace))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed|claimed|created|published)|(?:domain|website|site|url|listing)\\s+(?:already\\s+exists?|is\\s+already\\s+(?:added|listed|registered|in\\s+use|submitted|claimed|present|active|pending|in\\s+(?:your|our)\\s+(?:account|system|catalog|database))|already\\s+in\\s+(?:use|your\\s+account|our\\s+(?:system|catalog|database))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed))|duplicate\\s+(?:domain|website|site|url|listing|entry)|you(?:'ve|\\s+have)?\\s+already\\s+(?:have|added|own|submitted|listed|registered)\\s+(?:this|the)\\s+(?:website|domain|site|url|listing)|you\\s+already\\s+(?:have|added|own)\\s+this|existing\\s+(?:website|domain|listing|site)\\s+(?:found|detected|in\\s+your\\s+account)|ya\\s+existe|ya\\s+est[aá]\\s+(?:registrada?|agregada?|a[nñ]adida?|listada?)|bereits\\s+(?:vorhanden|eingetragen|hinzugef[uü]gt|registriert)|existe\\s+d[eé]j[aà]|d[eé]j[aà]\\s+(?:ajout[eé]|enregistr[eé]|list[eé]))(?=$|[\\s.,;:!?()\\[\\]"'/-])/i;
+
+  const DUPLICATE_FALSE_POSITIVE_REGEX = /\\b(?:already\\s+have\\s+an\\s+account|already\\s+(?:logged|signed)\\s+in|already\\s+a\\s+member|if\\s+(?:your|a|the)\\s+(?:website|site|domain)\\s+already|websites?\\s+that\\s+are\\s+already|domains?\\s+that\\s+are\\s+already|what\\s+if\\s+.*already)\\b/i;
+
+  function isDuplicateSiteMessage(text) {
+    const t = String(text || '').replace(/\\s+/g, ' ').trim();
+    if (!t || DUPLICATE_FALSE_POSITIVE_REGEX.test(t)) return false;
+    return DUPLICATE_SITE_REGEX.test(t);
+  }
+
+  function extractDuplicateSnippet(text) {
+    const t = String(text || '').replace(/\\s+/g, ' ').trim();
+    if (!t) return '';
+    const m = t.match(DUPLICATE_SITE_REGEX);
+    if (!m) return t.slice(0, 120);
+    const idx = Math.max(0, (m.index || 0) - 24);
+    return t.slice(idx, idx + 120).trim();
+  }
+
+  function findVisibleDuplicatePrompt(domainClean) {
+    // 1. Check alerts, toasts, snackbars, modals, and inline error/warning banners first
+    const bannerNodes = Array.from(document.querySelectorAll(
+      '[role="alert"], [role="status"], [data-sonner-toast], .Toastify__toast, .toast, .alert, .alert-danger, .alert-warning, .error, .field-error, .invalid-feedback, .is-invalid, .text-red-500, .text-red-600, .text-red-700, .text-amber-600, .text-amber-700, .text-orange-600, .text-danger, .text-warning, [aria-invalid="true"], [role="dialog"], .modal.show, .ant-message, .ant-notification, .el-message, .el-notification, .v-snack, .swal2-popup, .MuiAlert-root, .chakra-alert'
+    )).filter(el => isVisible(el) && !el.closest('#__sj_floating_toast, #__sj_recorder_bar, header, nav, footer'));
+
+    for (const el of bannerNodes) {
+      const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt.length >= 6 && txt.length <= 420 && isDuplicateSiteMessage(txt)) {
+        return extractDuplicateSnippet(txt);
+      }
+    }
+
+    // 2. Scan compact inline message nodes inside main/form (catches custom Tailwind/styled errors)
+    const scope = document.querySelector('main, form, [role="dialog"], .modal.show') || document.body;
+    if (scope) {
+      const inlineNodes = Array.from(scope.querySelectorAll('p, span, div, li, small, h2, h3, h4'))
+        .filter(el => {
+          if (!isVisible(el) || el.closest('#__sj_floating_toast, #__sj_recorder_bar, header, nav, footer')) return false;
+          if (el.children.length > 3) return false;
+          return true;
+        });
+      for (const el of inlineNodes) {
+        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (txt.length >= 10 && txt.length <= 220 && isDuplicateSiteMessage(txt)) {
+          return extractDuplicateSnippet(txt);
+        }
+      }
+    }
+
+    // 3. Domain-paired check for non-standard banners that mention the current domain alongside "already" / "exists" / "duplicate"
+    const domLow = String(domainClean || '').toLowerCase().replace(/^https?:\\/\\//, '').replace(/^www\\./, '').split('/')[0];
+    if (domLow && domLow.includes('.')) {
+      for (const el of bannerNodes) {
+        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        const low = txt.toLowerCase();
+        if (low.includes(domLow) && /\\b(already|exists?|duplicate|taken|listed)\\b/i.test(low) && !DUPLICATE_FALSE_POSITIVE_REGEX.test(low)) {
+          return txt.slice(0, 120);
+        }
+      }
+    }
+    return '';
+  }
+
+  async function waitForDuplicatePrompt(domainClean, timeoutMs = 1200) {
+    const start = Date.now();
+    let hit = findVisibleDuplicatePrompt(domainClean);
+    while (!hit && Date.now() - start < timeoutMs) {
+      await waitMs(220);
+      hit = findVisibleDuplicatePrompt(domainClean);
+    }
+    return hit;
+  }
+
   function isLikelySearchOrCategoryInput(el, lbl) {
     if (!el) return false;
     const type = (el.getAttribute('type') || '').toLowerCase();
@@ -3241,7 +3352,7 @@ loadLocalState();
     const hasNotes = Boolean(findField(sel.notesInput, ['note', 'guideline', 'requirement', 'description'], 'textarea', { excludeSearch: true }));
     const pageText = (document.querySelector('main, form, .container, body')?.innerText || '').slice(0, 1400).toLowerCase();
     const mentionsStep2 = /step\\s*2|offering\\s*details|add\\s*your\\s*offer|pricing\\s*details|tarifas|editorial\\s*guidelines|publication\\s*details/i.test(pageText);
-    const alreadyExistsPrompt = /already\\s*(exists|listed|added|in\\s*our\\s*(catalog|database|system))|existing\\s*website/i.test(pageText);
+    const alreadyExistsPrompt = Boolean(findVisibleDuplicatePrompt(''));
     const hasCatPills = Boolean(findPillGroupContainer(['website type', 'broad categor', 'general topics']));
     return {
       hasUrl: Boolean(urlEl),
@@ -3317,9 +3428,21 @@ loadLocalState();
           if (el) {
             try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
             setNativeValue(el, site.url || ('https://' + site.domain));
-            await waitMs(550);
+            await waitMs(650);
+            const dupAfterUrl = findVisibleDuplicatePrompt(site.domain || '');
             const stageAfterUrl = detectWizardStage(sel);
-            if (stageAfterUrl.alreadyExistsPrompt && !stageAfterUrl.isStep2OrLater) {
+            if ((dupAfterUrl || stageAfterUrl.alreadyExistsPrompt) && !stageAfterUrl.isStep2OrLater) {
+              if (!allowExisting) {
+                return {
+                  clickedSubmit: false,
+                  alreadyExists: true,
+                  alreadyExistsMessage: dupAfterUrl || 'Already added on platform',
+                  blockedValidationError: '',
+                  stepsExecuted: stepsExecuted + 1,
+                  stepsTotal: Math.max(0, steps.length - Math.max(0, startStepIndex)),
+                  missedSteps
+                };
+              }
               await tryAdvanceIfExistingSite(allowExisting);
             }
             stepSucceeded = true;
@@ -3414,16 +3537,52 @@ loadLocalState();
             stepSucceeded = true;
             if (looksLikeFinalSave && isLastStep) {
               clickedSubmitInSteps = true;
+              await waitMs(1200);
+              const dupAfterSave = findVisibleDuplicatePrompt(site.domain || '');
+              if (dupAfterSave && !allowExisting) {
+                return {
+                  clickedSubmit: false,
+                  alreadyExists: true,
+                  alreadyExistsMessage: dupAfterSave,
+                  blockedValidationError: '',
+                  stepsExecuted: stepsExecuted + 1,
+                  stepsTotal: Math.max(0, steps.length - Math.max(0, startStepIndex)),
+                  missedSteps
+                };
+              }
             } else {
               await waitMs(1100);
               try {
                 await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
               } catch {}
+              const dupAfterClick = findVisibleDuplicatePrompt(site.domain || '');
               const stageAfterClick = detectWizardStage(sel);
-              if (stageAfterClick.alreadyExistsPrompt && !stageAfterClick.isStep2OrLater) {
+              if ((dupAfterClick || stageAfterClick.alreadyExistsPrompt) && !stageAfterClick.isStep2OrLater) {
+                if (!allowExisting) {
+                  return {
+                    clickedSubmit: false,
+                    alreadyExists: true,
+                    alreadyExistsMessage: dupAfterClick || 'Already added on platform',
+                    blockedValidationError: '',
+                    stepsExecuted: stepsExecuted + 1,
+                    stepsTotal: Math.max(0, steps.length - Math.max(0, startStepIndex)),
+                    missedSteps
+                  };
+                }
                 await tryAdvanceIfExistingSite(allowExisting);
               }
               const vErr = findVisibleFormValidationError();
+              if (vErr && isDuplicateSiteMessage(vErr) && !allowExisting) {
+                return {
+                  clickedSubmit: false,
+                  alreadyExists: true,
+                  alreadyExistsMessage: extractDuplicateSnippet(vErr),
+                  blockedValidationError: '',
+                  stepsExecuted: stepsExecuted + 1,
+                  stepsTotal: Math.max(0, steps.length - Math.max(0, startStepIndex)),
+                  missedSteps
+                };
+              }
               if (vErr && !stageAfterClick.isStep2OrLater) {
                 blockedValidationError = vErr;
                 break;
@@ -3857,6 +4016,18 @@ loadLocalState();
             startStepIndex: Number(msg.startStepIndex) || 0
           });
           if (lkRes && lkRes.handled) {
+            if (lkRes.alreadyExists) {
+              const dupNote = lkRes.message || 'Already added on Linkio';
+              showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+              sendResponse({
+                ok: true,
+                alreadyExists: true,
+                message: dupNote,
+                stepsExecuted: lkRes.stepsExecuted || 1,
+                stepsTotal: lkRes.stepsTotal || 3
+              });
+              return;
+            }
             if (lkRes.ok) {
               showPageToast((site.domain || 'Site') + ' added on Linkio!', false);
               sendResponse({
@@ -3899,6 +4070,18 @@ loadLocalState();
           blockedErr = stepRes?.blockedValidationError || '';
           stepsExecuted = Number(stepRes?.stepsExecuted) || 0;
           stepsTotal = Number(stepRes?.stepsTotal) || 0;
+          if (!msg.allowExisting && (stepRes?.alreadyExists || isDuplicateSiteMessage(blockedErr))) {
+            const dupNote = stepRes?.alreadyExistsMessage || extractDuplicateSnippet(blockedErr) || 'Already added on platform';
+            showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+            sendResponse({
+              ok: true,
+              alreadyExists: true,
+              message: dupNote,
+              stepsExecuted,
+              stepsTotal
+            });
+            return;
+          }
         }
 
         // Human-Like AI Mode: runs full flow when no recorded steps exist, OR self-heals when a recorded step got blocked/incomplete!
@@ -3916,12 +4099,27 @@ loadLocalState();
             platformId,
             platformName,
             isAgainAdd,
+            allowExisting: Boolean(msg.allowExisting),
             autoSave: Boolean(msg.autoSave),
             reasonContext
           });
           if (aiRes && aiRes.aiRan) {
             aiUsed = true;
             aiTurns = Number(aiRes.turns) || 1;
+            if (!msg.allowExisting && (aiRes.alreadyExists || isDuplicateSiteMessage(aiRes.error || ''))) {
+              const dupNote = aiRes.message || extractDuplicateSnippet(aiRes.error || '') || 'Already added on platform';
+              showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+              sendResponse({
+                ok: true,
+                alreadyExists: true,
+                message: dupNote,
+                stepsExecuted,
+                stepsTotal,
+                aiUsed,
+                aiTurns
+              });
+              return;
+            }
             if (aiRes.ok) {
               clickedSubmit = Boolean(aiRes.clickedSubmit) || clickedSubmit;
               blockedErr = '';
@@ -3970,6 +4168,19 @@ loadLocalState();
         const urlField = findField(sel.urlInput, ['website domain', 'root url', 'example.com', 'domain', 'website', 'url', 'site', 'portal'], 'input', { excludeSearch: true });
         if (urlField && !String(urlField.value || '').trim()) {
           setNativeValue(urlField, site.url || ('https://' + site.domain));
+          if (!msg.allowExisting) {
+            await waitMs(650);
+            const dupAfterSmartUrl = findVisibleDuplicatePrompt(site.domain || '');
+            if (dupAfterSmartUrl) {
+              showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+              sendResponse({
+                ok: true,
+                alreadyExists: true,
+                message: dupAfterSmartUrl
+              });
+              return;
+            }
+          }
         }
 
         await selectSiteTypeOnPage(site, '', platformId);
@@ -4049,10 +4260,30 @@ loadLocalState();
             if (submitBtn) {
               clickElementRealistic(submitBtn);
               clickedSubmit = true;
-              await waitMs(800);
+              await waitMs(1100);
+
+              const dupAfterSubmit = !msg.allowExisting ? findVisibleDuplicatePrompt(site.domain || '') : '';
+              if (dupAfterSubmit) {
+                showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+                sendResponse({
+                  ok: true,
+                  alreadyExists: true,
+                  message: dupAfterSubmit
+                });
+                return;
+              }
 
               const vErr = findVisibleFormValidationError();
               if (vErr) {
+                if (!msg.allowExisting && isDuplicateSiteMessage(vErr)) {
+                  showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+                  sendResponse({
+                    ok: true,
+                    alreadyExists: true,
+                    message: extractDuplicateSnippet(vErr)
+                  });
+                  return;
+                }
                 showPageToast('Form validation: ' + vErr, true);
                 sendResponse({
                   ok: false,
@@ -4229,7 +4460,7 @@ loadLocalState();
     return false;
   }
 
-  async function runAiHumanAgent({ site, platformId, platformName, isAgainAdd, autoSave, reasonContext }) {
+  async function runAiHumanAgent({ site, platformId, platformName, isAgainAdd, allowExisting = false, autoSave, reasonContext }) {
     const MAX_TURNS = 6;
     const history = [];
     let clickedFinalSubmit = false;
@@ -4266,6 +4497,16 @@ loadLocalState();
 
       if (d.isDone || d.stage === 'success_done') {
         return { aiRan: true, ok: true, clickedSubmit: clickedFinalSubmit || true, turns };
+      }
+
+      if (!allowExisting && (d.stage === 'already_exists' || isDuplicateSiteMessage(d.humanReason || d.pageSummary || ''))) {
+        return {
+          aiRan: true,
+          ok: true,
+          alreadyExists: true,
+          turns,
+          message: extractDuplicateSnippet(d.humanReason || d.pageSummary || 'Already added on platform')
+        };
       }
 
       if (d.needsHuman) {
@@ -4885,6 +5126,19 @@ loadLocalState();
           clickElementRealistic(lookupBtn);
           await waitMs(900);
         }
+        if (!allowExisting) {
+          const dupAfterLookup = await waitForDuplicatePrompt(domainClean, 1300);
+          if (dupAfterLookup) {
+            return {
+              handled: true,
+              ok: true,
+              alreadyExists: true,
+              message: dupAfterLookup,
+              stepsExecuted: 1,
+              stepsTotal: 3
+            };
+          }
+        }
       }
 
       // Website Type pills: Blog / Directory / (Blog + SaaS)
@@ -4927,6 +5181,19 @@ loadLocalState();
       // Click Next >
       const nextBtn = await findLinkioButton(/^next\\s*>?$/i, { requireEnabled: true, timeoutMs: 4500 });
       if (!nextBtn) {
+        if (!allowExisting) {
+          const dupAtNext = findVisibleDuplicatePrompt(domainClean);
+          if (dupAtNext) {
+            return {
+              handled: true,
+              ok: true,
+              alreadyExists: true,
+              message: dupAtNext,
+              stepsExecuted: 1,
+              stepsTotal: 3
+            };
+          }
+        }
         return {
           handled: true,
           ok: false,
@@ -4938,9 +5205,35 @@ loadLocalState();
       // Wait for Step 2 (Offering Details) to mount
       const s2Deadline = Date.now() + 8000;
       while (!isLinkioStep2Visible() && Date.now() < s2Deadline) {
+        if (!allowExisting) {
+          const dupWhileAdvancing = findVisibleDuplicatePrompt(domainClean);
+          if (dupWhileAdvancing) {
+            return {
+              handled: true,
+              ok: true,
+              alreadyExists: true,
+              message: dupWhileAdvancing,
+              stepsExecuted: 1,
+              stepsTotal: 3
+            };
+          }
+        }
         await waitMs(250);
       }
       if (!isLinkioStep2Visible()) {
+        if (!allowExisting) {
+          const dupAfterNext = findVisibleDuplicatePrompt(domainClean);
+          if (dupAfterNext) {
+            return {
+              handled: true,
+              ok: true,
+              alreadyExists: true,
+              message: dupAfterNext,
+              stepsExecuted: 1,
+              stepsTotal: 3
+            };
+          }
+        }
         return {
           handled: true,
           ok: false,
@@ -4990,6 +5283,19 @@ loadLocalState();
         valBtn1 = await findLinkioButton(/validate offering/i, { requireEnabled: true, timeoutMs: 2500 });
       }
       if (!valBtn1) {
+        if (!allowExisting) {
+          const dupAtVal1 = findVisibleDuplicatePrompt(domainClean);
+          if (dupAtVal1) {
+            return {
+              handled: true,
+              ok: true,
+              alreadyExists: true,
+              message: dupAtVal1,
+              stepsExecuted: 2,
+              stepsTotal: 3
+            };
+          }
+        }
         const mwInfo = diag1?.priceMw
           ? ('mw=' + (diag1.priceMw.ok ? 'ok' : (diag1.priceMw.error || 'fail')) + ',rp=' + (diag1.priceMw.hadReactProps ? 'y' : 'n') + ',oc=' + (diag1.priceMw.hasOnChange ? 'y' : 'n') + ',inv=' + (diag1.priceMw.invokedReactOnChange ? 'y' : 'n'))
           : 'mw=none';
@@ -4997,11 +5303,24 @@ loadLocalState();
           handled: true,
           ok: false,
           needsManualReview: true,
-          error: '[v3.2.5] Offer 1 Validate disabled | Price="' + (diag1?.priceVal || '?') + '" (' + (diag1?.priceType || '?') + ', ' + mwInfo + ') | TAT="' + (diag1?.tatVal || '?') + '" | MaxLinks="' + (diag1?.maxLinksVal || '?') + '"' + (diag1?.errBox ? (' | ' + diag1.errBox) : '')
+          error: '[v3.2.7] Offer 1 Validate disabled | Price="' + (diag1?.priceVal || '?') + '" (' + (diag1?.priceType || '?') + ', ' + mwInfo + ') | TAT="' + (diag1?.tatVal || '?') + '" | MaxLinks="' + (diag1?.maxLinksVal || '?') + '"' + (diag1?.errBox ? (' | ' + diag1.errBox) : '')
         };
       }
       clickElementRealistic(valBtn1);
       await waitMs(1100);
+      if (!allowExisting) {
+        const dupAfterVal1 = findVisibleDuplicatePrompt(domainClean);
+        if (dupAfterVal1) {
+          return {
+            handled: true,
+            ok: true,
+            alreadyExists: true,
+            message: dupAfterVal1,
+            stepsExecuted: 2,
+            stepsTotal: 3
+          };
+        }
+      }
 
       // Branch: Link Insertion allowed vs Guest Post only
       if (allowLinkInsertion) {
@@ -5078,6 +5397,18 @@ loadLocalState();
       if (anotherSiteBtn) {
         clickElementRealistic(anotherSiteBtn);
         await waitMs(1000);
+      } else if (!allowExisting) {
+        const dupAfterCreate = findVisibleDuplicatePrompt(domainClean);
+        if (dupAfterCreate) {
+          return {
+            handled: true,
+            ok: true,
+            alreadyExists: true,
+            message: dupAfterCreate,
+            stepsExecuted: allowLinkInsertion ? 3 : 2,
+            stepsTotal: allowLinkInsertion ? 3 : 2
+          };
+        }
       }
 
       return {
@@ -5094,7 +5425,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.6)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.7)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

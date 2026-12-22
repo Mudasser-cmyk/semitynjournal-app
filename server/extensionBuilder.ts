@@ -14,10 +14,10 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.8',
+    version: '3.3.0',
     description:
-      'Human-like AI auto-uploader with exact Linkio 3-page & Prensalink multi-page flows, auto-skip for already-added sites, live Sample Post URL fetcher, React-safe input/select/click engine, and Step-2 Again-Add resume.',
-    permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
+      'Background-resilient MV3 auto-uploader (v3.3.0) with unthrottled background timers, exact Linkio catalog-offering flow & Prensalink multi-page flow, account-only duplicate skip, and live Sample Post fetcher.',
+    permissions: ['activeTab', 'scripting', 'storage', 'tabs', 'alarms'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
       service_worker: 'background.js',
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.8</span></div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.3.0</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -402,7 +402,35 @@ body {
 
 let stopRequested = false;
 let isLoopRunning = false;
+let currentRunId = 0;
+let lastLoopActivityTs = 0;
+const KEEP_ALIVE_ALARM = 'sj_autorun_keepalive';
+const SITE_MSG_TIMEOUT_MS = 75000;
+const STALE_LOCK_MS = 95000;
 const wizardCheckpoints = new Map();
+
+function touchLoopActivity() {
+  lastLoopActivityTs = Date.now();
+}
+
+function setTabDiscardableSafe(tabId, allowDiscard) {
+  if (!tabId) return;
+  try {
+    chrome.tabs.update(tabId, { autoDiscardable: Boolean(allowDiscard) }).catch(() => {});
+  } catch {}
+}
+
+function ensureKeepAliveAlarm() {
+  try {
+    chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch {}
+}
+
+function clearKeepAliveAlarm() {
+  try {
+    chrome.alarms.clear(KEEP_ALIVE_ALARM).catch(() => {});
+  } catch {}
+}
 
 function normalizeDomain(url) {
   return String(url || '')
@@ -416,7 +444,7 @@ function normalizeDomain(url) {
 
 const DUPLICATE_SITE_REGEX = /\\b(?:already\\s+(?:exists?|added|listed|registered|submitted|published|claimed|present|verified|on\\s+(?:our|your|this)\\s+(?:platform|site|catalog|catalogue|list|account)|in\\s+(?:your|our|the)\\s+(?:account|catalog|catalogue|database|system|inventory|list|portfolio|websites?|sites?|marketplace))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed|claimed|created|published)|(?:domain|website|site|url|listing)\\s+(?:already\\s+exists?|is\\s+already\\s+(?:added|listed|registered|in\\s+use|submitted|claimed|present|active|pending|in\\s+(?:your|our)\\s+(?:account|system|catalog|database))|already\\s+in\\s+(?:use|your\\s+account|our\\s+(?:system|catalog|database))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed))|duplicate\\s+(?:domain|website|site|url|listing|entry)|you(?:'ve|\\s+have)?\\s+already\\s+(?:have|added|own|submitted|listed|registered)\\s+(?:this|the)\\s+(?:website|domain|site|url|listing)|you\\s+already\\s+(?:have|added|own)\\s+this|existing\\s+(?:website|domain|listing|site)\\s+(?:found|detected|in\\s+your\\s+account)|ya\\s+existe|ya\\s+est[aá]\\s+(?:registrada?|agregada?|a[nñ]adida?|listada?)|bereits\\s+(?:vorhanden|eingetragen|hinzugef[uü]gt|registriert)|existe\\s+d[eé]j[aà]|d[eé]j[aà]\\s+(?:ajout[eé]|enregistr[eé]|list[eé]))(?=$|[\\s.,;:!?()\\[\\]"'/-])/i;
 
-const DUPLICATE_FALSE_POSITIVE_REGEX = /\\b(?:already\\s+have\\s+an\\s+account|already\\s+(?:logged|signed)\\s+in|already\\s+a\\s+member|if\\s+(?:your|a|the)\\s+(?:website|site|domain)\\s+already|websites?\\s+that\\s+are\\s+already|domains?\\s+that\\s+are\\s+already|what\\s+if\\s+.*already)\\b/i;
+const DUPLICATE_FALSE_POSITIVE_REGEX = /\\b(?:already\\s+have\\s+an\\s+account|already\\s+(?:logged|signed)\\s+in|already\\s+a\\s+member|if\\s+(?:your|a|the)\\s+(?:website|site|domain)\\s+already|websites?\\s+that\\s+are\\s+already|domains?\\s+that\\s+are\\s+already|what\\s+if\\s+.*already|creating\\s+your\\s+(?:unique|own)\\s+offer|unique\\s+offering\\s+for\\s+it|you(?:'ll|\\s+will)\\s+be\\s+creating\\s+your\\s+(?:unique|own)\\s+offer|you\\s+can\\s+(?:still\\s+)?(?:create|add)\\s+your\\s+(?:own|unique)\\s+offer)\\b/i;
 
 function isDuplicateSiteMessage(msg) {
   const t = String(msg || '').replace(/\\s+/g, ' ').trim();
@@ -451,10 +479,15 @@ async function setAutoRunState(patch) {
     tabId: 0,
     delaySeconds: 4,
     autoSave: true,
+    allowExisting: undefined,
+    startStepMode: 'auto',
+    aiHumanMode: true,
+    skipErrors: true,
     statusText: 'Ready.',
     currentDomain: '',
     ...(stored.sjAutoRun || {}),
-    ...patch
+    ...patch,
+    lastUpdatedAt: Date.now()
   };
   await chrome.storage.local.set({ sjAutoRun: next });
   return next;
@@ -721,23 +754,36 @@ async function updateItemStatusInStorage(platformId, itemId, domain, status, mes
 function waitForTabComplete(tabId, timeoutMs = 15000) {
   return new Promise(resolve => {
     let done = false;
-    const timer = setTimeout(() => {
-      if (!done) {
-        done = true;
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }
-    }, timeoutMs);
+    let pollTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (pollTimer) clearInterval(pollTimer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
 
     function listener(updatedId, info) {
       if (updatedId === tabId && info.status === 'complete' && !done) {
-        done = true;
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(listener);
-        setTimeout(resolve, 750);
+        setTimeout(finish, 650);
       }
     }
     chrome.tabs.onUpdated.addListener(listener);
+
+    // Background-window fallback: poll tab status in case onUpdated is throttled
+    pollTimer = setInterval(async () => {
+      if (done) return;
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (t && t.status === 'complete') {
+          setTimeout(finish, 650);
+        }
+      } catch {
+        finish();
+      }
+    }, 900);
   });
 }
 
@@ -762,7 +808,7 @@ async function ensureAddSiteFormReady(tabId, platform) {
     // If user is already on this platform's domain and an Add Site form is visible on screen, NEVER navigate away
     if (sameSite) {
       try {
-        const probe = await sendMessageToTabSafe(tabId, { type: 'HAS_FORM_INPUTS' });
+        const probe = await sendMessageToTabSafe(tabId, { type: 'HAS_FORM_INPUTS' }, 4500);
         if (probe && probe.hasForm) return;
       } catch {}
     }
@@ -777,18 +823,66 @@ async function ensureAddSiteFormReady(tabId, platform) {
   }
 }
 
-async function sendMessageToTabSafe(tabId, payload) {
+function sendMessageWithTimeout(tabId, payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Tab response timed out (' + Math.round(timeoutMs / 1000) + 's)'));
+      }
+    }, timeoutMs);
+
+    chrome.tabs.sendMessage(tabId, payload).then(
+      res => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        }
+      },
+      err => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+async function sendMessageToTabSafe(tabId, payload, timeoutMs = 20000) {
   try {
-    return await chrome.tabs.sendMessage(tabId, payload);
-  } catch {
+    return await sendMessageWithTimeout(tabId, payload, timeoutMs);
+  } catch (err) {
+    const errMsg = String(err?.message || '');
+    if (/timed out/i.test(errMsg)) throw err;
     await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-    await new Promise(r => setTimeout(r, 250));
-    return await chrome.tabs.sendMessage(tabId, payload);
+    await new Promise(r => setTimeout(r, 300));
+    return await sendMessageWithTimeout(tabId, payload, timeoutMs);
   }
 }
 
-async function processNextForPlatform(platformId, tabId, autoSave, allowExistingArg, startStepModeArg, aiHumanModeArg, skipErrorsArg) {
+async function processNextForPlatform(platformId, tabId, autoSave, allowExistingArg, startStepModeArg, aiHumanModeArg, skipErrorsArg, runId) {
+  const isStaleRun = () => Boolean(runId && runId !== currentRunId);
+  touchLoopActivity();
+
+  try {
+    await chrome.tabs.get(tabId);
+  } catch {
+    if (!isStaleRun()) {
+      clearKeepAliveAlarm();
+      await setAutoRunState({
+        active: false,
+        statusText: 'Working tab was closed — open the platform tab & click Start Auto.'
+      });
+    }
+    return { continueLoop: false };
+  }
+
   const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides', 'sjStartStepOverrides', 'sjAiHumanOverrides', 'sjSkipErrorsOverrides']);
+  if (isStaleRun()) return { continueLoop: false };
   const queues = stored.sjQueuesByPlatform || {};
   const slice = queues[platformId];
   if (!slice || !Array.isArray(slice.items)) {
@@ -896,10 +990,13 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
           autoSave,
           allowExisting,
           aiHumanMode
-        });
+        }, SITE_MSG_TIMEOUT_MS);
         wizardCheckpoints.delete(tabId);
+        touchLoopActivity();
         break;
       } catch (hopErr) {
+        if (isStaleRun()) return { continueLoop: false };
+        touchLoopActivity();
         const cp = wizardCheckpoints.get(tabId);
         const hopMsg = String(hopErr?.message || '');
         const likelyNavigation = /port closed|receiving end|back\\/forward|navigat|frame/i.test(hopMsg);
@@ -921,6 +1018,8 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
         throw hopErr;
       }
     }
+
+    if (isStaleRun()) return { continueLoop: false };
 
     // Always gracefully skip sites already added in the user's account — never fail or pause!
     if (result?.alreadyExists === true || (!allowExisting && !result?.ok && isDuplicateSiteMessage(result?.error || result?.message || ''))) {
@@ -1001,56 +1100,145 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
   }
 }
 
-async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExisting, startStepMode, aiHumanMode, skipErrors) {
-  if (isLoopRunning) return;
+async function runAutoLoop(platformId, tabId, delaySeconds, autoSave, allowExisting, startStepMode, aiHumanMode, skipErrors, opts = {}) {
+  const forceStart = Boolean(opts && opts.forceStart);
+  const now = Date.now();
+  const isStale = isLoopRunning && lastLoopActivityTs > 0 && (now - lastLoopActivityTs > STALE_LOCK_MS);
+
+  // Never silently ignore explicit Start click — cancel any previous/stuck run and start fresh!
+  if (isLoopRunning && !forceStart && !isStale) return;
+
+  currentRunId += 1;
+  const myRunId = currentRunId;
   isLoopRunning = true;
   stopRequested = false;
+  touchLoopActivity();
+
+  const safeDelay = Math.max(1, Number(delaySeconds) || 4);
+  setTabDiscardableSafe(tabId, false);
+  ensureKeepAliveAlarm();
 
   await setAutoRunState({
     active: true,
     platformId,
     tabId,
-    delaySeconds,
-    autoSave,
-    statusText: 'Starting 1-by-1 auto runner...'
+    delaySeconds: safeDelay,
+    autoSave: autoSave !== false,
+    allowExisting: typeof allowExisting === 'boolean' ? allowExisting : undefined,
+    startStepMode: startStepMode || 'auto',
+    aiHumanMode: aiHumanMode !== false,
+    skipErrors: skipErrors !== false,
+    statusText: opts?.resumed ? 'Resuming auto runner in background...' : 'Starting 1-by-1 auto runner...'
   });
 
-  const safeDelay = Math.max(1, Number(delaySeconds) || 4);
-
   try {
-    while (!stopRequested) {
-      const outcome = await processNextForPlatform(platformId, tabId, autoSave, allowExisting, startStepMode, aiHumanMode, skipErrors);
-      if (!outcome.continueLoop || stopRequested) break;
+    while (!stopRequested && myRunId === currentRunId) {
+      touchLoopActivity();
+      const outcome = await processNextForPlatform(platformId, tabId, autoSave, allowExisting, startStepMode, aiHumanMode, skipErrors, myRunId);
+      if (myRunId !== currentRunId || stopRequested) break;
+      if (!outcome.continueLoop) break;
 
       const stored = await chrome.storage.local.get(['sjQueuesByPlatform', 'sjReaddOverrides']);
+      if (myRunId !== currentRunId || stopRequested) break;
       const slice = (stored.sjQueuesByPlatform || {})[platformId];
       const overrideReadd = typeof allowExisting === 'boolean'
         ? allowExisting
         : (stored.sjReaddOverrides || {})[platformId];
       const effAllow = overrideReadd === true || slice?.campaign?.duplicatePolicy === 'update_or_readd';
       const stillPending = (slice?.items || []).some(i => i.status === 'pending' || (effAllow && i.status === 'already_listed'));
-      if (!stillPending || stopRequested) {
-        await setAutoRunState({ active: false, currentDomain: '', statusText: 'All queued sites processed.' });
+      if (!stillPending || stopRequested || myRunId !== currentRunId) {
+        if (myRunId === currentRunId) {
+          clearKeepAliveAlarm();
+          await setAutoRunState({ active: false, currentDomain: '', statusText: 'All queued sites processed.' });
+        }
         break;
       }
 
       await setAutoRunState({ statusText: 'Waiting ' + safeDelay + 's before next site...' });
-      await new Promise(r => setTimeout(r, safeDelay * 1000));
+      // Chunked sleep keeps stop instantaneous & refreshes MV3 heartbeat during longer delays
+      let waitedMs = 0;
+      const totalWaitMs = safeDelay * 1000;
+      while (waitedMs < totalWaitMs && !stopRequested && myRunId === currentRunId) {
+        const chunk = Math.min(500, totalWaitMs - waitedMs);
+        await new Promise(r => setTimeout(r, chunk));
+        waitedMs += chunk;
+        touchLoopActivity();
+      }
     }
   } finally {
-    isLoopRunning = false;
-    stopRequested = false;
-    const current = await chrome.storage.local.get(['sjAutoRun']);
-    if (current.sjAutoRun?.active) {
-      await setAutoRunState({ active: false });
+    // Only clean up shared state if THIS run is still the active generation!
+    if (myRunId === currentRunId) {
+      isLoopRunning = false;
+      stopRequested = false;
+      clearKeepAliveAlarm();
+      setTabDiscardableSafe(tabId, true);
+      const current = await chrome.storage.local.get(['sjAutoRun']);
+      if (current.sjAutoRun?.active) {
+        await setAutoRunState({ active: false });
+      }
     }
+  }
+}
+
+async function ensureAutoRunAlive(reason = 'watchdog') {
+  try {
+    const stored = await chrome.storage.local.get(['sjAutoRun']);
+    const run = stored.sjAutoRun;
+    if (!run || !run.active || !run.platformId || !run.tabId) {
+      clearKeepAliveAlarm();
+      return false;
+    }
+
+    const now = Date.now();
+    const lastTs = Math.max(lastLoopActivityTs || 0, Number(run.lastUpdatedAt) || 0);
+    const isStale = isLoopRunning && lastTs > 0 && (now - lastTs > STALE_LOCK_MS);
+    if (!isLoopRunning || isStale) {
+      try {
+        await chrome.tabs.get(run.tabId);
+      } catch {
+        clearKeepAliveAlarm();
+        await setAutoRunState({ active: false, statusText: 'Working tab was closed — open platform tab & click Start Auto.' });
+        return false;
+      }
+      runAutoLoop(
+        run.platformId,
+        run.tabId,
+        run.delaySeconds || 4,
+        run.autoSave !== false,
+        run.allowExisting,
+        run.startStepMode || 'auto',
+        run.aiHumanMode !== false,
+        run.skipErrors !== false,
+        { forceStart: isStale, resumed: true }
+      );
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
+  if (msg.type === 'PING_AUTORUN') {
+    ensureAutoRunAlive('popup_ping').then(resumed => sendResponse({ ok: true, resumed, isLoopRunning }));
+    return true;
+  }
+
+  if (msg.type === 'SJ_WAIT') {
+    touchLoopActivity();
+    const ms = Math.min(8000, Math.max(20, Number(msg.ms) || 200));
+    setTimeout(() => {
+      touchLoopActivity();
+      sendResponse({ ok: true });
+    }, ms);
+    return true;
+  }
+
   if (msg.type === 'SJ_STEP_CHECKPOINT') {
+    touchLoopActivity();
     const tId = sender?.tab?.id;
     if (tId) {
       wizardCheckpoints.set(tId, {
@@ -1101,14 +1289,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'START_AUTO_LOOP') {
-    runAutoLoop(msg.platformId, msg.tabId, msg.delaySeconds || 4, msg.autoSave !== false, msg.allowExisting, msg.startStepMode, msg.aiHumanMode, msg.skipErrors);
+    runAutoLoop(
+      msg.platformId,
+      msg.tabId,
+      msg.delaySeconds || 4,
+      msg.autoSave !== false,
+      msg.allowExisting,
+      msg.startStepMode,
+      msg.aiHumanMode,
+      msg.skipErrors,
+      { forceStart: true }
+    );
     sendResponse({ ok: true });
     return true;
   }
 
   if (msg.type === 'STOP_AUTO_LOOP') {
+    currentRunId += 1;
     stopRequested = true;
-    setAutoRunState({ active: false, statusText: 'Stopped by user.' }).then(() => sendResponse({ ok: true }));
+    isLoopRunning = false;
+    clearKeepAliveAlarm();
+    chrome.storage.local.get(['sjAutoRun']).then(st => {
+      if (st?.sjAutoRun?.tabId) setTabDiscardableSafe(st.sjAutoRun.tabId, true);
+      return setAutoRunState({ active: false, statusText: 'Stopped by user.' });
+    }).then(() => sendResponse({ ok: true }));
     return true;
   }
 
@@ -1170,6 +1374,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'AI_DECIDE_PAGE') {
+    touchLoopActivity();
     (async () => {
       try {
         const cfg = await getConfig();
@@ -1224,6 +1429,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'FIND_SAMPLE_POST') {
+    touchLoopActivity();
     (async () => {
       const cleanDom = normalizeDomain(msg.domain || msg.url || '');
       const fallback = cleanDom ? ('https://' + cleanDom) : '';
@@ -1254,6 +1460,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'MAIN_WORLD_SET_FIELD') {
+    touchLoopActivity();
     (async () => {
       const tabId = sender?.tab?.id;
       if (!tabId || !msg.tagId) {
@@ -1646,6 +1853,24 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
     }
   } catch {}
 });
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm?.name === KEEP_ALIVE_ALARM) {
+    ensureAutoRunAlive('alarm_watchdog');
+  }
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  ensureAutoRunAlive('browser_startup');
+});
+
+chrome.windows.onFocusChanged.addListener(() => {
+  ensureAutoRunAlive('window_focus');
+});
+
+chrome.tabs.onActivated.addListener(() => {
+  ensureAutoRunAlive('tab_activated');
+});
 `;
 
   const popupJs = `const DEFAULT_CONFIG = ${JSON.stringify(defaultConfig, null, 2)};
@@ -1833,6 +2058,7 @@ async function autoMatchActiveTabPlatform() {
 }
 
 async function hydrateFromStorage() {
+  chrome.runtime.sendMessage({ type: 'PING_AUTORUN' }).catch(() => {});
   const stored = await chrome.storage.local.get([
     'sjConfig',
     'sjPlatforms',
@@ -2455,7 +2681,7 @@ loadLocalState();
 
   const DUPLICATE_SITE_REGEX = /\\b(?:already\\s+(?:exists?|added|listed|registered|submitted|published|claimed|present|verified|on\\s+(?:our|your|this)\\s+(?:platform|site|catalog|catalogue|list|account)|in\\s+(?:your|our|the)\\s+(?:account|catalog|catalogue|database|system|inventory|list|portfolio|websites?|sites?|marketplace))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed|claimed|created|published)|(?:domain|website|site|url|listing)\\s+(?:already\\s+exists?|is\\s+already\\s+(?:added|listed|registered|in\\s+use|submitted|claimed|present|active|pending|in\\s+(?:your|our)\\s+(?:account|system|catalog|database))|already\\s+in\\s+(?:use|your\\s+account|our\\s+(?:system|catalog|database))|has\\s+already\\s+been\\s+(?:added|taken|registered|submitted|listed))|duplicate\\s+(?:domain|website|site|url|listing|entry)|you(?:'ve|\\s+have)?\\s+already\\s+(?:have|added|own|submitted|listed|registered)\\s+(?:this|the)\\s+(?:website|domain|site|url|listing)|you\\s+already\\s+(?:have|added|own)\\s+this|existing\\s+(?:website|domain|listing|site)\\s+(?:found|detected|in\\s+your\\s+account)|ya\\s+existe|ya\\s+est[aá]\\s+(?:registrada?|agregada?|a[nñ]adida?|listada?)|bereits\\s+(?:vorhanden|eingetragen|hinzugef[uü]gt|registriert)|existe\\s+d[eé]j[aà]|d[eé]j[aà]\\s+(?:ajout[eé]|enregistr[eé]|list[eé]))(?=$|[\\s.,;:!?()\\[\\]"'/-])/i;
 
-  const DUPLICATE_FALSE_POSITIVE_REGEX = /\\b(?:already\\s+have\\s+an\\s+account|already\\s+(?:logged|signed)\\s+in|already\\s+a\\s+member|if\\s+(?:your|a|the)\\s+(?:website|site|domain)\\s+already|websites?\\s+that\\s+are\\s+already|domains?\\s+that\\s+are\\s+already|what\\s+if\\s+.*already)\\b/i;
+  const DUPLICATE_FALSE_POSITIVE_REGEX = /\\b(?:already\\s+have\\s+an\\s+account|already\\s+(?:logged|signed)\\s+in|already\\s+a\\s+member|if\\s+(?:your|a|the)\\s+(?:website|site|domain)\\s+already|websites?\\s+that\\s+are\\s+already|domains?\\s+that\\s+are\\s+already|what\\s+if\\s+.*already|creating\\s+your\\s+(?:unique|own)\\s+offer|unique\\s+offering\\s+for\\s+it|you(?:'ll|\\s+will)\\s+be\\s+creating\\s+your\\s+(?:unique|own)\\s+offer|you\\s+can\\s+(?:still\\s+)?(?:create|add)\\s+your\\s+(?:own|unique)\\s+offer)\\b/i;
 
   function isDuplicateSiteMessage(text) {
     const t = String(text || '').replace(/\\s+/g, ' ').trim();
@@ -2737,7 +2963,31 @@ loadLocalState();
   }
 
   function waitMs(ms) {
-    return new Promise(r => setTimeout(r, ms));
+    const safeMs = Math.max(0, Number(ms) || 0);
+    if (safeMs < 120) {
+      return new Promise(r => setTimeout(r, safeMs));
+    }
+    // Route through MV3 background service worker so occluded/background windows never throttle timers
+    // and every wait keeps the service worker awake continuously.
+    return new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(fallbackTimer);
+          resolve();
+        }
+      };
+      const fallbackTimer = setTimeout(done, safeMs + 2500);
+      try {
+        chrome.runtime.sendMessage({ type: 'SJ_WAIT', ms: safeMs }, () => {
+          void chrome.runtime.lastError;
+          done();
+        });
+      } catch {
+        setTimeout(done, safeMs);
+      }
+    });
   }
 
   function showPageToast(text, isWarning) {
@@ -4869,8 +5119,26 @@ loadLocalState();
 
   function isLinkioStep1Visible() {
     const hasDomainInp = Boolean(findLinkioFieldByLabel(/website domain/i, 'input'));
-    const hasWebsiteType = /classify your website|website type/i.test(document.body?.innerText || '');
-    return hasDomainInp && hasWebsiteType;
+    return hasDomainInp && !isLinkioStep2Visible();
+  }
+
+  function isLinkioGlobalCatalogNotice() {
+    const body = (document.body?.innerText || '').replace(/\\s+/g, ' ');
+    return /already\\s+exists?\\s+in\\s+our\\s+system|you(?:'ll|\\s+will)\\s+be\\s+creating\\s+your\\s+(?:unique|own)\\s+offer|unique\\s+offering\\s+for\\s+it/i.test(body);
+  }
+
+  function findLinkioAccountDuplicateNotice() {
+    const nodes = Array.from(document.querySelectorAll('[role="alert"], .alert, .toast, [data-sonner-toast], .text-red-500, .text-red-600, .text-red-700, .text-amber-700, .bg-red-50, .bg-amber-50, p, div'))
+      .filter(el => isVisible(el) && el.children.length <= 2 && !el.closest('#__sj_floating_toast, #__sj_recorder_bar, header, nav, footer'));
+    for (const el of nodes) {
+      const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (t.length < 10 || t.length > 260) continue;
+      if (/creating\\s+your\\s+(?:unique|own)\\s+offer|unique\\s+offering\\s+for\\s+it/i.test(t)) continue;
+      if (/\\b(?:already\\s+(?:in\\s+your\\s+(?:account|portfolio|websites?|offerings?)|added\\s+(?:this|to\\s+your)|have\\s+an?\\s+offer(?:ing)?\\s+for\\s+this|submitted\\s+by\\s+you)|you\\s+already\\s+(?:have|added|own|submitted)\\s+this|offering\\s+already\\s+exists|duplicate\\s+offering)\\b/i.test(t)) {
+        return t.slice(0, 140);
+      }
+    }
+    return '';
   }
 
   function isLinkioStep2Visible() {
@@ -5170,6 +5438,7 @@ loadLocalState();
     if (isLinkioStep1Visible() && !isAgainAdd && startStepIndex === 0) {
       showPageToast('Linkio Step 1: Filling ' + domainClean + '...', false);
       const domainInput = findLinkioFieldByLabel(/website domain/i, 'input');
+      let isCatalogMatch = false;
       if (domainInput) {
         setNativeValue(domainInput, domainClean);
         await waitMs(250);
@@ -5178,71 +5447,83 @@ loadLocalState();
           domainInput.closest('div')?.parentElement?.querySelector('button');
         if (lookupBtn && isVisible(lookupBtn) && !lookupBtn.disabled) {
           clickElementRealistic(lookupBtn);
-          await waitMs(900);
+          await waitMs(1100);
         }
-        if (!allowExisting) {
-          const dupAfterLookup = await waitForDuplicatePrompt(domainClean, 1300);
-          if (dupAfterLookup) {
-            return {
-              handled: true,
-              ok: true,
-              alreadyExists: true,
-              message: dupAfterLookup,
-              stepsExecuted: 1,
-              stepsTotal: 3
-            };
+        // Poll briefly for either Linkio's global catalog notice OR an actual user-account duplicate error
+        const lkStart = Date.now();
+        while (Date.now() - lkStart < 1500) {
+          if (isLinkioGlobalCatalogNotice()) {
+            isCatalogMatch = true;
+            break;
           }
+          if (!allowExisting) {
+            const ownDup = findLinkioAccountDuplicateNotice();
+            if (ownDup) {
+              return {
+                handled: true,
+                ok: true,
+                alreadyExists: true,
+                message: ownDup,
+                stepsExecuted: 1,
+                stepsTotal: 3
+              };
+            }
+          }
+          await waitMs(220);
         }
       }
 
-      // Website Type pills: Blog / Directory / (Blog + SaaS)
-      for (const wt of wantTypes) {
-        clickLinkioPillInSection(/website type/i, [wt], true);
-        await waitMs(180);
-      }
-
-      // Broad Categories * (search box + click relevant pill)
-      const catSearch = Array.from(document.querySelectorAll('input[placeholder*="Search categories" i]')).find(isVisible);
-      let pickedBroad = '';
-      if (catSearch) {
-        setNativeValue(catSearch, niche);
-        await waitMs(550);
-        pickedBroad = clickLinkioPillInSection(/broad categories/i, [niche], false);
-        if (!pickedBroad) {
-          // Try first word of niche or common broad category fallback so required * field is satisfied
-          const firstWord = niche.split(/\\s+/)[0];
-          const fallbacks = [firstWord, 'Business', 'Technology', 'News', 'Lifestyle', 'Marketing', 'Health', 'General'];
-          for (const fb of fallbacks) {
-            if (!fb || fb.length < 3) continue;
-            setNativeValue(catSearch, fb);
-            await waitMs(450);
-            pickedBroad = clickLinkioPillInSection(/broad categories/i, [fb], false);
-            if (pickedBroad) break;
-          }
-        }
+      // If Linkio says "This website already exists in our system. You'll be creating your unique offering for it.",
+      // do NOT skip — jump straight to clicking "Next >" to add our offering on Step 2!
+      if (isCatalogMatch || isLinkioGlobalCatalogNotice()) {
+        showPageToast('Linkio catalog match — clicking Next to add offering...', false);
       } else {
-        pickedBroad = clickLinkioPillInSection(/broad categories/i, [niche, 'Business', 'News'], false);
-      }
+        // Brand-new website: fill Website Type pills + Broad Categories + Specific Niches
+        for (const wt of wantTypes) {
+          clickLinkioPillInSection(/website type/i, [wt], true);
+          await waitMs(180);
+        }
 
-      // Specific Niches (optional — fill if Broad Categories didn't have exact niche)
-      const nicheSearch = Array.from(document.querySelectorAll('input[placeholder*="Search niches" i]')).find(isVisible);
-      if (nicheSearch && niche && niche.toLowerCase() !== pickedBroad.toLowerCase()) {
-        setNativeValue(nicheSearch, niche);
-        await waitMs(450);
-        clickLinkioPillInSection(/specific niches/i, [niche], false);
+        const catSearch = Array.from(document.querySelectorAll('input[placeholder*="Search categories" i]')).find(isVisible);
+        let pickedBroad = '';
+        if (catSearch) {
+          setNativeValue(catSearch, niche);
+          await waitMs(550);
+          pickedBroad = clickLinkioPillInSection(/broad categories/i, [niche], false);
+          if (!pickedBroad) {
+            const firstWord = niche.split(/\\s+/)[0];
+            const fallbacks = [firstWord, 'Business', 'Technology', 'News', 'Lifestyle', 'Marketing', 'Health', 'General'];
+            for (const fb of fallbacks) {
+              if (!fb || fb.length < 3) continue;
+              setNativeValue(catSearch, fb);
+              await waitMs(450);
+              pickedBroad = clickLinkioPillInSection(/broad categories/i, [fb], false);
+              if (pickedBroad) break;
+            }
+          }
+        } else {
+          pickedBroad = clickLinkioPillInSection(/broad categories/i, [niche, 'Business', 'News'], false);
+        }
+
+        const nicheSearch = Array.from(document.querySelectorAll('input[placeholder*="Search niches" i]')).find(isVisible);
+        if (nicheSearch && niche && niche.toLowerCase() !== pickedBroad.toLowerCase()) {
+          setNativeValue(nicheSearch, niche);
+          await waitMs(450);
+          clickLinkioPillInSection(/specific niches/i, [niche], false);
+        }
       }
 
       // Click Next >
       const nextBtn = await findLinkioButton(/^next\\s*>?$/i, { requireEnabled: true, timeoutMs: 4500 });
       if (!nextBtn) {
         if (!allowExisting) {
-          const dupAtNext = findVisibleDuplicatePrompt(domainClean);
-          if (dupAtNext) {
+          const ownDupAtNext = findLinkioAccountDuplicateNotice();
+          if (ownDupAtNext) {
             return {
               handled: true,
               ok: true,
               alreadyExists: true,
-              message: dupAtNext,
+              message: ownDupAtNext,
               stepsExecuted: 1,
               stepsTotal: 3
             };
@@ -5260,7 +5541,7 @@ loadLocalState();
       const s2Deadline = Date.now() + 8000;
       while (!isLinkioStep2Visible() && Date.now() < s2Deadline) {
         if (!allowExisting) {
-          const dupWhileAdvancing = findVisibleDuplicatePrompt(domainClean);
+          const dupWhileAdvancing = findLinkioAccountDuplicateNotice();
           if (dupWhileAdvancing) {
             return {
               handled: true,
@@ -5276,7 +5557,7 @@ loadLocalState();
       }
       if (!isLinkioStep2Visible()) {
         if (!allowExisting) {
-          const dupAfterNext = findVisibleDuplicatePrompt(domainClean);
+          const dupAfterNext = findLinkioAccountDuplicateNotice();
           if (dupAfterNext) {
             return {
               handled: true,
@@ -6200,7 +6481,7 @@ loadLocalState();
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.8)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.3.0)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

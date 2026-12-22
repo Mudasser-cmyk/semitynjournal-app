@@ -17,6 +17,7 @@ interface KeyDailyStat {
   successToday: number;
   errorsToday: number;
   exhausted: boolean;
+  cooldownUntil?: number;
   lastError: string;
   lastUsedAt: string;
 }
@@ -272,6 +273,27 @@ function isQuotaOrRateLimitError(err: unknown): boolean {
   );
 }
 
+function isTransientRateLimitError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  if (
+    msg.includes('per day') ||
+    msg.includes('perday') ||
+    msg.includes('daily') ||
+    msg.includes('billing') ||
+    msg.includes('check your plan')
+  ) {
+    return false;
+  }
+  return (
+    msg.includes('per minute') ||
+    msg.includes('perminute') ||
+    msg.includes('rpm') ||
+    msg.includes('retry in') ||
+    msg.includes('retrydelay') ||
+    msg.includes('too many requests')
+  );
+}
+
 function getOrInitStat(fp: string): KeyDailyStat {
   if (!usageStore.perKey[fp]) {
     usageStore.perKey[fp] = {
@@ -280,6 +302,7 @@ function getOrInitStat(fp: string): KeyDailyStat {
       successToday: 0,
       errorsToday: 0,
       exhausted: false,
+      cooldownUntil: 0,
       lastError: '',
       lastUsedAt: '',
     };
@@ -292,6 +315,7 @@ export async function runGeminiWithFailover<T>(
     endpoint: string;
     syncToken?: string;
     inlineKeys?: UserGeminiKeyEntry[];
+    skipExhaustOnQuota?: boolean;
   },
   executor: (client: GoogleGenAI, activeKeyLabel: string) => Promise<T>
 ): Promise<{ result: T; keyUsedLabel: string }> {
@@ -306,9 +330,14 @@ export async function runGeminiWithFailover<T>(
   let lastErr: unknown = null;
   let lastExhaustedLabel = '';
 
+  const now = Date.now();
   for (const candidate of pool) {
     const stat = getOrInitStat(candidate.fingerprint);
-    if (stat.exhausted || stat.callsToday >= candidate.dailyLimit) {
+    if (
+      stat.exhausted ||
+      stat.callsToday >= candidate.dailyLimit ||
+      (!options.skipExhaustOnQuota && stat.cooldownUntil && stat.cooldownUntil > now)
+    ) {
       lastExhaustedLabel = candidate.label;
       continue;
     }
@@ -352,7 +381,13 @@ export async function runGeminiWithFailover<T>(
       usageStore.totalErrorsToday += 1;
 
       if (isQuotaOrRateLimitError(err)) {
-        stat.exhausted = true;
+        if (!options.skipExhaustOnQuota) {
+          if (isTransientRateLimitError(err)) {
+            stat.cooldownUntil = Date.now() + 60_000;
+          } else {
+            stat.exhausted = true;
+          }
+        }
         lastExhaustedLabel = candidate.label;
         saveUsageStore();
         continue;
@@ -401,6 +436,7 @@ export function resetKeyDailyCounter(apiKeyOrFingerprint?: string): void {
     usageStore.perKey[fp].successToday = 0;
     usageStore.perKey[fp].errorsToday = 0;
     usageStore.perKey[fp].exhausted = false;
+    usageStore.perKey[fp].cooldownUntil = 0;
     usageStore.perKey[fp].lastError = '';
     saveUsageStore();
   }

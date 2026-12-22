@@ -538,6 +538,7 @@ export function PlatformFinderView({
       setSearchNotes(String(data.searchNotes || ''));
       setKeyUsedLabel(String(data.keyUsedLabel || ''));
 
+      const groundingNotice = String(data.groundingNotice || '').trim();
       if (found.length > 0 && uid) {
         const today = new Date().toISOString().slice(0, 10);
         const saved = await saveDiscoveredPlatformsBatch(
@@ -563,8 +564,14 @@ export function PlatformFinderView({
         );
         if (saved.length > 0) {
           setLeads((prev) => [...saved, ...prev]);
-          setNotice(`Found ${found.length} portal(s) and synced ${saved.length} new lead(s) to your Cloud Pipeline.`);
+          setNotice(
+            `Found ${found.length} portal(s) and synced ${saved.length} new lead(s) to your Cloud Pipeline.${groundingNotice ? ` ${groundingNotice}` : ''}`
+          );
+        } else if (groundingNotice) {
+          setNotice(groundingNotice);
         }
+      } else if (groundingNotice) {
+        setNotice(groundingNotice);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error during discovery.');

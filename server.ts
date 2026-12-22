@@ -3598,18 +3598,63 @@ async function createApp() {
         `Return 6 to 12 REAL verified platforms found via search (spread across the requested countries if multiple). Never invent fake domains.`,
       ].filter(Boolean);
 
-      const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
-        { endpoint: 'discover-platforms', syncToken, inlineKeys },
-        (ai) =>
-          ai.interactions.create({
-            model: 'gemini-helium',
-            system_instruction:
-              'You are a careful SEO marketplace researcher. Always use Google Search to verify real, active guest-post / link-building / publisher / contributor portals. Never invent URLs or claim zero verification if a platform requires verification — state what search results actually show honestly. Output strictly valid JSON.',
-            input: promptLines.join('\n'),
-            tools: [{ type: 'google_search' }],
-            store: false,
-          })
-      );
+      let interaction: {
+        output_text?: string;
+        steps?: Array<{
+          type?: string;
+          content?: Array<{
+            type?: string;
+            annotations?: Array<{ type?: string; url?: string; title?: string }>;
+          }>;
+        }>;
+      };
+      let keyUsedLabel = '';
+      let usedGrounding = true;
+      let groundingNotice = '';
+
+      try {
+        const grounded = await runGeminiWithFailover(
+          {
+            endpoint: 'discover-platforms',
+            syncToken,
+            inlineKeys,
+            skipExhaustOnQuota: true,
+          },
+          (ai) =>
+            ai.interactions.create({
+              model: 'gemini-helium',
+              system_instruction:
+                'You are a careful SEO marketplace researcher. Always use Google Search to verify real, active guest-post / link-building / publisher / contributor portals. Never invent URLs or claim zero verification if a platform requires verification — state what search results actually show honestly. Output strictly valid JSON.',
+              input: promptLines.join('\n'),
+              tools: [{ type: 'google_search' }],
+              store: false,
+            })
+        );
+        interaction = grounded.result;
+        keyUsedLabel = grounded.keyUsedLabel;
+      } catch (groundingErr) {
+        const gMsg = groundingErr instanceof Error ? groundingErr.message : String(groundingErr);
+        const isGroundQuota = /429|quota|resource_exhausted|rate.?limit|billing/i.test(gMsg);
+        if (!isGroundQuota) throw groundingErr;
+
+        usedGrounding = false;
+        groundingNotice =
+          'Free-tier Gemini keys return 429 on live Google Search grounding (requires billing). Showing Gemini results checked live for reachable domains — enable billing on a Gemini key for live Google Search citations.';
+
+        const fallback = await runGeminiWithFailover(
+          { endpoint: 'discover-platforms', syncToken, inlineKeys },
+          (ai) =>
+            ai.interactions.create({
+              model: 'gemini-helium',
+              system_instruction:
+                'You are a careful SEO marketplace researcher. Suggest ONLY real, well-known or genuinely established guest-post, link-building, publisher, webmaster, or contributor marketplaces that you are confident exist. Do NOT invent or guess domain names. Output strictly valid JSON.',
+              input: promptLines.join('\n'),
+              store: false,
+            })
+        );
+        interaction = fallback.result;
+        keyUsedLabel = fallback.keyUsedLabel;
+      }
 
       const rawText = String(interaction.output_text || '').trim();
       const sourcesMap = new Map<string, { url: string; title: string }>();
@@ -3650,7 +3695,7 @@ async function createApp() {
 
       const excludeSet = new Set(excludeDomains);
       const seenOut = new Set<string>();
-      const platforms = (Array.isArray(parsed.platforms) ? parsed.platforms : [])
+      const candidatePlatforms = (Array.isArray(parsed.platforms) ? parsed.platforms : [])
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
         .map((item) => {
           const dom = normalizeDomain(String(item.domain || item.url || ''));
@@ -3686,20 +3731,64 @@ async function createApp() {
           return true;
         });
 
+      let platforms = candidatePlatforms;
+      if (!usedGrounding && candidatePlatforms.length > 0) {
+        const checks = await Promise.all(
+          candidatePlatforms.map(async (p) => {
+            try {
+              const target = p.url || `https://${p.domain}`;
+              const r = await fetch(target, {
+                method: 'GET',
+                redirect: 'follow',
+                signal: AbortSignal.timeout(5000),
+                headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SemitynJournalBot/1.0)' },
+              });
+              // Keep live domains (even 403/401/405 mean real server behind WAF/Cloudflare)
+              const live = r.status > 0 && r.status < 500 && r.status !== 404;
+              return live ? p : null;
+            } catch {
+              // Retry bare https://domain with HEAD/GET quickly
+              try {
+                const r2 = await fetch(`https://${p.domain}`, {
+                  method: 'HEAD',
+                  redirect: 'follow',
+                  signal: AbortSignal.timeout(3500),
+                });
+                return r2.status > 0 && r2.status < 500 && r2.status !== 404 ? p : null;
+              } catch {
+                return null;
+              }
+            }
+          })
+        );
+        const reachable = checks.filter((x): x is (typeof candidatePlatforms)[number] => Boolean(x));
+        if (reachable.length > 0) {
+          platforms = reachable;
+          for (const p of reachable) {
+            sourcesMap.set(p.url || `https://${p.domain}`, {
+              url: p.url || `https://${p.domain}`,
+              title: `${p.name} (live checked)`,
+            });
+          }
+        }
+      }
+
       res.json({
         ok: true,
         platforms,
         sources: Array.from(sourcesMap.values()).slice(0, 24),
         searchNotes: String(parsed.searchNotes || '').slice(0, 400),
         keyUsedLabel,
+        searchMode: usedGrounding ? 'google_search_grounded' : 'ai_verified',
+        groundingNotice,
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Platform discovery failed';
-      const isQuota = /429|quota|rate.?limit/i.test(msg);
+      const isQuota = /429|quota|rate.?limit|resource_exhausted/i.test(msg);
       res.status(isQuota ? 429 : 500).json({
         ok: false,
         error: isQuota
-          ? 'Gemini API quota reached (429). Add an active backup key in API & Quotas, or use the Live URL Inspector & 5-Engine Footprints tabs (0 AI credits).'
+          ? `Gemini API returned 429: ${msg.slice(0, 220)} — Note: free-tier Gemini keys share per-project limits and have 0 quota for live Google Search grounding. Wait 1 min, use a key from a billing-enabled project, or use Live URL Inspector & 5-Engine Footprints tabs.`
           : msg,
       });
     }

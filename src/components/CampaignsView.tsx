@@ -1,4 +1,4 @@
-import { Check, Copy, Download, Play, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
+import { Check, Copy, Download, FileSpreadsheet, Play, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { computePlatformPrice, inferSiteType, normalizeDomain } from '../data/platformPresets';
 import { downloadCsv } from '../utils/exportCsv';
@@ -92,6 +92,33 @@ export function CampaignsView({
     () => campaigns.find((c) => c.id === activeCampaignId) || campaigns[0],
     [campaigns, activeCampaignId]
   );
+
+  function isGuestPostNow(plat?: PlatformConfig | null): boolean {
+    if (!plat) return false;
+    return isGuestPostNowPlatform(plat.slug || plat.name);
+  }
+
+  function exportGuestPostNowSheetForCampaign(
+    camp: CampaignRun,
+    items: CampaignQueueItem[],
+    plat?: PlatformConfig | null
+  ) {
+    const nonSkipped = items.filter((it) => it.status !== 'already_listed');
+    const targetItems = nonSkipped.length > 0 ? nonSkipped : items;
+    const { exportedCount, fileCount } = exportGuestPostNowFromCampaign(
+      targetItems,
+      sites,
+      camp.name
+    );
+    const pct = plat?.priceMarkupPercent ?? 90;
+    const flat = plat?.priceFlatMarkup ?? 0;
+    const marginLabel = flat ? `+${pct}% / +$${flat}` : `+${pct}%`;
+    setStatusNotice(
+      exportedCount > 0
+        ? `Pushed ${exportedCount} site(s) to GuestPostNow Sheet (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} margin applied in whole USD). Upload at GuestPostNow /add-new-website.`
+        : 'No eligible sites with a valid domain and Guest Post price to export.'
+    );
+  }
 
   function isGrowwerDirectApi(plat?: PlatformConfig | null): boolean {
     if (!plat) return false;
@@ -372,7 +399,9 @@ export function CampaignsView({
       setCampaignName('');
       setSelectedSiteIds([]);
 
-      if (isGrowwerDirectApi(activePlatform)) {
+      if (isGuestPostNow(activePlatform)) {
+        exportGuestPostNowSheetForCampaign(created.campaign, created.items, activePlatform);
+      } else if (isGrowwerDirectApi(activePlatform)) {
         await runGrowwerApiCampaign(created.campaign, created.items, activePlatform);
       } else if (isLinkioDirectApi(activePlatform)) {
         await runLinkioApiCampaign(created.campaign, created.items, activePlatform);
@@ -731,6 +760,12 @@ export function CampaignsView({
                 Linkio Full Access API connected — will check duplicates &amp; submit directly via API.
               </div>
             )}
+            {isGuestPostNow(activePlatform) && (
+              <div className="text-emerald-700 font-medium">
+                GuestPostNow Sheet Mode — prices automatically include +{activePlatform.priceMarkupPercent}%
+                {activePlatform.priceFlatMarkup ? ` / +$${activePlatform.priceFlatMarkup}` : ''} margin (converted to whole USD).
+              </div>
+            )}
           </div>
         )}
 
@@ -844,14 +879,24 @@ export function CampaignsView({
         <button
           type="submit"
           disabled={creating || runningApi || selectedSiteIds.length === 0 || !activePlatform}
-          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40"
+          className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white rounded-lg disabled:opacity-40 ${
+            isGuestPostNow(activePlatform)
+              ? 'bg-emerald-700 hover:bg-emerald-800'
+              : 'bg-slate-900 hover:bg-slate-800'
+          }`}
         >
-          <Play className="w-3.5 h-3.5" />
+          {isGuestPostNow(activePlatform) ? (
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+          ) : (
+            <Play className="w-3.5 h-3.5" />
+          )}
           {creating || runningApi
             ? 'Launching...'
-            : isDirectApiPlatform(activePlatform)
-              ? 'Run Direct API Upload'
-              : 'Create & Push to Chrome Extension'}
+            : isGuestPostNow(activePlatform)
+              ? `Push to GuestPostNow Sheet${selectedSiteIds.length > 0 ? ` (${selectedSiteIds.length})` : ''}`
+              : isDirectApiPlatform(activePlatform)
+                ? 'Run Direct API Upload'
+                : 'Create & Push to Chrome Extension'}
         </button>
       </form>
 
@@ -943,34 +988,27 @@ export function CampaignsView({
                   <RefreshCw className="w-3.5 h-3.5" />
                   Sync Status
                 </button>
-                <button
-                  type="button"
-                  onClick={() => pushToExtensionBridge(activeCampaign, activeItems)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  Push to Extension
-                </button>
-                {isGuestPostNowPlatform(activeCampaign.platformName) && (
+                {isGuestPostNowPlatform(activeCampaign.platformName) ? (
                   <button
                     type="button"
                     disabled={activeItems.length === 0}
                     onClick={() => {
-                      const { exportedCount, fileCount } = exportGuestPostNowFromCampaign(
-                        activeItems,
-                        sites,
-                        activeCampaign.name
-                      );
-                      setStatusNotice(
-                        exportedCount > 0
-                          ? `Exported ${exportedCount} row(s) in exact GuestPostNow template (${fileCount} file${fileCount > 1 ? 's' : ''}). Upload at GuestPostNow /add-new-website.`
-                          : 'No eligible items with a valid domain and Guest Post price to export.'
-                      );
+                      const campPlat = platforms.find((p) => p.id === activeCampaign.platformId);
+                      exportGuestPostNowSheetForCampaign(activeCampaign, activeItems, campPlat);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-40"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    GuestPostNow CSV
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    Push to GuestPostNow Sheet
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => pushToExtensionBridge(activeCampaign, activeItems)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Push to Extension
                   </button>
                 )}
                 <button

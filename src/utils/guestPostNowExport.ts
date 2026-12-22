@@ -1,4 +1,5 @@
-import type { CampaignQueueItem, PublisherSite } from '../types';
+import { computePlatformPrice } from '../data/platformPresets';
+import type { CampaignQueueItem, PlatformConfig, PublisherSite } from '../types';
 import { downloadCsv } from './exportCsv';
 import { convertCurrency } from './pricing';
 
@@ -253,17 +254,24 @@ export function exportGuestPostNowCsv(
   return { exportedCount: rows.length, fileCount };
 }
 
-export function exportGuestPostNowFromSites(sites: PublisherSite[]): {
+export function exportGuestPostNowFromSites(
+  sites: PublisherSite[],
+  platform?: PlatformConfig | null
+): {
   exportedCount: number;
   fileCount: number;
+  markupPercent: number;
+  flatMarkup: number;
 } {
-  return exportGuestPostNowCsv(
+  const markupPercent = platform?.priceMarkupPercent ?? 90;
+  const flatMarkup = platform?.priceFlatMarkup ?? 0;
+  const res = exportGuestPostNowCsv(
     sites.map((s) => ({
       domain: s.domain,
       url: s.url,
       samplePostUrl: s.samplePostUrl,
-      guestPostPrice: s.guestPostPrice,
-      linkInsertionPrice: s.linkInsertionPrice,
+      guestPostPrice: computePlatformPrice(s.guestPostPrice, markupPercent, flatMarkup),
+      linkInsertionPrice: computePlatformPrice(s.linkInsertionPrice, markupPercent, flatMarkup),
       currency: s.currency,
       niche: s.niche,
       linkType: s.linkType,
@@ -272,6 +280,7 @@ export function exportGuestPostNowFromSites(sites: PublisherSite[]): {
     })),
     'guestpostnow-inventory'
   );
+  return { ...res, markupPercent, flatMarkup };
 }
 
 export function exportGuestPostNowFromCampaign(

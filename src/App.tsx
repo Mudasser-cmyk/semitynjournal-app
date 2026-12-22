@@ -42,7 +42,8 @@ import { OrdersView } from './components/OrdersView';
 import { PlatformFinderView } from './components/PlatformFinderView';
 import { PlatformsView } from './components/PlatformsView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
-import { normalizeDomain } from './data/platformPresets';
+import { BUILTIN_PLATFORM_PRESETS, normalizeDomain } from './data/platformPresets';
+import { isGuestPostNowPlatform } from './utils/guestPostNowExport';
 import { auth } from './firebase';
 import {
   appendAuditLog,
@@ -223,7 +224,22 @@ export default function App() {
       ]);
       setSecrets(userSecrets);
       setSites(siteList);
-      setPlatforms(platformList);
+      let effectivePlatforms = platformList;
+      const gpnSeedKey = `sj_seeded_gpn_v1_${uid}`;
+      const hasGpn = platformList.some((p) => isGuestPostNowPlatform(p.slug || p.name));
+      if (!hasGpn && !localStorage.getItem(gpnSeedKey)) {
+        const gpnPreset = BUILTIN_PLATFORM_PRESETS.find((b) => b.slug === 'guestpostnow');
+        if (gpnPreset) {
+          try {
+            localStorage.setItem(gpnSeedKey, '1');
+            await savePlatform(uid, gpnPreset);
+            effectivePlatforms = await fetchPlatforms(uid);
+          } catch {
+            // Non-fatal: user can also add via 1-click button in Platforms & Rules
+          }
+        }
+      }
+      setPlatforms(effectivePlatforms);
       setKnownSites(knownList);
       setCampaigns(campaignList);
       setOrderBatches(batchList);
@@ -1340,6 +1356,7 @@ export default function App() {
               uid={user.uid}
               syncToken={syncToken}
               sites={sites}
+              platforms={platforms}
               loading={loadingData}
               linkedSheetUrl={profile?.linkedSheetUrl}
               linkedSheetName={profile?.linkedSheetName}

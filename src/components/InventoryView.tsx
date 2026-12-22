@@ -21,13 +21,17 @@ import {
   parseSmartCsvInventory,
   type CsvColumnMapping,
 } from '../data/platformPresets';
-import { exportGuestPostNowFromSites } from '../utils/guestPostNowExport';
-import type { PublisherSite } from '../types';
+import {
+  exportGuestPostNowFromSites,
+  isGuestPostNowPlatform,
+} from '../utils/guestPostNowExport';
+import type { PlatformConfig, PublisherSite } from '../types';
 
 interface InventoryViewProps {
   uid: string;
   syncToken?: string;
   sites: PublisherSite[];
+  platforms?: PlatformConfig[];
   loading: boolean;
   linkedSheetUrl?: string;
   linkedSheetName?: string;
@@ -74,6 +78,7 @@ export function InventoryView({
   uid,
   syncToken,
   sites,
+  platforms,
   loading,
   linkedSheetUrl,
   linkedSheetName,
@@ -725,10 +730,17 @@ export function InventoryView({
                 selectedSiteIds.size > 0
                   ? sites.filter((s) => selectedSiteIds.has(s.id))
                   : filtered;
-              const { exportedCount, fileCount } = exportGuestPostNowFromSites(target);
+              const gpnRule = (platforms || []).find((p) =>
+                isGuestPostNowPlatform(p.slug || p.name)
+              );
+              const { exportedCount, fileCount, markupPercent, flatMarkup } =
+                exportGuestPostNowFromSites(target, gpnRule);
+              const marginLabel = flatMarkup
+                ? `+${markupPercent}% / +$${flatMarkup}`
+                : `+${markupPercent}%`;
               setDupNotice(
                 exportedCount > 0
-                  ? `Exported ${exportedCount} site(s) in exact GuestPostNow template (${fileCount} CSV file${fileCount > 1 ? 's' : ''}).`
+                  ? `Exported ${exportedCount} site(s) in exact GuestPostNow template (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} margin applied).`
                   : 'No eligible sites with a valid domain and Guest Post price to export.'
               );
             }}

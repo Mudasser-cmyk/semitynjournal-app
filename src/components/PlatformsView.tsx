@@ -23,6 +23,10 @@ import {
   generateLinkwatcherCsv,
   normalizeDomain,
 } from '../data/platformPresets';
+import {
+  exportGuestPostNowFromSites,
+  isGuestPostNowPlatform,
+} from '../utils/guestPostNowExport';
 import type {
   AutomationStep,
   CustomLookupApiConfig,
@@ -824,6 +828,15 @@ export function PlatformsView({
   }
 
   function downloadPlatformCsv(p: PlatformConfig) {
+    if (isGuestPostNowPlatform(p.slug || p.name)) {
+      const { exportedCount, fileCount, markupPercent } = exportGuestPostNowFromSites(sites, p);
+      setSyncMessage(
+        exportedCount > 0
+          ? `GuestPostNow sheet exported (${exportedCount} sites, ${fileCount} CSV file${fileCount > 1 ? 's' : ''}, +${markupPercent}% margin applied).`
+          : 'No eligible sites with a valid domain and Guest Post price to export.'
+      );
+      return;
+    }
     const csv =
       p.slug === 'growwer'
         ? generateGrowwerCsv(sites, p)
@@ -944,6 +957,16 @@ export function PlatformsView({
             >
               <RefreshCw className={`w-3.5 h-3.5 ${pullingRecorded ? 'animate-spin' : ''}`} />
               {pullingRecorded ? 'Checking Recorder...' : 'Pull Recorded Steps'}
+            </button>
+          )}
+          {!platforms.some((p) => isGuestPostNowPlatform(p.slug || p.name)) && (
+            <button
+              type="button"
+              onClick={() => addMissingPreset('guestpostnow')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add GuestPostNow (+90%)
             </button>
           )}
           {!platforms.some((p) => p.slug === 'linkwatcher') && (

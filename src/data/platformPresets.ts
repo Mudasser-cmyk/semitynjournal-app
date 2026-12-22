@@ -240,6 +240,31 @@ export const BUILTIN_PLATFORM_PRESETS: PlatformPresetTemplate[] = [
       existingDomainRow: 'table tbody tr',
     },
   },
+  {
+    slug: 'guestpostnow',
+    name: 'GuestPostNow',
+    mode: 'csv_extension',
+    duplicatePolicy: 'skip_existing',
+    priceMarkupPercent: 90,
+    priceFlatMarkup: 0,
+    addSiteUrl: 'https://guestpostnow.com/add-new-website',
+    mySitesUrl: 'https://guestpostnow.com/websites',
+    browserProfile: 'Chrome Profile 1',
+    autoSaveEnabled: false,
+    delaySeconds: 4,
+    setupNotes:
+      'Bulk CSV Sheet mode: Uses the exact 11-column GuestPostNow template (up to 5,000 rows per file) with your configured price markup (default +90% converted to whole USD). Upload at GuestPostNow /add-new-website.',
+    selectors: {
+      urlInput: 'input[name*="url"], input[name*="website"], input[name*="domain"]',
+      gpPriceInput: 'input[name*="price"]',
+      liPriceInput: 'input[name*="insertion"], input[name*="link"]',
+      nicheInput: 'select[name*="category"]',
+      languageInput: 'select[name*="language"]',
+      notesInput: 'textarea',
+      submitButton: 'button[type="submit"]',
+      existingDomainRow: 'table tbody tr',
+    },
+  },
 ];
 
 export function normalizeDomain(input: string): string {

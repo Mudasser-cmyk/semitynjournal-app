@@ -454,3 +454,78 @@ export interface OpportunityInsight {
   actionHint: string;
   domains: string[];
 }
+
+export type DiscoveryLeadStatus =
+  | 'new'
+  | 'testing'
+  | 'approved'
+  | 'bulk_ready'
+  | 'rejected';
+
+export interface DiscoveredPlatformLead {
+  id: string;
+  ownerId: string;
+  name: string;
+  domain: string;
+  url: string;
+  signupUrl?: string;
+  country: string;
+  roles: string[];
+  verification: string;
+  uploadType: string;
+  aiVisibility: string;
+  aiBotsAllowed?: boolean;
+  howToAdd: string;
+  footprintMatched: string;
+  caution?: string;
+  status: DiscoveryLeadStatus;
+  trustScore?: number;
+  opportunityScore?: number;
+  payoutMethods?: string;
+  commissionNote?: string;
+  notes?: string;
+  source: 'ai_search' | 'inspector' | 'manual';
+  discoveredAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CustomFootprint {
+  id: string;
+  ownerId: string;
+  label: string;
+  query: string;
+  country: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PortalInspectionResult {
+  inputUrl: string;
+  finalUrl: string;
+  domain: string;
+  reachable: boolean;
+  statusCode: number;
+  https: boolean;
+  responseMs: number;
+  title: string;
+  description: string;
+  rolesDetected: string[];
+  bulkUploadSupported: boolean;
+  bulkSignals: string[];
+  verificationLabel: string;
+  verificationSignals: string[];
+  payoutMethods: string[];
+  commissionNote: string;
+  signupLinks: Array<{ label: string; url: string }>;
+  trustPages: string[];
+  noindexWarning: boolean;
+  robotsTxtFound: boolean;
+  aiBots: Array<{ bot: string; allowed: boolean }>;
+  aiVisibility: 'High' | 'Medium' | 'Low';
+  trustScore: number;
+  opportunityScore: number;
+  warnings: string[];
+  error?: string;
+}
+

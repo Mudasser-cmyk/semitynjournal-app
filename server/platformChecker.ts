@@ -447,7 +447,7 @@ async function searchCollaboratorCatalog(
       countryIds = resolveDictionaryIds(filters.country, dicts.countries);
     }
 
-    const queriesToRun = searchTerms.length > 0 ? searchTerms.slice(0, 10) : [''];
+    const queriesToRun = searchTerms.length > 0 ? searchTerms.slice(0, 500) : [''];
     const seenIds = new Set<string>();
 
     // Determine traffic modes to query on Collaborator v2:
@@ -494,7 +494,11 @@ async function searchCollaboratorCatalog(
       return { resp, text };
     };
 
-    for (const term of queriesToRun) {
+    for (let qi = 0; qi < queriesToRun.length; qi++) {
+      const term = queriesToRun[qi];
+      if (qi > 0 && queriesToRun.length > 5) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
       const responses = await Promise.all(trafficModes.map((m) => fetchPage(term, m)));
       for (const { resp, text } of responses) {
         if (!resp.ok) {
@@ -732,7 +736,7 @@ async function queryMcpCatalogEndpoint(params: {
 
     const propKeys = Object.keys(preferredTool.inputSchema?.properties || {});
     const allOffers: PlatformOfferMatch[] = [];
-    const termsToRun = searchTerms.length > 0 ? searchTerms.slice(0, 5) : [''];
+    const termsToRun = searchTerms.length > 0 ? searchTerms.slice(0, 500) : [''];
 
     for (const term of termsToRun) {
       const args: Record<string, unknown> = {};
@@ -1119,7 +1123,7 @@ async function searchCustomRestEndpoint(
 
   try {
     const offers: PlatformOfferMatch[] = [];
-    const termsToRun = searchTerms.length > 0 ? searchTerms.slice(0, 5) : [''];
+    const termsToRun = searchTerms.length > 0 ? searchTerms.slice(0, 500) : [''];
 
     for (const term of termsToRun) {
       let targetUrl = cfg.endpointUrl.trim();
@@ -1297,11 +1301,11 @@ export async function runMultiPlatformCheck(params: {
   const searchTerms = Array.from(
     new Set(
       (filters.rawQuery || '')
-        .split(/[\n,;]+/)
+        .split(/[\r\n,;\s]+/)
         .map((s) => normalizeDomain(s))
         .filter((s) => s.length >= 2)
     )
-  ).slice(0, 15);
+  ).slice(0, 500);
 
   const hasFilters = Boolean(
     searchTerms.length > 0 ||

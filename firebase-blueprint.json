@@ -631,6 +631,70 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "DiscoveredPlatformLead": {
+      "title": "DiscoveredPlatformLead",
+      "description": "Discovered link-building / publisher marketplace lead synced across devices with pipeline status, verification, trust score, and notes.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "domain": { "type": "string", "maxLength": 200 },
+        "url": { "type": "string", "maxLength": 600 },
+        "signupUrl": { "type": "string", "maxLength": 600 },
+        "country": { "type": "string", "maxLength": 80 },
+        "roles": { "type": "array" },
+        "verification": { "type": "string", "maxLength": 80 },
+        "uploadType": { "type": "string", "maxLength": 60 },
+        "aiVisibility": { "type": "string", "maxLength": 40 },
+        "aiBotsAllowed": { "type": "boolean" },
+        "howToAdd": { "type": "string", "maxLength": 500 },
+        "footprintMatched": { "type": "string", "maxLength": 200 },
+        "caution": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["new", "testing", "approved", "bulk_ready", "rejected"] },
+        "trustScore": { "type": "number" },
+        "opportunityScore": { "type": "number" },
+        "payoutMethods": { "type": "string", "maxLength": 200 },
+        "commissionNote": { "type": "string", "maxLength": 160 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "source": { "type": "string", "enum": ["ai_search", "inspector", "manual"] },
+        "discoveredAt": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "domain",
+        "url",
+        "country",
+        "roles",
+        "verification",
+        "uploadType",
+        "aiVisibility",
+        "howToAdd",
+        "footprintMatched",
+        "caution",
+        "status",
+        "source",
+        "discoveredAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomFootprint": {
+      "title": "CustomFootprint",
+      "description": "User-saved custom search footprint/dork query for daily hidden portal discovery.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "maxLength": 120 },
+        "query": { "type": "string", "maxLength": 500 },
+        "country": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "label", "query", "country", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -681,6 +745,14 @@
     "/users/{userId}/orders/{orderId}": {
       "schema": { "$ref": "#/entities/MarketplaceOrderBatch" },
       "description": "Multi-platform buyer order batches and execution statuses."
+    },
+    "/users/{userId}/discoveredPlatforms/{leadId}": {
+      "schema": { "$ref": "#/entities/DiscoveredPlatformLead" },
+      "description": "Cross-device synced discovered platform leads, inspection metrics, status pipeline, and notes."
+    },
+    "/users/{userId}/customFootprints/{fpId}": {
+      "schema": { "$ref": "#/entities/CustomFootprint" },
+      "description": "User-saved custom search footprints for daily hidden platform hunting."
     }
   }
 }

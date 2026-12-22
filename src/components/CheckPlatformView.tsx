@@ -1,9 +1,12 @@
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   KeyRound,
   Plus,
+  RefreshCw,
   ScanSearch,
   Settings2,
   ShoppingBag,
@@ -11,7 +14,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { normalizeDomain } from '../data/platformPresets';
 import type {
   CustomLookupApiConfig,
@@ -68,10 +71,35 @@ export function CheckPlatformView({
   const [selectedPlatformIds, setSelectedPlatformIds] = useState<string[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
+  const [batchProgress, setBatchProgress] = useState<{
+    done: number;
+    total: number;
+    batch: number;
+    totalBatches: number;
+    found: number;
+  } | null>(null);
+  const cancelBatchRef = useRef(false);
 
   const [comparisons, setComparisons] = useState<DomainPlatformComparison[]>([]);
   const [diagnostics, setDiagnostics] = useState<PlatformCheckDiagnostic[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
+  const [checkedInputDomains, setCheckedInputDomains] = useState<string[]>([]);
+  const [resultTab, setResultTab] = useState<'found' | 'missing'>('found');
+  const [missingFilter, setMissingFilter] = useState<'all' | 'likely5k' | 'top1m' | 'outside'>('all');
+  const [missingRanks, setMissingRanks] = useState<
+    Record<
+      string,
+      {
+        rank: number | null;
+        tier: string;
+        collabEstimate: string;
+        similarwebUrl: string;
+        inTop1M: boolean;
+      }
+    >
+  >({});
+  const [loadingMissingRanks, setLoadingMissingRanks] = useState(false);
+  const [copiedMissing, setCopiedMissing] = useState(false);
 
   // Price Comparison Popup State
   const [selectedComparison, setSelectedComparison] = useState<DomainPlatformComparison | null>(
@@ -241,6 +269,95 @@ export function CheckPlatformView({
       Number(minTrafficFilter) > 0
   );
 
+  const parsedBatchDomains = useMemo(() => {
+    if (!batchMode) return [];
+    return Array.from(
+      new Set(
+        queryInput
+          .split(/[\r\n,;\s]+/)
+          .map((s) => normalizeDomain(s))
+          .filter((s) => s.length >= 2)
+      )
+    ).slice(0, 500);
+  }, [batchMode, queryInput]);
+
+  async function runSingleApiBatch(queryChunk: string) {
+    const resp = await fetch('/api/platforms/check-site', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: queryChunk,
+        category: categoryFilter.trim(),
+        country: countryFilter.trim(),
+        minDr: Number(minDrFilter) || undefined,
+        maxPrice: Number(maxPriceFilter) || undefined,
+        minTraffic: Number(minTrafficFilter) || undefined,
+        trafficSource,
+        selectedPlatforms: searchScope === 'selected' ? selectedPlatformIds : undefined,
+        secrets: {
+          collaboratorApiKey: collabKey.trim(),
+          linkioApiKey: linkioKey.trim(),
+          linkioAccessMode: secrets.linkioAccessMode,
+          growwerApiKey: growwerKey.trim(),
+          linkwatcherApiKey: linkwatcherKey.trim(),
+          customLookupApis: customApis,
+        },
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || 'Platform check failed');
+    return {
+      comparisons: (Array.isArray(data.comparisons) ? data.comparisons : []) as DomainPlatformComparison[],
+      diagnostics: (Array.isArray(data.diagnostics) ? data.diagnostics : []) as PlatformCheckDiagnostic[],
+    };
+  }
+
+  function mergeComparisons(
+    existing: DomainPlatformComparison[],
+    incoming: DomainPlatformComparison[]
+  ): DomainPlatformComparison[] {
+    const map = new Map<string, DomainPlatformComparison>();
+    for (const c of existing) map.set(c.domain.toLowerCase(), c);
+    for (const c of incoming) {
+      const key = c.domain.toLowerCase();
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, c);
+        continue;
+      }
+      const offerMap = new Map(prev.offers.map((o) => [`${o.platformId}_${o.remoteSiteId || o.domain}`, o]));
+      for (const o of c.offers) {
+        offerMap.set(`${o.platformId}_${o.remoteSiteId || o.domain}`, o);
+      }
+      const mergedOffers = Array.from(offerMap.values()).sort((a, b) => {
+        const pa = a.guestPostPrice || a.linkInsertionPrice || Number.MAX_SAFE_INTEGER;
+        const pb = b.guestPostPrice || b.linkInsertionPrice || Number.MAX_SAFE_INTEGER;
+        return pa - pb;
+      });
+      const gpPrices = mergedOffers.map((o) => o.guestPostPrice).filter((p) => p > 0);
+      const liPrices = mergedOffers.map((o) => o.linkInsertionPrice).filter((p) => p > 0);
+      const swMax = Math.max(...mergedOffers.map((o) => o.similarwebTraffic || 0), 0);
+      const ahMax = Math.max(...mergedOffers.map((o) => o.ahrefsTraffic || 0), 0);
+      map.set(key, {
+        domain: prev.domain,
+        offers: mergedOffers,
+        minGpPrice: gpPrices.length > 0 ? Math.min(...gpPrices) : 0,
+        maxGpPrice: gpPrices.length > 0 ? Math.max(...gpPrices) : 0,
+        minLiPrice: liPrices.length > 0 ? Math.min(...liPrices) : 0,
+        bestPlatformName: mergedOffers[0]?.platformName || prev.bestPlatformName,
+        dr: Math.max(...mergedOffers.map((o) => o.dr || 0), 0),
+        da: Math.max(...mergedOffers.map((o) => o.da || 0), 0),
+        traffic: Math.max(...mergedOffers.map((o) => o.traffic || 0), 0),
+        similarwebTraffic: swMax > 0 ? swMax : undefined,
+        ahrefsTraffic: ahMax > 0 ? ahMax : undefined,
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (b.offers.length !== a.offers.length) return b.offers.length - a.offers.length;
+      return b.dr - a.dr;
+    });
+  }
+
   async function handleSearch(e: React.FormEvent) {
     e.preventDefault();
     if (!canRunSearch) return;
@@ -254,58 +371,226 @@ export function CheckPlatformView({
       return;
     }
 
+    cancelBatchRef.current = false;
     setSearching(true);
     setSearchError('');
     setInventoryNotice('');
+    setBatchProgress(null);
+    setMissingRanks({});
+    const submittedDomains = batchMode
+      ? parsedBatchDomains
+      : queryInput.trim()
+        ? [normalizeDomain(queryInput.trim())].filter((d) => d.length >= 2)
+        : [];
+    setCheckedInputDomains(submittedDomains);
+
     try {
-      const resp = await fetch('/api/platforms/check-site', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: queryInput.trim(),
-          category: categoryFilter.trim(),
-          country: countryFilter.trim(),
-          minDr: Number(minDrFilter) || undefined,
-          maxPrice: Number(maxPriceFilter) || undefined,
-          minTraffic: Number(minTrafficFilter) || undefined,
-          trafficSource,
-          selectedPlatforms: searchScope === 'selected' ? selectedPlatformIds : undefined,
-          secrets: {
-            collaboratorApiKey: collabKey.trim(),
-            linkioApiKey: linkioKey.trim(),
-            linkioAccessMode: secrets.linkioAccessMode,
-            growwerApiKey: growwerKey.trim(),
-            linkwatcherApiKey: linkwatcherKey.trim(),
-            customLookupApis: customApis,
-          },
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Platform check failed');
+      // Chunked batch runner for up to 500 domains (gentle 5-domain chunks prevent timeouts & API 429s)
+      if (batchMode && parsedBatchDomains.length > 5) {
+        const CHUNK_SIZE = 5;
+        const total = parsedBatchDomains.length;
+        const totalBatches = Math.ceil(total / CHUNK_SIZE);
+        let accComparisons: DomainPlatformComparison[] = [];
+        const diagMap = new Map<string, PlatformCheckDiagnostic>();
+        let checkedDomainsList: string[] = [];
+        setComparisons([]);
+        setDiagnostics([]);
+        setHasSearched(true);
+        setResultTab('found');
 
-      const nextComparisons: DomainPlatformComparison[] = Array.isArray(data.comparisons)
-        ? data.comparisons
-        : [];
-      const nextDiagnostics: PlatformCheckDiagnostic[] = Array.isArray(data.diagnostics)
-        ? data.diagnostics
-        : [];
+        for (let i = 0; i < total; i += CHUNK_SIZE) {
+          if (cancelBatchRef.current) {
+            setInventoryNotice(
+              `Stopped after checking ${i} / ${total} domain(s). Keeping ${accComparisons.length} matched result(s).`
+            );
+            break;
+          }
+          const chunk = parsedBatchDomains.slice(i, i + CHUNK_SIZE);
+          checkedDomainsList = [...checkedDomainsList, ...chunk];
+          setCheckedInputDomains(checkedDomainsList);
+          const batchNum = Math.floor(i / CHUNK_SIZE) + 1;
+          setBatchProgress({
+            done: i,
+            total,
+            batch: batchNum,
+            totalBatches,
+            found: accComparisons.length,
+          });
 
-      setComparisons(nextComparisons);
-      setDiagnostics(nextDiagnostics);
+          const res = await runSingleApiBatch(chunk.join('\n'));
+          accComparisons = mergeComparisons(accComparisons, res.comparisons);
+          for (const d of res.diagnostics) {
+            const prev = diagMap.get(d.platformId);
+            if (!prev) {
+              diagMap.set(d.platformId, { ...d });
+            } else {
+              diagMap.set(d.platformId, {
+                ...d,
+                ok: prev.ok || d.ok,
+                matchCount: prev.matchCount + d.matchCount,
+                message: d.ok ? `${prev.matchCount + d.matchCount} total matches across batches` : d.message,
+              });
+            }
+          }
+          setComparisons(accComparisons);
+          setDiagnostics(Array.from(diagMap.values()));
+          setBatchProgress({
+            done: Math.min(total, i + chunk.length),
+            total,
+            batch: batchNum,
+            totalBatches,
+            found: accComparisons.length,
+          });
+
+          if (i + CHUNK_SIZE < total && !cancelBatchRef.current) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
+
+        // Auto-fetch Tranco Top 1M global ranks for all sites NOT found on platform
+        const matchedKeys = accComparisons.map((c) => c.domain.toLowerCase());
+        const missingList = checkedDomainsList.filter(
+          (d) => !matchedKeys.some((m) => m === d || m.includes(d) || d.includes(m))
+        );
+        if (missingList.length > 0) {
+          void fetchMissingDomainRanks(missingList);
+          if (accComparisons.length === 0) setResultTab('missing');
+        }
+        return;
+      }
+
+      const res = await runSingleApiBatch(
+        batchMode && parsedBatchDomains.length > 0 ? parsedBatchDomains.join('\n') : queryInput.trim()
+      );
+      setComparisons(res.comparisons);
+      setDiagnostics(res.diagnostics);
       setHasSearched(true);
 
-      // Automatically open multi-platform price comparison popup when matched on >= 2 platforms
-      const multiMatch = nextComparisons.find((c) => c.offers.length >= 2);
+      const matchedKeys = res.comparisons.map((c) => c.domain.toLowerCase());
+      const missingList = submittedDomains.filter(
+        (d) => !matchedKeys.some((m) => m === d || m.includes(d) || d.includes(m))
+      );
+      if (missingList.length > 0 && batchMode) {
+        void fetchMissingDomainRanks(missingList);
+        if (res.comparisons.length === 0) setResultTab('missing');
+      } else {
+        setResultTab('found');
+      }
+
+      const multiMatch = res.comparisons.find((c) => c.offers.length >= 2);
       if (multiMatch) {
         setSelectedComparison(multiMatch);
-      } else if (!batchMode && queryInput.trim() && nextComparisons.length === 1) {
-        setSelectedComparison(nextComparisons[0]);
+      } else if (!batchMode && queryInput.trim() && res.comparisons.length === 1) {
+        setSelectedComparison(res.comparisons[0]);
       }
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Platform lookup failed');
     } finally {
       setSearching(false);
     }
+  }
+
+  async function fetchMissingDomainRanks(domains: string[]) {
+    if (domains.length === 0) return;
+    setLoadingMissingRanks(true);
+    try {
+      const resp = await fetch('/api/ranks/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domains: domains.slice(0, 500) }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok || !Array.isArray(data.results)) return;
+      const map: typeof missingRanks = {};
+      for (const r of data.results) {
+        map[String(r.domain).toLowerCase()] = {
+          rank: typeof r.rank === 'number' ? r.rank : null,
+          tier: String(r.tier || 'Outside Top 1M'),
+          collabEstimate: String(r.collabEstimate || 'Outside Top 1M'),
+          similarwebUrl: String(
+            r.similarwebUrl || `https://www.similarweb.com/website/${encodeURIComponent(r.domain)}/`
+          ),
+          inTop1M: Boolean(r.inTop1M),
+        };
+      }
+      setMissingRanks((prev) => ({ ...prev, ...map }));
+    } catch {
+      // Keep missing list visible even if rank fetch fails transiently
+    } finally {
+      setLoadingMissingRanks(false);
+    }
+  }
+
+  const missingDomains = useMemo(() => {
+    if (checkedInputDomains.length === 0) return [];
+    const matchedKeys = comparisons.map((c) => c.domain.toLowerCase());
+    return checkedInputDomains.filter(
+      (d) => !matchedKeys.some((m) => m === d || m.includes(d) || d.includes(m))
+    );
+  }, [checkedInputDomains, comparisons]);
+
+  const enrichedMissingRows = useMemo(() => {
+    const rows = missingDomains.map((dom) => {
+      const meta = missingRanks[dom.toLowerCase()];
+      return {
+        domain: dom,
+        rank: meta?.rank ?? null,
+        tier: meta?.tier || (loadingMissingRanks ? 'Loading...' : 'Unchecked'),
+        collabEstimate: meta?.collabEstimate || (loadingMissingRanks ? 'Checking...' : 'Check SW'),
+        similarwebUrl:
+          meta?.similarwebUrl || `https://www.similarweb.com/website/${encodeURIComponent(dom)}/`,
+        inTop1M: Boolean(meta?.inTop1M),
+      };
+    });
+    rows.sort((a, b) => {
+      if (a.rank !== null && b.rank !== null) return a.rank - b.rank;
+      if (a.rank !== null) return -1;
+      if (b.rank !== null) return 1;
+      return a.domain.localeCompare(b.domain);
+    });
+    return rows.filter((row) => {
+      if (missingFilter === 'likely5k') {
+        return row.collabEstimate === 'Very Likely 5K+' || row.collabEstimate === 'Likely 5K+';
+      }
+      if (missingFilter === 'top1m') return row.inTop1M;
+      if (missingFilter === 'outside') return !row.inTop1M && row.rank === null;
+      return true;
+    });
+  }, [missingDomains, missingRanks, loadingMissingRanks, missingFilter]);
+
+  function handleExportMissingCsv() {
+    if (enrichedMissingRows.length === 0) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = ['Domain', 'Status', 'Global Rank (Tranco Top 1M)', 'Tier', 'Collaborator 5K Hint', 'Similarweb URL'];
+    const csvRows = [
+      headers.join(','),
+      ...enrichedMissingRows.map((r) =>
+        [
+          esc(r.domain),
+          esc('Not on Platform'),
+          esc(r.rank ?? 'Outside 1M'),
+          esc(r.tier),
+          esc(r.collabEstimate),
+          esc(r.similarwebUrl),
+        ].join(',')
+      ),
+    ];
+    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `not-on-platform-with-rank-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function handleCopyMissingDomains() {
+    if (enrichedMissingRows.length === 0) return;
+    navigator.clipboard
+      ?.writeText(enrichedMissingRows.map((r) => r.domain).join('\n'))
+      .catch(() => undefined);
+    setCopiedMissing(true);
+    setTimeout(() => setCopiedMissing(false), 1800);
   }
 
   function handleExportResultsCsv() {
@@ -683,24 +968,65 @@ export function CheckPlatformView({
           ) : (
             <div className="space-y-2.5">
               <textarea
-                rows={4}
+                rows={5}
                 value={queryInput}
                 onChange={(e) => setQueryInput(e.target.value)}
-                placeholder={'Paste up to 15 domains (one per line or comma-separated):\nforbesposts.com\ntechjournal.com\nbusinessinsider.com'}
+                placeholder={'Paste up to 500 domains (one per line, comma, or space separated):\nforbesposts.com\ntechjournal.com\nbusinessinsider.com'}
                 className="w-full p-3 border border-slate-200 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-blue-600"
               />
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-xs text-slate-500">
-                  Checks up to 15 domains across selected platforms in parallel.
+                  {parsedBatchDomains.length > 0
+                    ? `${parsedBatchDomains.length} / 500 unique domain(s) detected · auto-runs safely in batches of 5.`
+                    : 'Checks up to 500 domains automatically in gentle batches of 5 (no timeouts or rate-limit drops).'}
                 </span>
-                <button
-                  type="submit"
-                  disabled={searching || !canRunSearch}
-                  className="px-5 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
-                >
-                  {searching ? 'Checking Batch...' : 'Check All Domains'}
-                </button>
+                <div className="flex items-center gap-2">
+                  {searching && batchProgress && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelBatchRef.current = true;
+                      }}
+                      className="px-4 py-2.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 whitespace-nowrap"
+                    >
+                      Stop Batch
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={searching || !canRunSearch}
+                    className="px-5 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {searching
+                      ? batchProgress
+                        ? `Checking ${batchProgress.done}/${batchProgress.total}...`
+                        : 'Checking Batch...'
+                      : parsedBatchDomains.length > 0
+                        ? `Check ${parsedBatchDomains.length} Domain(s)`
+                        : 'Check All Domains'}
+                  </button>
+                </div>
               </div>
+              {batchProgress && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-600 font-mono">
+                    <span>
+                      Batch {batchProgress.batch}/{batchProgress.totalBatches} · {batchProgress.done}/{batchProgress.total} checked
+                    </span>
+                    <span className="text-emerald-700 font-semibold">
+                      {batchProgress.found} matched
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.round((batchProgress.done / Math.max(1, batchProgress.total)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1011,7 +1337,7 @@ export function CheckPlatformView({
               Search any domain above to check availability and compare Guest Post &amp; Link Insertion rates side-by-side across Collaborator.pro, Linkio, Growwer, Linkwatcher, and custom MCP APIs.
             </p>
           </div>
-        ) : comparisons.length === 0 ? (
+        ) : comparisons.length === 0 && missingDomains.length === 0 ? (
           <div className="p-12 text-center">
             <h3 className="text-sm font-semibold text-slate-900">
               No matching sites returned by your connected platforms
@@ -1022,20 +1348,179 @@ export function CheckPlatformView({
           </div>
         ) : (
           <div className="overflow-x-auto">
+            {/* Split Tab Bar: Found on Platform vs Not on Platform (with Global Rank) */}
             <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs font-medium text-slate-700">
-                Found <strong className="font-mono tabular-nums">{comparisons.length}</strong>{' '}
-                website(s) matching your query &amp; filters
-              </span>
-              <button
-                type="button"
-                onClick={handleExportResultsCsv}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Export CSV ({comparisons.length})
-              </button>
+              <div className="inline-flex bg-slate-200/70 p-1 rounded-lg text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => setResultTab('found')}
+                  className={`px-3 py-1.5 rounded-md ${
+                    resultTab === 'found'
+                      ? 'bg-white text-emerald-700 shadow-sm font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Found on Platform ({comparisons.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResultTab('missing')}
+                  className={`px-3 py-1.5 rounded-md ${
+                    resultTab === 'missing'
+                      ? 'bg-white text-blue-700 shadow-sm font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Not on Platform ({missingDomains.length})
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {resultTab === 'found' ? (
+                  <button
+                    type="button"
+                    disabled={comparisons.length === 0}
+                    onClick={handleExportResultsCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Found CSV ({comparisons.length})
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={loadingMissingRanks || missingDomains.length === 0}
+                      onClick={() => void fetchMissingDomainRanks(missingDomains)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingMissingRanks ? 'animate-spin' : ''}`} />
+                      {loadingMissingRanks ? 'Ranking...' : 'Refresh Ranks'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={enrichedMissingRows.length === 0}
+                      onClick={handleCopyMissingDomains}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      {copiedMissing ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedMissing ? 'Copied' : 'Copy List'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={enrichedMissingRows.length === 0}
+                      onClick={handleExportMissingCsv}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export Missing + Rank CSV ({enrichedMissingRows.length})
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
+
+            {resultTab === 'missing' ? (
+              <div>
+                <div className="px-4 py-2.5 bg-white border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="inline-flex border border-slate-200 rounded-lg overflow-hidden">
+                    {[
+                      { id: 'all', label: 'All Missing' },
+                      { id: 'likely5k', label: 'Likely 5K+' },
+                      { id: 'top1m', label: 'Top 1M' },
+                      { id: 'outside', label: 'Outside 1M' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setMissingFilter(f.id as typeof missingFilter)}
+                        className={`px-2.5 py-1 ${
+                          missingFilter === f.id
+                            ? 'bg-slate-900 text-white font-medium'
+                            : 'bg-white text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Global Rank from Tranco Top 1M · sorted best rank first
+                  </span>
+                </div>
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
+                      <th className="py-2.5 px-4">Global Rank</th>
+                      <th className="py-2.5 px-4">Domain (Not on Platform)</th>
+                      <th className="py-2.5 px-4">Tier</th>
+                      <th className="py-2.5 px-4">Collaborator 5K Hint</th>
+                      <th className="py-2.5 px-4 text-right">Verify</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {enrichedMissingRows.map((row) => (
+                      <tr key={row.domain} className="hover:bg-slate-50/80">
+                        <td className="py-2.5 px-4 font-mono tabular-nums font-semibold text-slate-900">
+                          {row.rank !== null ? `#${row.rank.toLocaleString()}` : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono font-medium text-slate-900">
+                          {row.domain}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600">{row.tier}</td>
+                        <td className="py-2.5 px-4">
+                          <span
+                            className={`px-2 py-0.5 text-[11px] font-medium rounded border ${
+                              row.collabEstimate === 'Very Likely 5K+'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : row.collabEstimate === 'Likely 5K+'
+                                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                  : row.collabEstimate.includes('Borderline')
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-slate-50 text-slate-500 border-slate-200'
+                            }`}
+                          >
+                            {row.collabEstimate}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          <a
+                            href={row.similarwebUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            Open SW
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                    {enrichedMissingRows.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-slate-400">
+                          {missingDomains.length === 0
+                            ? 'Every checked domain was found on the selected platform(s)!'
+                            : 'No missing domains match this rank filter.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : comparisons.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                No checked sites were found on the selected platform(s). Switch to{' '}
+                <button
+                  type="button"
+                  onClick={() => setResultTab('missing')}
+                  className="text-blue-700 font-semibold hover:underline"
+                >
+                  Not on Platform ({missingDomains.length})
+                </button>{' '}
+                to view their Global Ranks &amp; export CSV.
+              </div>
+            ) : (
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
@@ -1126,6 +1611,7 @@ export function CheckPlatformView({
                 })}
               </tbody>
             </table>
+            )}
           </div>
         )}
       </div>

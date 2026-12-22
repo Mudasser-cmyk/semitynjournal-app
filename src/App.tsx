@@ -1071,7 +1071,7 @@ export default function App() {
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
     { id: 'discover', label: 'Platform Finder', icon: Compass },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
-    { id: 'health', label: 'Domain Health', icon: ShieldCheck },
+    { id: 'health', label: 'Rank & Health', icon: ShieldCheck },
     { id: 'portal', label: 'Client Portal', icon: Share2 },
     { id: 'analytics', label: 'Analytics & Sync', icon: BarChart3 },
     { id: 'agency', label: 'Agency Hub', icon: SlidersHorizontal },
@@ -1090,7 +1090,7 @@ export default function App() {
     platforms: 'Platforms & Duplicate Rules',
     discover: 'Platform Finder & Daily Discovery',
     campaigns: 'Campaign Runner',
-    health: 'Domain Health & Quality Check',
+    health: 'Bulk Global Rank (Top 1M) & Domain Health',
     portal: 'Client Portal & Pitch Lists',
     analytics: 'Analytics, Profit & Auto-Sync',
     agency: 'Agency Hub (Guardrails, Alerts, Team, Jobs & AI)',
@@ -1409,6 +1409,7 @@ export default function App() {
 
           {section === 'discover' && (
             <PlatformFinderView
+              uid={user.uid}
               syncToken={syncToken}
               platforms={platforms}
               secrets={secrets}

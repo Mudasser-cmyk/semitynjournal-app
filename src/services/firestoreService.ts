@@ -18,7 +18,10 @@ import type {
   AuditLogEntry,
   CampaignQueueItem,
   CampaignRun,
+  CustomFootprint,
   CustomLookupApiConfig,
+  DiscoveredPlatformLead,
+  DiscoveryLeadStatus,
   GeminiApiKeyConfig,
   MarketplaceOrderBatch,
   PitchList,
@@ -1542,5 +1545,305 @@ export async function deletePitchList(shareId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+const VALID_LEAD_STATUSES = new Set<DiscoveryLeadStatus>([
+  'new',
+  'testing',
+  'approved',
+  'bulk_ready',
+  'rejected',
+]);
+
+function makeDomainDocId(domain: string): string {
+  const clean = normalizeDomain(domain).replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+  return `lead_${clean || makeDocId('x')}`.slice(0, 120);
+}
+
+function sanitizeLeadPayload(
+  uid: string,
+  lead: Omit<DiscoveredPlatformLead, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+) {
+  const dom = normalizeDomain(lead.domain || lead.url);
+  const safeUrl = /^https?:\/\//i.test(String(lead.url || '').trim())
+    ? clampStr(lead.url, 600)
+    : `https://${dom}`;
+  const status: DiscoveryLeadStatus = VALID_LEAD_STATUSES.has(lead.status) ? lead.status : 'new';
+  const source: 'ai_search' | 'inspector' | 'manual' =
+    lead.source === 'inspector' || lead.source === 'manual' ? lead.source : 'ai_search';
+  const roles = Array.isArray(lead.roles)
+    ? lead.roles.map((r) => clampStr(r, 40)).filter(Boolean).slice(0, 10)
+    : [];
+
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    name: clampStr(lead.name || dom || 'Platform', 120) || 'Platform',
+    domain: clampStr(dom, 200),
+    url: safeUrl,
+    country: clampStr(lead.country || 'Global', 80),
+    roles: roles.length > 0 ? roles : ['Publisher'],
+    verification: clampStr(lead.verification || 'Unknown', 80),
+    uploadType: clampStr(lead.uploadType || 'Unknown', 60),
+    aiVisibility: clampStr(lead.aiVisibility || 'Medium', 40),
+    howToAdd: clampStr(lead.howToAdd || '', 500),
+    footprintMatched: clampStr(lead.footprintMatched || '', 200),
+    caution: clampStr(lead.caution || '', 400),
+    status,
+    source,
+    discoveredAt: clampStr(lead.discoveredAt || new Date().toISOString().slice(0, 10), 32),
+  };
+
+  if (lead.signupUrl && /^https?:\/\//i.test(lead.signupUrl.trim())) {
+    payload.signupUrl = clampStr(lead.signupUrl, 600);
+  }
+  if (typeof lead.aiBotsAllowed === 'boolean') {
+    payload.aiBotsAllowed = lead.aiBotsAllowed;
+  }
+  if (typeof lead.trustScore === 'number' && Number.isFinite(lead.trustScore)) {
+    payload.trustScore = Math.round(clampNum(lead.trustScore, 0, 100));
+  }
+  if (typeof lead.opportunityScore === 'number' && Number.isFinite(lead.opportunityScore)) {
+    payload.opportunityScore = Math.round(clampNum(lead.opportunityScore, 0, 100));
+  }
+  if (typeof lead.payoutMethods === 'string' && lead.payoutMethods.trim()) {
+    payload.payoutMethods = clampStr(lead.payoutMethods, 200);
+  }
+  if (typeof lead.commissionNote === 'string' && lead.commissionNote.trim()) {
+    payload.commissionNote = clampStr(lead.commissionNote, 160);
+  }
+  if (typeof lead.notes === 'string') {
+    payload.notes = clampStr(lead.notes, 1000);
+  }
+
+  return payload;
+}
+
+export async function fetchDiscoveredPlatforms(uid: string): Promise<DiscoveredPlatformLead[]> {
+  const path = `users/${uid}/discoveredPlatforms`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'discoveredPlatforms'),
+      where('ownerId', '==', uid),
+      limit(250)
+    );
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<DiscoveredPlatformLead, 'id'>) }))
+      .sort((a, b) => {
+        const ta = (a.updatedAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.updatedAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        if (tb !== ta) return tb - ta;
+        return String(b.discoveredAt || '').localeCompare(String(a.discoveredAt || ''));
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveDiscoveredPlatform(
+  uid: string,
+  lead: Omit<DiscoveredPlatformLead, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  existingId?: string
+): Promise<DiscoveredPlatformLead> {
+  const id = existingId && /^[a-zA-Z0-9_-]{1,128}$/.test(existingId) ? existingId : makeDomainDocId(lead.domain || lead.url);
+  const path = `users/${uid}/discoveredPlatforms/${id}`;
+  const ref = doc(db, 'users', uid, 'discoveredPlatforms', id);
+  const payload = sanitizeLeadPayload(uid, lead);
+  if (String(payload.domain || '').length < 3) {
+    throw new Error('Valid domain is required.');
+  }
+
+  try {
+    const snap = await getDoc(ref);
+    trackFirestoreUsage('read', 1, 'other');
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    trackFirestoreUsage('write', 1, 'other');
+    return {
+      id,
+      ...(payload as Omit<DiscoveredPlatformLead, 'id'>),
+      updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveDiscoveredPlatformsBatch(
+  uid: string,
+  leads: Array<Omit<DiscoveredPlatformLead, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>
+): Promise<DiscoveredPlatformLead[]> {
+  if (leads.length === 0) return [];
+  const path = `users/${uid}/discoveredPlatforms`;
+  const saved: DiscoveredPlatformLead[] = [];
+  const capped = leads.slice(0, 40);
+  try {
+    const existingSnap = await getDocs(
+      query(
+        collection(db, 'users', uid, 'discoveredPlatforms'),
+        where('ownerId', '==', uid),
+        limit(250)
+      )
+    );
+    trackFirestoreUsage('read', Math.max(1, existingSnap.size), 'other');
+    const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+    const batch = writeBatch(db);
+    let writeCount = 0;
+
+    for (const lead of capped) {
+      const payload = sanitizeLeadPayload(uid, lead);
+      if (String(payload.domain || '').length < 3) continue;
+      const id = makeDomainDocId(String(payload.domain));
+      if (existingIds.has(id)) continue;
+      existingIds.add(id);
+      const ref = doc(db, 'users', uid, 'discoveredPlatforms', id);
+      batch.set(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      saved.push({
+        id,
+        ...(payload as Omit<DiscoveredPlatformLead, 'id'>),
+        updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+      });
+      writeCount += 1;
+    }
+
+    if (writeCount > 0) {
+      await batch.commit();
+      trackFirestoreUsage('write', writeCount, 'other');
+    }
+    return saved;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateDiscoveredPlatformLead(
+  uid: string,
+  lead: DiscoveredPlatformLead,
+  patch: Partial<Pick<DiscoveredPlatformLead, 'status' | 'notes' | 'payoutMethods' | 'commissionNote'>>
+): Promise<DiscoveredPlatformLead> {
+  const path = `users/${uid}/discoveredPlatforms/${lead.id}`;
+  const ref = doc(db, 'users', uid, 'discoveredPlatforms', lead.id);
+  const nextStatus: DiscoveryLeadStatus =
+    patch.status && VALID_LEAD_STATUSES.has(patch.status) ? patch.status : lead.status;
+  const updateFields: Record<string, unknown> = {
+    status: nextStatus,
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof patch.notes === 'string') {
+    updateFields.notes = clampStr(patch.notes, 1000);
+  }
+  if (typeof patch.payoutMethods === 'string') {
+    updateFields.payoutMethods = clampStr(patch.payoutMethods, 200);
+  }
+  if (typeof patch.commissionNote === 'string') {
+    updateFields.commissionNote = clampStr(patch.commissionNote, 160);
+  }
+
+  try {
+    await updateDoc(ref, updateFields);
+    trackFirestoreUsage('write', 1, 'other');
+    return {
+      ...lead,
+      status: nextStatus,
+      notes: typeof patch.notes === 'string' ? clampStr(patch.notes, 1000) : lead.notes,
+      payoutMethods:
+        typeof patch.payoutMethods === 'string'
+          ? clampStr(patch.payoutMethods, 200)
+          : lead.payoutMethods,
+      commissionNote:
+        typeof patch.commissionNote === 'string'
+          ? clampStr(patch.commissionNote, 160)
+          : lead.commissionNote,
+      updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeDiscoveredPlatform(uid: string, leadId: string): Promise<void> {
+  const path = `users/${uid}/discoveredPlatforms/${leadId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'discoveredPlatforms', leadId));
+    trackFirestoreUsage('delete', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchCustomFootprints(uid: string): Promise<CustomFootprint[]> {
+  const path = `users/${uid}/customFootprints`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'customFootprints'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<CustomFootprint, 'id'>) }))
+      .sort((a, b) => {
+        const ta = (a.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        return tb - ta;
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveCustomFootprint(
+  uid: string,
+  draft: { label: string; query: string; country: string }
+): Promise<CustomFootprint> {
+  const id = makeDocId('fp');
+  const path = `users/${uid}/customFootprints/${id}`;
+  const payload = {
+    ownerId: uid,
+    label: clampStr(draft.label || 'Custom Footprint', 120) || 'Custom Footprint',
+    query: clampStr(draft.query, 500),
+    country: clampStr(draft.country || 'Global', 80),
+  };
+  if (!payload.query) {
+    throw new Error('Footprint query cannot be empty.');
+  }
+  try {
+    await setDoc(doc(db, 'users', uid, 'customFootprints', id), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'other');
+    return { id, ...payload, createdAt: { seconds: Math.floor(Date.now() / 1000) } };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function removeCustomFootprint(uid: string, fpId: string): Promise<void> {
+  const path = `users/${uid}/customFootprints/${fpId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'customFootprints', fpId));
+    trackFirestoreUsage('delete', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 
 

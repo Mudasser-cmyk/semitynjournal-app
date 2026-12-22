@@ -365,6 +365,61 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidDiscoveredPlatform(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'domain', 'url', 'country', 'roles',
+          'verification', 'uploadType', 'aiVisibility', 'howToAdd',
+          'footprintMatched', 'caution', 'status', 'source',
+          'discoveredAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'domain', 'url', 'signupUrl', 'country', 'roles',
+          'verification', 'uploadType', 'aiVisibility', 'aiBotsAllowed', 'howToAdd',
+          'footprintMatched', 'caution', 'status', 'trustScore', 'opportunityScore',
+          'payoutMethods', 'commissionNote', 'notes', 'source',
+          'discoveredAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 200
+        && data.url is string && data.url.size() >= 4 && data.url.size() <= 600
+        && (!('signupUrl' in data) || (data.signupUrl is string && data.signupUrl.size() <= 600))
+        && data.country is string && data.country.size() <= 80
+        && data.roles is list && data.roles.size() <= 10 && (data.roles.size() == 0 || data.roles[0] is string)
+        && data.verification is string && data.verification.size() <= 80
+        && data.uploadType is string && data.uploadType.size() <= 60
+        && data.aiVisibility is string && data.aiVisibility.size() <= 40
+        && (!('aiBotsAllowed' in data) || data.aiBotsAllowed is bool)
+        && data.howToAdd is string && data.howToAdd.size() <= 500
+        && data.footprintMatched is string && data.footprintMatched.size() <= 200
+        && data.caution is string && data.caution.size() <= 400
+        && data.status in ['new', 'testing', 'approved', 'bulk_ready', 'rejected']
+        && (!('trustScore' in data) || ((data.trustScore is int || data.trustScore is float) && data.trustScore >= 0 && data.trustScore <= 100))
+        && (!('opportunityScore' in data) || ((data.opportunityScore is int || data.opportunityScore is float) && data.opportunityScore >= 0 && data.opportunityScore <= 100))
+        && (!('payoutMethods' in data) || (data.payoutMethods is string && data.payoutMethods.size() <= 200))
+        && (!('commissionNote' in data) || (data.commissionNote is string && data.commissionNote.size() <= 160))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.source in ['ai_search', 'inspector', 'manual']
+        && data.discoveredAt is string && data.discoveredAt.size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomFootprint(data, userId) {
+      return data.keys().hasAll(['ownerId', 'label', 'query', 'country', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'label', 'query', 'country', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.query is string && data.query.size() >= 1 && data.query.size() <= 500
+        && data.country is string && data.country.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // User profile workspace
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -609,6 +664,56 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      // Discovered Platform Leads Pipeline
+      match /discoveredPlatforms/{leadId} {
+        allow get: if isOwner(userId) && isValidId(leadId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(leadId)
+          && userDocExists(userId)
+          && isValidDiscoveredPlatform(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(leadId)
+          && userDocExists(userId)
+          && isValidDiscoveredPlatform(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().domain == existing().domain
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'url', 'signupUrl', 'country', 'roles', 'verification',
+            'uploadType', 'aiVisibility', 'aiBotsAllowed', 'howToAdd',
+            'footprintMatched', 'caution', 'status', 'trustScore', 'opportunityScore',
+            'payoutMethods', 'commissionNote', 'notes', 'source', 'discoveredAt', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(leadId);
+      }
+
+      // Saved Custom Search Footprints
+      match /customFootprints/{fpId} {
+        allow get: if isOwner(userId) && isValidId(fpId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(fpId)
+          && userDocExists(userId)
+          && isValidCustomFootprint(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(fpId)
+          && userDocExists(userId)
+          && isValidCustomFootprint(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'label', 'query', 'country', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(fpId);
       }
     }
 

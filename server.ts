@@ -22,6 +22,8 @@ import {
   runMultiPlatformCheck,
   testCollaboratorToken,
 } from './server/platformChecker.ts';
+import { inspectPortalUrl } from './server/portalInspector.ts';
+import { lookupBulkGlobalRanks } from './server/rankChecker.ts';
 import {
   buildDeterministicOpportunities,
   cancelJob,
@@ -3450,22 +3452,106 @@ async function createApp() {
     }
   });
 
+  app.post('/api/ranks/bulk', async (req, res) => {
+    try {
+      const rawDomains: string[] = Array.isArray(req.body?.domains)
+        ? req.body.domains.map((d: unknown) => String(d || '').trim()).filter(Boolean)
+        : typeof req.body?.domains === 'string'
+          ? req.body.domains
+              .split(/[\r\n,\s;]+/)
+              .map((d: string) => d.trim())
+              .filter(Boolean)
+          : [];
+      if (rawDomains.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Please paste at least 1 domain.' });
+      }
+      const data = await lookupBulkGlobalRanks(rawDomains);
+      res.json(data);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Bulk rank lookup failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
   // 27. Live Platform Finder (Google Search grounded discovery via Gemini Interactions API)
+  app.post('/api/platforms/inspect', async (req, res) => {
+    try {
+      const rawUrl = String(req.body?.url || '').trim().slice(0, 600);
+      if (!rawUrl) {
+        return res.status(400).json({ ok: false, error: 'Please enter a website URL to inspect.' });
+      }
+      const result = await inspectPortalUrl(rawUrl);
+      res.json({ ok: true, result });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Portal inspection failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/platforms/inspect-batch', async (req, res) => {
+    try {
+      const rawUrls: string[] = Array.isArray(req.body?.urls)
+        ? req.body.urls
+            .map((u: unknown) => String(u || '').trim())
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+      if (rawUrls.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Provide 1 to 8 URLs to inspect.' });
+      }
+      const uniqueUrls = Array.from(new Set(rawUrls)).slice(0, 8);
+      const results = await Promise.all(uniqueUrls.map((u) => inspectPortalUrl(u)));
+      results.sort((a, b) => b.opportunityScore - a.opportunityScore || b.trustScore - a.trustScore);
+      res.json({ ok: true, results });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Batch inspection failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
   app.post('/api/platforms/discover', async (req, res) => {
     try {
       const country = String(req.body?.country || 'Global').trim().slice(0, 80);
+      const countriesInput: string[] = Array.isArray(req.body?.countries)
+        ? req.body.countries
+            .map((c: unknown) => String(c || '').trim().slice(0, 60))
+            .filter(Boolean)
+            .slice(0, 4)
+        : [];
+      const targetRegions = countriesInput.length > 0 ? countriesInput.join(', ') : country;
       const roleFocus = String(req.body?.roleFocus || 'any').trim().slice(0, 60);
-      const verificationFocus = String(req.body?.verificationFocus || 'easy').trim().slice(0, 60);
+      const verificationFocus = String(req.body?.verificationFocus || 'no_admin').trim().slice(0, 60);
       const uploadFocus = String(req.body?.uploadFocus || 'any').trim().slice(0, 60);
+      const discoveryMode = String(req.body?.discoveryMode || 'hidden').trim().slice(0, 40);
+      const freshness = String(req.body?.freshness || 'any').trim().slice(0, 20);
+      const competitorDomain = normalizeDomain(String(req.body?.competitorDomain || '').slice(0, 120));
       const customKeyword = String(req.body?.customKeyword || '').trim().slice(0, 120);
       const excludeDomains: string[] = Array.isArray(req.body?.excludeDomains)
-        ? req.body.excludeDomains.map((d: unknown) => normalizeDomain(String(d || ''))).filter(Boolean).slice(0, 80)
+        ? req.body.excludeDomains.map((d: unknown) => normalizeDomain(String(d || ''))).filter(Boolean).slice(0, 120)
         : [];
+
+      const modeInstruction =
+        discoveryMode === 'bulk'
+          ? 'Focus heavily on marketplaces that advertise Bulk CSV/Excel/XLSX website uploads or multi-domain import templates for publishers.'
+          : discoveryMode === 'contributor'
+            ? 'Focus heavily on portals offering self-serve Author, Contributor, Columnist, or Guest Writer accounts where users can publish/list sites fast.'
+            : discoveryMode === 'new_launches'
+              ? 'Focus on newer, recently launched (2024-2026) underrated guest-post / link-building marketplaces and SaaS publisher portals that big lists miss.'
+              : discoveryMode === 'competitors' && competitorDomain
+                ? `Focus on lesser-known alternatives, regional competitors, and portals similar to ${competitorDomain}.`
+                : 'Focus on hidden, underrated, lesser-known publisher/webmaster/author portals using phrases like "add your portal", "add your website", "submit your domain", or local equivalents.';
+
+      const freshnessLine =
+        freshness === 'week'
+          ? 'Freshness: Strongly prioritize newly launched or recently discussed portals (very recent web results).'
+          : freshness === 'month'
+            ? 'Freshness: Prioritize active portals with recent updates, launches, or community mentions.'
+            : '';
 
       const { syncToken, inlineKeys } = getGeminiCallContext(req);
       const promptLines = [
         `Search the web RIGHT NOW for REAL, lesser-known, newer, or underrated guest post / link insertion / publisher / webmaster / author / contributor marketplaces where website owners can list or submit websites to sell guest posts, sponsored articles, or backlinks.`,
-        `Target Country/Region: ${country}.`,
+        `Target Country/Regions: ${targetRegions}.`,
         `Role Focus: ${roleFocus === 'any' ? 'Publisher, Webmaster, Author, or Contributor' : roleFocus}.`,
         `Verification Preference: ${
           verificationFocus === 'no_admin'
@@ -3481,11 +3567,13 @@ async function createApp() {
               ? 'Single website submission portals'
               : 'Both Bulk CSV/Excel and single-site submission'
         }.`,
+        modeInstruction,
+        freshnessLine,
         customKeyword ? `Extra Footprint / Topic Hint: ${customKeyword}.` : '',
         excludeDomains.length > 0
-          ? `DO NOT include these already-known domains: ${excludeDomains.slice(0, 45).join(', ')}.`
+          ? `DO NOT include these already-known domains: ${excludeDomains.slice(0, 60).join(', ')}.`
           : '',
-        `Also check whether each platform appears indexed and readable on the public web/AI search.`,
+        `Also check whether each platform appears indexed and readable on the public web/AI search, and mention any known payout method (PayPal/Wise/Stripe/Payoneer/Crypto) if visible.`,
         `Return ONLY a valid JSON object (no markdown commentary outside JSON) with this exact shape:`,
         `{`,
         `  "platforms": [`,
@@ -3493,19 +3581,21 @@ async function createApp() {
         `      "name": "Platform Name",`,
         `      "domain": "example.com",`,
         `      "url": "https://example.com/...",`,
+        `      "signupUrl": "https://example.com/publisher-signup (or empty string)",`,
         `      "country": "Global / Germany / UK / etc.",`,
         `      "roles": ["Publisher", "Author"],`,
         `      "verification": "No Admin Gate | Light / Self-Serve | Email/Meta/DNS | Manual Review",`,
         `      "uploadType": "Bulk CSV/XLSX | Single Form | Both | Unknown",`,
         `      "aiVisibility": "High | Medium | Low",`,
-        `      "howToAdd": "Short 1-line note on where to add a site/portal (e.g. /add-website, contributor signup)",`,
+        `      "payoutMethods": "PayPal, Wise (or empty string)",`,
+        `      "howToAdd": "Short 1-line note on where to add a site/portal",`,
         `      "footprintMatched": "add your website / become a publisher / contributor / etc.",`,
         `      "caution": "Short honest note if low-quality/risky or empty string"`,
         `    }`,
         `  ],`,
         `  "searchNotes": "Brief 1-sentence note on what search queries surfaced the best matches"`,
         `}`,
-        `Return 6 to 10 REAL verified platforms found via search. Never invent fake domains.`,
+        `Return 6 to 12 REAL verified platforms found via search (spread across the requested countries if multiple). Never invent fake domains.`,
       ].filter(Boolean);
 
       const { result: interaction, keyUsedLabel } = await runGeminiWithFailover(
@@ -3570,20 +3660,24 @@ async function createApp() {
             : dom
               ? `https://${dom}`
               : '';
+          const rawSignup = String(item.signupUrl || '').trim();
+          const safeSignup = /^https?:\/\//i.test(rawSignup) ? rawSignup.slice(0, 500) : '';
           return {
             name: String(item.name || dom || 'Platform').slice(0, 100),
             domain: dom,
             url: safeUrl.slice(0, 400),
-            country: String(item.country || country).slice(0, 60),
+            signupUrl: safeSignup,
+            country: String(item.country || targetRegions).slice(0, 60),
             roles: Array.isArray(item.roles)
-              ? item.roles.map((r) => String(r || '').slice(0, 30)).filter(Boolean).slice(0, 4)
+              ? item.roles.map((r) => String(r || '').slice(0, 30)).filter(Boolean).slice(0, 5)
               : ['Publisher'],
             verification: String(item.verification || 'Unknown').slice(0, 80),
             uploadType: String(item.uploadType || 'Unknown').slice(0, 50),
             aiVisibility: String(item.aiVisibility || 'Medium').slice(0, 30),
+            payoutMethods: String(item.payoutMethods || '').slice(0, 160),
             howToAdd: String(item.howToAdd || '').slice(0, 240),
-            footprintMatched: String(item.footprintMatched || '').slice(0, 100),
-            caution: String(item.caution || '').slice(0, 200),
+            footprintMatched: String(item.footprintMatched || '').slice(0, 120),
+            caution: String(item.caution || '').slice(0, 240),
           };
         })
         .filter((p) => {
@@ -3595,13 +3689,19 @@ async function createApp() {
       res.json({
         ok: true,
         platforms,
-        sources: Array.from(sourcesMap.values()).slice(0, 20),
+        sources: Array.from(sourcesMap.values()).slice(0, 24),
         searchNotes: String(parsed.searchNotes || '').slice(0, 400),
         keyUsedLabel,
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Platform discovery failed';
-      res.status(500).json({ ok: false, error: msg });
+      const isQuota = /429|quota|rate.?limit/i.test(msg);
+      res.status(isQuota ? 429 : 500).json({
+        ok: false,
+        error: isQuota
+          ? 'Gemini API quota reached (429). Add an active backup key in API & Quotas, or use the Live URL Inspector & 5-Engine Footprints tabs (0 AI credits).'
+          : msg,
+      });
     }
   });
 

@@ -14,9 +14,9 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   const manifest = {
     manifest_version: 3,
     name: 'SemitynJournal — Multi-Platform Publisher Auto-Uploader',
-    version: '3.2.7',
+    version: '3.2.8',
     description:
-      'Human-like AI auto-uploader with exact Linkio 3-page flow, auto-skip for already-added sites across all platforms, live Sample Post URL fetcher, React-safe input/select/click engine, and Step-2 Again-Add resume.',
+      'Human-like AI auto-uploader with exact Linkio 3-page & Prensalink multi-page flows, auto-skip for already-added sites, live Sample Post URL fetcher, React-safe input/select/click engine, and Step-2 Again-Add resume.',
     permissions: ['activeTab', 'scripting', 'storage', 'tabs'],
     host_permissions: ['https://*/*', 'http://*/*'],
     background: {
@@ -53,7 +53,7 @@ export async function buildChromeExtensionZip(options: ExtensionBuildOptions): P
   <div class="shell">
     <header class="header">
       <div>
-        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.7</span></div>
+        <div class="brand">SemitynJournal <span style="font-size:10px;font-weight:600;color:#1d4ed8;vertical-align:middle;">v3.2.8</span></div>
         <div class="sub" id="profileTag">Extension Bridge</div>
       </div>
       <span class="conn-badge" id="connStatus">Ready</span>
@@ -875,6 +875,7 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
 
   let result = null;
   let hopCount = 0;
+  let platformStage = '';
 
   try {
     wizardCheckpoints.delete(tabId);
@@ -890,6 +891,7 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
           selectors: slice.platform?.selectors || {},
           automationSteps: steps,
           startStepIndex,
+          platformStage,
           isAgainAdd,
           autoSave,
           allowExisting,
@@ -901,12 +903,17 @@ async function processNextForPlatform(platformId, tabId, autoSave, allowExisting
         const cp = wizardCheckpoints.get(tabId);
         const hopMsg = String(hopErr?.message || '');
         const likelyNavigation = /port closed|receiving end|back\\/forward|navigat|frame/i.test(hopMsg);
-        if (cp && cp.itemId === next.id && cp.nextStepIndex > startStepIndex && cp.nextStepIndex < steps.length && likelyNavigation) {
-          startStepIndex = cp.nextStepIndex;
+        const hasStageHop = Boolean(cp && cp.itemId === next.id && cp.platformStage && likelyNavigation);
+        const hasStepHop = Boolean(cp && cp.itemId === next.id && cp.nextStepIndex > startStepIndex && cp.nextStepIndex < steps.length && likelyNavigation);
+        if (hasStageHop || hasStepHop) {
+          if (cp.platformStage) platformStage = cp.platformStage;
+          if (cp.nextStepIndex > startStepIndex) startStepIndex = cp.nextStepIndex;
           wizardCheckpoints.delete(tabId);
           await setAutoRunState({
             currentDomain: dom,
-            statusText: 'Continuing ' + dom + ' on Step ' + (startStepIndex + 1) + '...'
+            statusText: cp.platformStage
+              ? ('Continuing ' + dom + ' (' + cp.platformStage + ')...')
+              : ('Continuing ' + dom + ' on Step ' + (startStepIndex + 1) + '...')
           });
           await waitForTabComplete(tabId, 12000);
           continue;
@@ -1049,6 +1056,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       wizardCheckpoints.set(tId, {
         itemId: msg.itemId || '',
         nextStepIndex: Number(msg.nextStepIndex) || 0,
+        platformStage: String(msg.platformStage || ''),
       });
     }
     sendResponse({ ok: true });
@@ -4048,6 +4056,52 @@ loadLocalState();
           }
         }
 
+        // Exact Prensalink Multi-Page Publisher Automator (New Media -> Step 2 LI EUR -> Go to My Media -> + New Media)
+        const isPrensalinkPage = /prensalink\\.com$/i.test(location.hostname) ||
+          location.hostname.toLowerCase().includes('prensalink.') ||
+          String(msg.platformSlug || '').toLowerCase().includes('prensalink') ||
+          String(msg.platformName || '').toLowerCase().includes('prensalink');
+        if (isPrensalinkPage) {
+          const plRes = await runPrensalinkExactFlow({
+            site,
+            platformId,
+            autoSave: Boolean(msg.autoSave),
+            allowExisting: Boolean(msg.allowExisting),
+            platformStage: String(msg.platformStage || '')
+          });
+          if (plRes && plRes.handled) {
+            if (plRes.alreadyExists) {
+              const dupNote = plRes.message || 'Already added on Prensalink';
+              showPageToast('Skipped (already added): ' + (site.domain || 'Site'), false);
+              sendResponse({
+                ok: true,
+                alreadyExists: true,
+                message: dupNote,
+                stepsExecuted: plRes.stepsExecuted || 1,
+                stepsTotal: plRes.stepsTotal || 3
+              });
+              return;
+            }
+            if (plRes.ok) {
+              showPageToast((site.domain || 'Site') + ' added on Prensalink!', false);
+              sendResponse({
+                ok: true,
+                clickedSubmit: Boolean(plRes.clickedSubmit),
+                stepsExecuted: plRes.stepsExecuted || 3,
+                stepsTotal: plRes.stepsTotal || 3
+              });
+              return;
+            }
+            showPageToast('Prensalink: ' + (plRes.error || 'Step needs check'), true);
+            sendResponse({
+              ok: false,
+              needsManualReview: Boolean(plRes.needsManualReview),
+              error: plRes.error || 'Prensalink flow stopped'
+            });
+            return;
+          }
+        }
+
         let clickedSubmit = false;
         let blockedErr = '';
         let stepsExecuted = 0;
@@ -5422,10 +5476,731 @@ loadLocalState();
 
     return { handled: false };
   }
+
+  // === Dedicated Exact Multi-Page Prensalink Publisher Automator ===
+  const PRENSALINK_CONTACT_EMAIL = 'mudasser.amant@gmail.com';
+  const PRENSALINK_COMMENT = 'Maximum 20% allow for plagiarism and AI, Grammar score should be minimum 85%';
+
+  function convertToWholeEur(amount, currency) {
+    const n = Number(amount) || 0;
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    const cur = String(currency || 'USD').trim().toUpperCase();
+    if (cur === 'EUR') return Math.max(1, Math.round(n));
+    const rates = { USD: 1, EUR: 0.92, GBP: 0.79, CAD: 1.38, AUD: 1.52 };
+    const fromRate = rates[cur] || 1;
+    const inUsd = n / fromRate;
+    return Math.max(1, Math.round(inUsd * 0.92));
+  }
+
+  function normalizePrensalinkLanguageCandidates(rawLang) {
+    const low = String(rawLang || '').trim().toLowerCase();
+    const map = [
+      [['english', 'en'], ['English', 'ENGLISH']],
+      [['spanish', 'espanol', 'español', 'es'], ['Spanish', 'SPANISH', 'Español']],
+      [['german', 'deutsch', 'de'], ['German', 'GERMAN', 'Deutsch']],
+      [['french', 'francais', 'français', 'fr'], ['French', 'FRENCH', 'Français']],
+      [['italian', 'italiano', 'it'], ['Italian', 'ITALIAN', 'Italiano']],
+      [['portuguese', 'portugues', 'português', 'pt'], ['Portuguese', 'PORTUGUESE', 'Português']],
+      [['dutch', 'nl'], ['Dutch', 'DUTCH']],
+      [['polish', 'pl'], ['Polish', 'POLISH']],
+      [['turkish', 'tr'], ['Turkish', 'TURKISH']],
+      [['romanian', 'ro'], ['Romanian', 'ROMANIAN']],
+      [['catalan', 'ca'], ['Catalan', 'CATALAN']],
+      [['arabic', 'ar'], ['Arabic', 'ARABIC']],
+    ];
+    for (const [keys, out] of map) {
+      if (keys.includes(low)) return out;
+    }
+    if (rawLang && !/^(any|all|multi|unknown)$/i.test(low)) {
+      return [rawLang.trim(), rawLang.trim().toUpperCase()];
+    }
+    return ['English', 'ENGLISH'];
+  }
+
+  function normalizePrensalinkCountryCandidates(rawCountry) {
+    const raw = String(rawCountry || '').trim();
+    const low = raw.toLowerCase();
+    const map = [
+      [['us', 'usa', 'united states', 'united states of america', 'america'], ['United States', 'USA', 'EE.UU.']],
+      [['uk', 'gb', 'united kingdom', 'great britain', 'england'], ['United Kingdom', 'UK', 'Reino Unido']],
+      [['es', 'spain', 'españa', 'espana'], ['Spain', 'España']],
+      [['de', 'germany', 'deutschland'], ['Germany', 'Alemania']],
+      [['fr', 'france', 'francia'], ['France', 'Francia']],
+      [['it', 'italy', 'italia'], ['Italy', 'Italia']],
+      [['pt', 'portugal'], ['Portugal']],
+      [['nl', 'netherlands', 'holland'], ['Netherlands', 'Países Bajos']],
+      [['pl', 'poland', 'polonia'], ['Poland', 'Polonia']],
+      [['ca', 'canada', 'canadá'], ['Canada', 'Canadá']],
+      [['au', 'australia'], ['Australia']],
+      [['mx', 'mexico', 'méxico'], ['Mexico', 'México']],
+      [['ar', 'argentina'], ['Argentina']],
+      [['co', 'colombia'], ['Colombia']],
+      [['cl', 'chile'], ['Chile']],
+      [['pe', 'peru', 'perú'], ['Peru', 'Perú']],
+      [['br', 'brazil', 'brasil'], ['Brazil', 'Brasil']],
+      [['in', 'india'], ['India']],
+      [['pk', 'pakistan'], ['Pakistan']],
+      [['ie', 'ireland'], ['Ireland']],
+      [['se', 'sweden'], ['Sweden']],
+      [['no', 'norway'], ['Norway']],
+      [['dk', 'denmark'], ['Denmark']],
+      [['ch', 'switzerland'], ['Switzerland']],
+      [['be', 'belgium'], ['Belgium']],
+      [['at', 'austria'], ['Austria']],
+    ];
+    for (const [keys, out] of map) {
+      if (keys.includes(low)) return out;
+    }
+    if (raw && !/^(global|worldwide|international|all|any)$/i.test(low)) {
+      return [raw];
+    }
+    return ['United States', 'USA'];
+  }
+
+  function findPrensalinkControlByLabel(labelRegex, controlSelector, excludeSet) {
+    const labels = Array.from(document.querySelectorAll('label, .form-label, legend, p, span, div'))
+      .filter(el => {
+        if (!isVisible(el) || el.closest('header, nav, footer, aside, #__sj_floating_toast, #__sj_recorder_bar')) return false;
+        if (el.children.length > 2) return false;
+        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return txt.length >= 3 && txt.length <= 70 && labelRegex.test(txt);
+      })
+      .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+
+    for (const lbl of labels) {
+      // Explicit htmlFor link
+      if (lbl.tagName.toLowerCase() === 'label' && lbl.htmlFor) {
+        const linked = document.getElementById(lbl.htmlFor);
+        if (linked && isVisible(linked) && (!excludeSet || !excludeSet.has(linked)) && linked.matches(controlSelector)) {
+          return linked;
+        }
+      }
+      // Walk up tight form-group / column container
+      let node = lbl.parentElement;
+      for (let depth = 0; depth < 3 && node && node !== document.body; depth++) {
+        const matches = Array.from(node.querySelectorAll(controlSelector)).filter(el =>
+          isVisible(el) &&
+          !el.closest('header, nav, footer, aside, #__sj_floating_toast, #__sj_recorder_bar') &&
+          (!excludeSet || !excludeSet.has(el))
+        );
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+          // Pick closest control right after the label in DOM order
+          const after = matches.find(m => (lbl.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+          return after || matches[0];
+        }
+        node = node.parentElement;
+      }
+    }
+    return null;
+  }
+
+  function findPrensalinkButton(textRegex, timeoutMs = 3500) {
+    return new Promise(async resolve => {
+      const start = Date.now();
+      while (Date.now() - start <= timeoutMs) {
+        const btns = Array.from(document.querySelectorAll('button, a, input[type="submit"], [role="button"]'))
+          .filter(el => {
+            if (!isVisible(el) || el.closest('#__sj_floating_toast, #__sj_recorder_bar')) return false;
+            const txt = (el.innerText || el.textContent || el.value || '').replace(/\\s+/g, ' ').trim();
+            return textRegex.test(txt);
+          });
+        if (btns.length > 0) {
+          // Prefer exact button/input over broad links
+          const btnTag = btns.find(b => b.tagName.toLowerCase() === 'button' || b.tagName.toLowerCase() === 'input');
+          resolve(btnTag || btns[0]);
+          return;
+        }
+        await waitMs(220);
+      }
+      resolve(null);
+    });
+  }
+
+  function matchPrensalinkOption(options, candidates) {
+    const cleanOpts = options.filter(o => {
+      const low = o.label.toLowerCase();
+      return o.label && !/^(select\\.{0,3}|choose|seleccione|selecciona|--|none|-)$/i.test(low);
+    });
+    for (const cand of candidates) {
+      const cLow = String(cand || '').trim().toLowerCase();
+      if (!cLow) continue;
+      const exact = cleanOpts.find(o => o.label.toLowerCase() === cLow);
+      if (exact) return exact;
+    }
+    for (const cand of candidates) {
+      const cLow = String(cand || '').trim().toLowerCase();
+      if (!cLow || cLow.length < 3) continue;
+      const partial = cleanOpts.find(o => o.label.toLowerCase().includes(cLow) || cLow.includes(o.label.toLowerCase()));
+      if (partial) return partial;
+    }
+    return null;
+  }
+
+  async function selectPrensalinkDropdown(controlEl, candidates, opts = {}) {
+    if (!controlEl) return false;
+    const tag = controlEl.tagName.toLowerCase();
+
+    // Case 1: Native <select>
+    if (tag === 'select') {
+      const optionObjs = Array.from(controlEl.options || []).map((o, idx) => ({
+        idx,
+        value: o.value,
+        label: (o.text || o.label || o.value || '').replace(/\\s+/g, ' ').trim()
+      })).filter(o => !controlEl.options[o.idx]?.disabled);
+
+      let picked = matchPrensalinkOption(optionObjs, candidates);
+      if (!picked && opts.fallbackFirstValid) {
+        picked = optionObjs.find(o => o.value && !/^(select\\.{0,3}|choose|seleccione|selecciona|--|0)$/i.test(o.label.toLowerCase()));
+      }
+      if (picked) {
+        controlEl.value = picked.value;
+        controlEl.dispatchEvent(new Event('input', { bubbles: true }));
+        controlEl.dispatchEvent(new Event('change', { bubbles: true }));
+        controlEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        await waitMs(220);
+        return true;
+      }
+      return false;
+    }
+
+    // Case 2: Custom dropdown trigger (button, Select2, Bootstrap-select, Vue-Select, Multiselect, Choices)
+    const curText = (controlEl.innerText || controlEl.textContent || controlEl.value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    if (!opts.multiSelect && candidates.some(c => c && curText === String(c).toLowerCase())) {
+      return true;
+    }
+
+    try { controlEl.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+    clickElementRealistic(controlEl);
+    await waitMs(380);
+
+    const gatherVisibleOptionEls = () => {
+      const openContainers = Array.from(document.querySelectorAll(
+        '.dropdown-menu.show, .dropdown-menu, [role="listbox"], .select2-container--open, .select2-results__options, .multiselect__content-wrapper, .choices__list--dropdown, .vs__dropdown-menu, [data-headlessui-state="open"], [data-state="open"], .popover.show, .open > ul, .show > ul'
+      )).filter(el => isVisible(el) && !el.closest('header, nav, footer, #__sj_floating_toast, #__sj_recorder_bar'));
+
+      let rawEls = [];
+      for (const cont of openContainers) {
+        rawEls.push(...Array.from(cont.querySelectorAll('li, [role="option"], [role="menuitem"], .dropdown-item, .select2-results__option, .multiselect__option, .choices__item, label, a, button')));
+      }
+      if (rawEls.length === 0) {
+        // Fallback: search sibling menu right next to trigger
+        const parent = controlEl.closest('.dropdown, .btn-group, .select-wrapper, .form-group') || controlEl.parentElement;
+        if (parent) {
+          rawEls = Array.from(parent.querySelectorAll('li, [role="option"], .dropdown-item, label, a, button')).filter(el => el !== controlEl);
+        }
+      }
+
+      const seen = new Set();
+      return rawEls.filter(el => {
+        if (!isVisible(el) || seen.has(el) || el === controlEl) return false;
+        if (el.closest('header, nav, footer, #__sj_floating_toast, #__sj_recorder_bar')) return false;
+        if (el.children.length > 2) return false;
+        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || txt.length > 90) return false;
+        if (/^(select\\.{0,3}|search\\.{0,3}|no results|clear|close|done)$/i.test(txt)) return false;
+        seen.add(el);
+        return true;
+      });
+    };
+
+    const pickCount = opts.multiSelect ? (opts.maxItems || 2) : 1;
+    let pickedAny = false;
+    const pickedTexts = new Set();
+
+    const searchAndPickOne = async (candList, allowFirstFallback) => {
+      // If a search input is visible inside open dropdown, type the primary candidate
+      const searchBox = Array.from(document.querySelectorAll(
+        '.select2-search__field, .bs-searchbox input, .dropdown-menu.show input[type="search"], .dropdown-menu.show input[type="text"], [role="listbox"] input, .choices__input--cloned, .multiselect__input, input[placeholder*="search" i], input[placeholder*="buscar" i]'
+      )).find(el => isVisible(el) && el !== controlEl);
+
+      if (searchBox && candList[0]) {
+        setNativeValue(searchBox, String(candList[0]));
+        await waitMs(300);
+      }
+
+      let optEls = gatherVisibleOptionEls();
+      let mapped = optEls.map((el, idx) => ({
+        idx,
+        el,
+        label: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()
+      })).filter(o => !pickedTexts.has(o.label.toLowerCase()));
+
+      let pick = matchPrensalinkOption(mapped, candList);
+      if (!pick && searchBox) {
+        // Clear search and retry matching against all visible options
+        setNativeValue(searchBox, '');
+        await waitMs(280);
+        optEls = gatherVisibleOptionEls();
+        mapped = optEls.map((el, idx) => ({
+          idx,
+          el,
+          label: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()
+        })).filter(o => !pickedTexts.has(o.label.toLowerCase()));
+        pick = matchPrensalinkOption(mapped, candList);
+      }
+      if (!pick && allowFirstFallback && mapped.length > 0) {
+        pick = mapped[0];
+      }
+      if (pick) {
+        const innerCheck = pick.el.querySelector('input[type="checkbox"], input[type="radio"]');
+        if (innerCheck) {
+          if (!innerCheck.checked) clickElementRealistic(innerCheck);
+        } else {
+          clickElementRealistic(pick.el);
+        }
+        pickedTexts.add(pick.label.toLowerCase());
+        pickedAny = true;
+        await waitMs(250);
+        return true;
+      }
+      return false;
+    };
+
+    if (opts.multiSelect) {
+      const cList = candidates.filter(Boolean);
+      for (let i = 0; i < cList.length && pickedTexts.size < pickCount; i++) {
+        await searchAndPickOne([cList[i]], false);
+      }
+      if (!pickedAny) {
+        await searchAndPickOne(['General', 'Technology', 'Business', 'Lifestyle', 'News', 'Marketing'], true);
+      }
+      // Close open multi-select dropdown cleanly
+      try {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        await waitMs(150);
+        const h1 = document.querySelector('h1, h2');
+        if (h1 && isVisible(h1)) clickElementRealistic(h1);
+      } catch {}
+    } else {
+      await searchAndPickOne(candidates, Boolean(opts.fallbackFirstValid));
+    }
+
+    await waitMs(200);
+    return pickedAny;
+  }
+
+  function isPrensalinkPage1Visible() {
+    const body = document.body?.innerText || '';
+    return /media outlet name/i.test(body) && /submission email|publication example|media data/i.test(body);
+  }
+
+  function isPrensalinkStep2Visible() {
+    const body = document.body?.innerText || '';
+    return /sell link and\\/or mention insertions|new article with mention/i.test(body) ||
+      (/step\\s*2/i.test(body) && /link insertion/i.test(body));
+  }
+
+  function isPrensalinkConfirmVisible() {
+    const body = document.body?.innerText || '';
+    return /received your new media|validate or reject the media|go to my media/i.test(body);
+  }
+
+  function isPrensalinkMyMediaVisible() {
+    const body = document.body?.innerText || '';
+    return /my media/i.test(body) && /\\+\\s*new media|add\\/edit media in bulk/i.test(body) && !isPrensalinkPage1Visible();
+  }
+
+  function findPrensalinkErrorBanner() {
+    const errNodes = Array.from(document.querySelectorAll('.alert-danger, .alert, [role="alert"], .error, .text-danger, .text-red-500, .text-red-600'))
+      .filter(el => isVisible(el) && !el.closest('#__sj_floating_toast, #__sj_recorder_bar, header, nav, footer'));
+    for (const el of errNodes) {
+      const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (/error:|complete the required|already|invalid|must use the same domain/i.test(t)) {
+        return t.slice(0, 180);
+      }
+    }
+    return '';
+  }
+
+  async function resolvePrensalinkSampleUrl(site, domainClean) {
+    const hasValidPath = (uStr) => {
+      try {
+        const u = new URL(uStr);
+        const h = u.hostname.toLowerCase().replace(/^www\\./, '');
+        return (h === domainClean || h.endsWith('.' + domainClean)) && u.pathname && u.pathname.length > 1 && u.pathname !== '/';
+      } catch {
+        return false;
+      }
+    };
+
+    if (site?.samplePostUrl && hasValidPath(site.samplePostUrl)) {
+      return site.samplePostUrl.trim();
+    }
+
+    const fetched = await getLinkioSamplePostUrl(site);
+    if (fetched && hasValidPath(fetched)) {
+      return fetched.trim();
+    }
+    return '';
+  }
+
+  async function setPrensalinkCheckpoint(itemId, stage) {
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'SJ_STEP_CHECKPOINT',
+        itemId: itemId || '',
+        nextStepIndex: 0,
+        platformStage: stage || ''
+      });
+    } catch {}
+  }
+
+  async function clearPrensalinkCheckpoint() {
+    try {
+      await chrome.runtime.sendMessage({ type: 'SJ_CLEAR_CHECKPOINT' });
+    } catch {}
+  }
+
+  async function finishFromConfirmOrMyMedia(itemId) {
+    // Screen 3: Confirmation ("We received your new media data..." -> GO TO MY MEDIA)
+    if (isPrensalinkConfirmVisible()) {
+      showPageToast('Prensalink: Going to My Media...', false);
+      const goBtn = await findPrensalinkButton(/go to my media/i, 5000);
+      if (goBtn) {
+        await setPrensalinkCheckpoint(itemId, 'mymedia');
+        clickElementRealistic(goBtn);
+        const deadline = Date.now() + 8000;
+        while (!isPrensalinkMyMediaVisible() && Date.now() < deadline) {
+          await waitMs(250);
+        }
+        await clearPrensalinkCheckpoint();
+      }
+    }
+
+    // Screen 4: My Media -> click "+ NEW MEDIA" so next queued site starts fresh on Page 1
+    if (isPrensalinkMyMediaVisible()) {
+      showPageToast('Prensalink: Opening + New Media for next site...', false);
+      const newMediaBtn = await findPrensalinkButton(/^\\+?\\s*new media$/i, 4500);
+      if (newMediaBtn) {
+        clickElementRealistic(newMediaBtn);
+        await waitMs(1200);
+      }
+    }
+
+    return {
+      handled: true,
+      ok: true,
+      clickedSubmit: true,
+      stepsExecuted: 3,
+      stepsTotal: 3
+    };
+  }
+
+  async function runPrensalinkExactFlow({ site, platformId, autoSave, allowExisting, platformStage }) {
+    const domainClean = String(site.domain || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\\/\\//i, '')
+      .replace(/^www\\./i, '')
+      .split('/')[0]
+      .split('?')[0];
+    const fullUrl = /^https?:\\/\\//i.test(String(site.url || '').trim())
+      ? String(site.url).trim()
+      : ('https://' + domainClean);
+
+    // If background resumed after full-page reload on Confirmation / My Media
+    if (platformStage === 'done' || platformStage === 'mymedia' || isPrensalinkConfirmVisible()) {
+      return await finishFromConfirmOrMyMedia(site.id);
+    }
+
+    // If starting a fresh site while sitting on My Media list, click "+ NEW MEDIA" first
+    if (!platformStage && isPrensalinkMyMediaVisible()) {
+      const addBtn = await findPrensalinkButton(/^\\+?\\s*new media$/i, 3500);
+      if (addBtn) {
+        await setPrensalinkCheckpoint(site.id, 'start');
+        clickElementRealistic(addBtn);
+        const deadline = Date.now() + 8000;
+        while (!isPrensalinkPage1Visible() && Date.now() < deadline) {
+          await waitMs(250);
+        }
+        await clearPrensalinkCheckpoint();
+      }
+    }
+
+    // === PAGE 1: NEW MEDIA ===
+    if (isPrensalinkPage1Visible() && platformStage !== 'step2') {
+      showPageToast('Prensalink Step 1: Filling ' + domainClean + '...', false);
+      const usedInputs = new Set();
+
+      // 1. Complete URL *
+      const urlInput = findPrensalinkControlByLabel(/^url\\b/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])', usedInputs) ||
+        Array.from(document.querySelectorAll('input[type="url"], input[name*="url" i]')).find(isVisible);
+      if (urlInput) {
+        usedInputs.add(urlInput);
+        setNativeValue(urlInput, fullUrl);
+        await waitMs(250);
+      }
+
+      // 2. Media outlet name (not a URL) *
+      const nameInput = findPrensalinkControlByLabel(/media outlet name/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])', usedInputs) ||
+        Array.from(document.querySelectorAll('input[name*="name" i], input[name*="outlet" i]')).find(el => isVisible(el) && !usedInputs.has(el));
+      if (nameInput) {
+        usedInputs.add(nameInput);
+        setNativeValue(nameInput, domainClean);
+        await waitMs(350);
+      }
+
+      // Check right away if Prensalink flags this domain as already added
+      if (!allowExisting) {
+        const dupEarly = await waitForDuplicatePrompt(domainClean, 900);
+        if (dupEarly) {
+          return { handled: true, ok: true, alreadyExists: true, message: dupEarly, stepsExecuted: 1, stepsTotal: 3 };
+        }
+      }
+
+      // 3. Price (€, excl. tax) * — Guest Post price converted to EUR
+      const gpEur = convertToWholeEur(Number(site.guestPostPrice) || 0, site.currency || 'USD');
+      const priceInput = findPrensalinkControlByLabel(/^price\\b/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])', usedInputs) ||
+        Array.from(document.querySelectorAll('input[name*="price" i], input[id*="price" i]')).find(el => isVisible(el) && !usedInputs.has(el));
+      if (priceInput && gpEur > 0) {
+        usedInputs.add(priceInput);
+        setNativeValue(priceInput, String(gpEur));
+        await waitMs(200);
+      }
+
+      // 4. Categories * (NEWSPAPER -> Blog)
+      const catControl = findPrensalinkControlByLabel(/^categories\\b/i, 'select, button, [role="combobox"], .dropdown-toggle, .select2-selection, .multiselect, .choices, .vs__dropdown-toggle', usedInputs);
+      if (catControl) {
+        usedInputs.add(catControl);
+        await selectPrensalinkDropdown(catControl, ['Blog', 'BLOG'], { fallbackFirstValid: false });
+      }
+
+      // 5. Language * (SPANISH -> website's language)
+      const langCandidates = normalizePrensalinkLanguageCandidates(site.language);
+      const langControl = findPrensalinkControlByLabel(/^language\\b/i, 'select, button, [role="combobox"], .dropdown-toggle, .select2-selection, .multiselect, .choices, .vs__dropdown-toggle', usedInputs);
+      if (langControl) {
+        usedInputs.add(langControl);
+        await selectPrensalinkDropdown(langControl, langCandidates, { fallbackFirstValid: false });
+      }
+
+      // 6. Number of links * -> 1
+      const numLinksInput = findPrensalinkControlByLabel(/number of links/i, 'input:not([type="hidden"]), select', usedInputs);
+      if (numLinksInput) {
+        usedInputs.add(numLinksInput);
+        setNativeValue(numLinksInput, '1');
+        await waitMs(150);
+      }
+
+      // 7. Media outlet country * -> website's country
+      const countryCandidates = normalizePrensalinkCountryCandidates(site.country);
+      const countryControl = findPrensalinkControlByLabel(/media outlet country/i, 'select, button, [role="combobox"], .dropdown-toggle, .select2-selection, .multiselect, .choices, .vs__dropdown-toggle', usedInputs);
+      if (countryControl) {
+        usedInputs.add(countryControl);
+        await selectPrensalinkDropdown(countryControl, countryCandidates, { fallbackFirstValid: false });
+        await waitMs(550);
+      }
+
+      // 8. Region * (required dropdown beside country — auto-select National/All/first valid if still SELECT...)
+      const regionControl = findPrensalinkControlByLabel(/^region\\b/i, 'select, button, [role="combobox"], .dropdown-toggle, .select2-selection, .multiselect, .choices, .vs__dropdown-toggle', usedInputs);
+      if (regionControl && !regionControl.disabled) {
+        const regText = (regionControl.tagName.toLowerCase() === 'select'
+          ? (regionControl.options[regionControl.selectedIndex]?.text || '')
+          : (regionControl.innerText || regionControl.textContent || '')
+        ).replace(/\\s+/g, ' ').trim();
+        if (!regText || /select\\.{0,3}|choose|seleccione|none/i.test(regText)) {
+          usedInputs.add(regionControl);
+          await selectPrensalinkDropdown(regionControl, ['National', 'All', 'All regions', 'General', 'Global', ...countryCandidates], { fallbackFirstValid: true });
+        }
+      }
+
+      // 9. Topics * (click SELECT... dropdown -> pick 1–2 relevant categories)
+      const topicList = String(site.niche || 'General')
+        .split(/[,/|;]+/)
+        .map(t => t.trim())
+        .filter(Boolean);
+      const topicsControl = findPrensalinkControlByLabel(/^topics\\b/i, 'select, button, [role="combobox"], .dropdown-toggle, .select2-selection, .multiselect, .choices, .vs__dropdown-toggle, [tabindex="0"]', usedInputs);
+      if (topicsControl) {
+        usedInputs.add(topicsControl);
+        await selectPrensalinkDropdown(topicsControl, [...topicList, 'General', 'Technology', 'Business'], { multiSelect: true, maxItems: 2, fallbackFirstValid: true });
+      }
+
+      // 10. Contact email -> mudasser.amant@gmail.com
+      const contactEmailInput = findPrensalinkControlByLabel(/contact email/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])', usedInputs);
+      if (contactEmailInput) {
+        usedInputs.add(contactEmailInput);
+        setNativeValue(contactEmailInput, PRENSALINK_CONTACT_EMAIL);
+      }
+
+      // 11. Submission email * -> mudasser.amant@gmail.com
+      const subEmailInput = findPrensalinkControlByLabel(/submission email/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])', usedInputs);
+      if (subEmailInput) {
+        usedInputs.add(subEmailInput);
+        setNativeValue(subEmailInput, PRENSALINK_CONTACT_EMAIL);
+      }
+
+      // 12. Conflictive topics -> No
+      const conflictRadios = Array.from(document.querySelectorAll('input[type="radio"]')).filter(r => isVisible(r) && /conflict/i.test((r.closest('section, .card, div')?.parentElement?.innerText || '').slice(0, 200)));
+      const noRadio = conflictRadios.find(r => {
+        const lblTxt = (r.parentElement?.innerText || r.nextSibling?.textContent || r.value || '').toLowerCase();
+        return /\\bno\\b|^0$|^false$/i.test(lblTxt.trim());
+      });
+      if (noRadio && !noRadio.checked) {
+        clickElementRealistic(noRadio);
+      }
+
+      // 13. Link type (default Dofollow)
+      const ltControl = findPrensalinkControlByLabel(/^link type\\b/i, 'select, button, [role="combobox"], .dropdown-toggle', usedInputs);
+      if (ltControl) {
+        usedInputs.add(ltControl);
+        const wantLt = String(site.linkType || 'Dofollow').toLowerCase().includes('nofollow')
+          ? ['Nofollow', 'NoFollow']
+          : String(site.linkType || '').toLowerCase().includes('sponsor')
+            ? ['Sponsored']
+            : ['Dofollow', 'DoFollow'];
+        await selectPrensalinkDropdown(ltControl, wantLt, { fallbackFirstValid: false });
+      }
+
+      // 14. Publication example * (real blog post URL with a path on the SAME domain)
+      showPageToast('Finding live blog post on ' + domainClean + '...', false);
+      const sampleUrl = await resolvePrensalinkSampleUrl(site, domainClean);
+      const pubExInput = findPrensalinkControlByLabel(/publication example/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])', usedInputs);
+      if (!sampleUrl) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Prensalink requires a blog post URL (with path) for Publication example on ' + domainClean + '. Add a Sample Post URL in Master Inventory.'
+        };
+      }
+      if (pubExInput) {
+        usedInputs.add(pubExInput);
+        setNativeValue(pubExInput, sampleUrl);
+        await waitMs(220);
+      }
+
+      // 15. Additional comments
+      const commentEl = findPrensalinkControlByLabel(/additional comments?/i, 'textarea, input[type="text"]', usedInputs) ||
+        Array.from(document.querySelectorAll('textarea')).find(el => isVisible(el) && !usedInputs.has(el));
+      if (commentEl) {
+        usedInputs.add(commentEl);
+        setNativeValue(commentEl, PRENSALINK_COMMENT);
+        await waitMs(200);
+      }
+
+      // Click NEXT
+      const nextBtn = await findPrensalinkButton(/^next$/i, 4000);
+      if (!nextBtn) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Prensalink Step 1: Could not find NEXT button.'
+        };
+      }
+
+      await setPrensalinkCheckpoint(site.id, 'step2');
+      clickElementRealistic(nextBtn);
+
+      const s2Deadline = Date.now() + 9000;
+      while (!isPrensalinkStep2Visible() && !isPrensalinkConfirmVisible() && Date.now() < s2Deadline) {
+        if (!allowExisting) {
+          const dupAfterNext = findVisibleDuplicatePrompt(domainClean);
+          if (dupAfterNext) {
+            await clearPrensalinkCheckpoint();
+            return { handled: true, ok: true, alreadyExists: true, message: dupAfterNext, stepsExecuted: 1, stepsTotal: 3 };
+          }
+        }
+        const errText = findPrensalinkErrorBanner();
+        if (errText && Date.now() > s2Deadline - 7800) {
+          await clearPrensalinkCheckpoint();
+          if (!allowExisting && isDuplicateSiteMessage(errText)) {
+            return { handled: true, ok: true, alreadyExists: true, message: extractDuplicateSnippet(errText), stepsExecuted: 1, stepsTotal: 3 };
+          }
+          return {
+            handled: true,
+            ok: false,
+            needsManualReview: true,
+            error: 'Prensalink Step 1 error: ' + errText
+          };
+        }
+        await waitMs(250);
+      }
+      await clearPrensalinkCheckpoint();
+
+      if (!isPrensalinkStep2Visible() && !isPrensalinkConfirmVisible()) {
+        const errFinal = findPrensalinkErrorBanner();
+        if (!allowExisting && errFinal && isDuplicateSiteMessage(errFinal)) {
+          return { handled: true, ok: true, alreadyExists: true, message: extractDuplicateSnippet(errFinal), stepsExecuted: 1, stepsTotal: 3 };
+        }
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Prensalink did not move to Step 2 after clicking NEXT.' + (errFinal ? (' ' + errFinal) : '')
+        };
+      }
+    }
+
+    // === PAGE 2: STEP 2 (LINK INSERTION PRICE IN EUR -> SAVE) ===
+    if (isPrensalinkStep2Visible()) {
+      showPageToast('Prensalink Step 2: Link Insertion price...', false);
+      const liEur = convertToWholeEur(Number(site.linkInsertionPrice) || 0, site.currency || 'USD');
+      if (liEur > 0) {
+        // Locate specifically the "Link insertion" table row input (NOT Mention insertion!)
+        const liRow = Array.from(document.querySelectorAll('tr, .row, div')).find(el => {
+          if (!isVisible(el)) return false;
+          const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+          const hasInput = Boolean(el.querySelector('input[type="text"], input[type="number"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'));
+          return hasInput && /^link insertion\\b/i.test(t) && !/mention/i.test(t) && t.length < 120;
+        });
+        const liInput = liRow
+          ? liRow.querySelector('input[type="text"], input[type="number"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')
+          : findPrensalinkControlByLabel(/^link insertion\\b/i, 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+        if (liInput) {
+          setNativeValue(liInput, String(liEur));
+          await waitMs(250);
+        }
+      }
+
+      if (!autoSave) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Prensalink Step 2 ready — Auto-Save is paused. Click SAVE manually.'
+        };
+      }
+
+      const saveBtn = await findPrensalinkButton(/^save$/i, 4000);
+      if (!saveBtn) {
+        return {
+          handled: true,
+          ok: false,
+          needsManualReview: true,
+          error: 'Prensalink Step 2: Could not find SAVE button.'
+        };
+      }
+
+      await setPrensalinkCheckpoint(site.id, 'done');
+      clickElementRealistic(saveBtn);
+
+      const doneDeadline = Date.now() + 9000;
+      while (!isPrensalinkConfirmVisible() && !isPrensalinkMyMediaVisible() && Date.now() < doneDeadline) {
+        if (!allowExisting) {
+          const dupAfterSave = findVisibleDuplicatePrompt(domainClean);
+          if (dupAfterSave) {
+            await clearPrensalinkCheckpoint();
+            return { handled: true, ok: true, alreadyExists: true, message: dupAfterSave, stepsExecuted: 2, stepsTotal: 3 };
+          }
+        }
+        await waitMs(250);
+      }
+      await clearPrensalinkCheckpoint();
+
+      return await finishFromConfirmOrMyMedia(site.id);
+    }
+
+    if (isPrensalinkConfirmVisible() || isPrensalinkMyMediaVisible()) {
+      return await finishFromConfirmOrMyMedia(site.id);
+    }
+
+    return { handled: false };
+  }
 })();
 `;
 
-  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.7)
+  const readmeTxt = `SemitynJournal Multi-Platform Chrome Extension (v3.2.8)
 =========================================================
 Works in: Google Chrome (all profiles), Microsoft Edge, Brave, Opera, Vivaldi, AdsPower, Dolphin Anty.
 

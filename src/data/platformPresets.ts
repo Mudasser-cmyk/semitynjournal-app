@@ -292,6 +292,32 @@ export const BUILTIN_PLATFORM_PRESETS: PlatformPresetTemplate[] = [
       existingDomainRow: 'table tbody tr',
     },
   },
+  {
+    slug: 'semjuice',
+    name: 'SEMJuice',
+    mode: 'api',
+    duplicatePolicy: 'skip_existing',
+    pricingSource: 'global',
+    priceMarkupPercent: 90,
+    priceFlatMarkup: 0,
+    addSiteUrl: 'https://app.semjuice.com/',
+    mySitesUrl: 'https://app.semjuice.com/',
+    browserProfile: 'Chrome Profile 1',
+    autoSaveEnabled: true,
+    delaySeconds: 4,
+    setupNotes:
+      'Publisher account at https://app.semjuice.com/. Paste your Public API Key, Secret API Key, and private API Endpoint URL (from inside your SEMJuice dashboard) in API & Quotas or inside this card. Prices follow General Pricing Rules + Platform Tax % automatically. You can also switch Mode to Chrome Extension anytime.',
+    selectors: {
+      urlInput: 'input[name*="url"], input[name*="domain"], input[name*="site"]',
+      gpPriceInput: 'input[name*="price"], input[name*="tarif"]',
+      liPriceInput: 'input[name*="insertion"], input[name*="link"]',
+      nicheInput: 'select[name*="category"], select[name*="theme"], select[name*="niche"]',
+      languageInput: 'select[name*="language"], select[name*="lang"]',
+      notesInput: 'textarea',
+      submitButton: 'button[type="submit"]',
+      existingDomainRow: 'table tbody tr',
+    },
+  },
 ];
 
 export function normalizeDomain(input: string): string {

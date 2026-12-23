@@ -738,10 +738,12 @@ export function InventoryView({
               const { exportedCount, fileCount, markupPercent, flatMarkup, usedGlobal } =
                 exportGuestPostNowFromSites(target, gpnRule, globalPricingRule);
               const marginLabel = usedGlobal
-                ? 'Global Pricing Rules'
-                : flatMarkup
-                  ? `+${markupPercent}% / +$${flatMarkup}`
-                  : `+${markupPercent}%`;
+                ? 'General Pricing Rules'
+                : gpnRule?.customPricingRule?.mode === 'tiered'
+                  ? 'Custom Value Slabs'
+                  : flatMarkup
+                    ? `Custom +${markupPercent}% / +$${flatMarkup}`
+                    : `Custom +${markupPercent}%`;
               setDupNotice(
                 exportedCount > 0
                   ? `Exported ${exportedCount} site(s) in exact GuestPostNow template (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} applied).`

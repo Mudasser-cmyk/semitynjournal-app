@@ -73,6 +73,18 @@
           "type": "string",
           "maxLength": 256
         },
+        "semjuicePublicKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "semjuiceSecretKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "semjuiceApiBaseUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
         "customLookupApis": {
           "type": "array"
         },
@@ -222,6 +234,12 @@
         "pricingSource": {
           "type": "string",
           "enum": ["global", "platform"]
+        },
+        "taxPercent": {
+          "type": "number"
+        },
+        "customPricingRule": {
+          "type": "object"
         },
         "priceMarkupPercent": {
           "type": "number"

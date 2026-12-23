@@ -81,6 +81,9 @@ export interface UserIntegrationSecrets {
   collaboratorApiKey: string;
   linkwatcherApiKey?: string;
   linkavistaApiKey?: string;
+  semjuicePublicKey?: string;
+  semjuiceSecretKey?: string;
+  semjuiceApiBaseUrl?: string;
   customLookupApis?: CustomLookupApiConfig[];
   geminiApiKeys?: GeminiApiKeyConfig[];
   telegramBotToken?: string;
@@ -111,6 +114,15 @@ export interface PublisherSite {
   updatedAt?: unknown;
 }
 
+export interface PlatformCustomPricingRule {
+  enabled: boolean;
+  mode: 'margin' | 'tiered';
+  marginPercent: number;
+  flatMarkup: number;
+  aboveMaxMultiplier?: number;
+  brackets?: PricingBracket[];
+}
+
 export interface PlatformConfig {
   id: string;
   ownerId: string;
@@ -119,6 +131,8 @@ export interface PlatformConfig {
   mode: PlatformMode;
   duplicatePolicy: DuplicatePolicy;
   pricingSource?: 'global' | 'platform';
+  taxPercent?: number;
+  customPricingRule?: PlatformCustomPricingRule;
   priceMarkupPercent: number;
   priceFlatMarkup: number;
   addSiteUrl: string;

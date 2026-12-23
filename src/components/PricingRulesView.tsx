@@ -6,23 +6,37 @@ import {
   Plus,
   RotateCcw,
   Save,
-  ShieldCheck,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import type { GlobalPricingRule, PlatformConfig, PricingBracket, WorkspaceSettings } from '../types';
+import type {
+  GlobalPricingRule,
+  PlatformConfig,
+  PlatformCustomPricingRule,
+  PricingBracket,
+  WorkspaceSettings,
+} from '../types';
 import {
   computePriceBreakdown,
-  createDefaultGlobalPricingRule,
   DEFAULT_PRICING_BRACKETS,
+  hasCustomAssignedRule,
+  resolvePlatformTaxPercent,
   sanitizePricingRule,
 } from '../utils/pricingRules';
+import { AssignRuleModal } from './AssignRuleModal';
 
 interface PricingRulesViewProps {
   settings: WorkspaceSettings;
   platforms: PlatformConfig[];
   onSaveSettings: (next: Omit<WorkspaceSettings, 'ownerId' | 'updatedAt'>) => Promise<void>;
-  onTogglePlatformPricingSource: (platformId: string, source: 'global' | 'platform') => Promise<void>;
+  onSavePricingAssignment: (
+    platformId: string,
+    assignment: {
+      taxPercent?: number;
+      customPricingRule?: PlatformCustomPricingRule;
+    }
+  ) => Promise<void>;
 }
 
 const SAMPLE_COSTS = [15, 25, 35, 45, 55, 65, 80, 100, 130, 165, 220, 275, 350, 500, 750];
@@ -31,15 +45,15 @@ export function PricingRulesView({
   settings,
   platforms,
   onSaveSettings,
-  onTogglePlatformPricingSource,
+  onSavePricingAssignment,
 }: PricingRulesViewProps) {
   const [rule, setRule] = useState<GlobalPricingRule>(() =>
     sanitizePricingRule(settings.pricingRule)
   );
   const [testCost, setTestCost] = useState<string>('45');
   const [saving, setSaving] = useState(false);
-  const [togglingId, setTogglingId] = useState<string | null>(null);
-  const [bulkApplying, setBulkApplying] = useState(false);
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignTargetId, setAssignTargetId] = useState<string | undefined>(undefined);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -53,7 +67,7 @@ export function PricingRulesView({
     const costNum = Math.max(0, Number(testCost) || 0);
     return computePriceBreakdown(
       costNum,
-      { pricingSource: 'global', priceMarkupPercent: 0, priceFlatMarkup: 0 },
+      { priceMarkupPercent: 0, priceFlatMarkup: 0 },
       rule
     );
   }, [testCost, rule]);
@@ -131,7 +145,7 @@ export function PricingRulesView({
         contactEmail: settings.contactEmail,
       });
       setRule(cleanRule);
-      setNotice('Global Pricing Rules & Tax % saved for all linked platforms.');
+      setNotice('General Pricing Rules saved — now active for all platforms without a custom override.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save pricing rules.');
     } finally {
@@ -139,55 +153,7 @@ export function PricingRulesView({
     }
   }
 
-  async function handleTogglePlatform(p: PlatformConfig) {
-    const nextSource: 'global' | 'platform' =
-      p.pricingSource === 'global' ? 'platform' : 'global';
-    setTogglingId(p.id);
-    setError('');
-    try {
-      await onTogglePlatformPricingSource(p.id, nextSource);
-      setNotice(
-        `${p.name} switched to ${
-          nextSource === 'global' ? 'Global Pricing Rules + Tax' : 'its own custom platform margin'
-        }.`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update platform pricing source.');
-    } finally {
-      setTogglingId(null);
-    }
-  }
-
-  async function handleApplyGlobalToAll(includeLinkio: boolean) {
-    setBulkApplying(true);
-    setError('');
-    setNotice('');
-    try {
-      let updated = 0;
-      for (const p of platforms) {
-        const isLinkio =
-          p.slug.toLowerCase().includes('linkio') || p.name.toLowerCase().includes('linkio');
-        if (!includeLinkio && isLinkio) continue;
-        if (p.pricingSource !== 'global') {
-          await onTogglePlatformPricingSource(p.id, 'global');
-          updated += 1;
-        }
-      }
-      setNotice(
-        updated > 0
-          ? `Applied Global Rules to ${updated} platform(s)${
-              !includeLinkio ? ' (Linkio kept untouched on its custom rule).' : '.'
-            }`
-          : 'All eligible platforms are already using Global Rules.'
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Bulk update failed.');
-    } finally {
-      setBulkApplying(false);
-    }
-  }
-
-  const globalCount = platforms.filter((p) => p.pricingSource === 'global').length;
+  const generalCount = platforms.filter((p) => !hasCustomAssignedRule(p)).length;
 
   return (
     <div className="space-y-6">
@@ -199,22 +165,36 @@ export function PricingRulesView({
           </div>
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Global Pricing Rules &amp; Tax %
+              General Pricing Rules &amp; Per-Platform Tax %
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
-              Set one universal rule for all websites using either <strong>Value-Based Price Slabs</strong> (e.g. $10–$20 → $70, $30–$40 → $90) or <strong>% Margin</strong>, plus optional <strong>Tax %</strong>. Existing platforms like <strong>Linkio</strong> and <strong>GuestPostNow</strong> stay safe on their own custom rules unless you switch them below.
+              These prices automatically apply to <strong>ALL platforms</strong> (Linkio, GuestPostNow, Linkavista, Growwer, Prensalink, etc.). Set each platform&apos;s own <strong>Tax %</strong> or assign a custom override using the single <strong>Assign Rule to Platform</strong> button.
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void handleSaveRule()}
-          disabled={saving}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50"
-        >
-          <Save className="w-4 h-4" />
-          {saving ? 'Saving...' : 'Save Pricing Rules'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setAssignTargetId(platforms[0]?.id);
+              setAssignModalOpen(true);
+            }}
+            disabled={platforms.length === 0}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-40"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Assign Rule to Platform
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSaveRule()}
+            disabled={saving}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {saving ? 'Saving...' : 'Save Pricing Rules'}
+          </button>
+        </div>
       </div>
 
       {notice && (
@@ -230,12 +210,12 @@ export function PricingRulesView({
         </div>
       )}
 
-      {/* Mode Switch + Tax % + Rounding */}
+      {/* Mode Switch + Default Tax % + Rounding */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-5">
           <div>
             <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-              Pricing Calculation Mode
+              General Pricing Mode (Applies to All Platforms)
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
@@ -252,7 +232,7 @@ export function PricingRulesView({
                   Tiered Value Slabs
                 </div>
                 <p className="text-xs text-slate-600 mt-1">
-                  Fixed selling price by vendor cost range ($10–$20 → $70, $30–$40 → $90, ..., $300–$400 → $680).
+                  Same selling price by vendor cost range ($0–$20 → $70, $30–$40 → $90, ..., $300–$400 → $680).
                 </p>
               </button>
 
@@ -267,10 +247,10 @@ export function PricingRulesView({
               >
                 <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                   <Percent className="w-4 h-4 text-blue-700" />
-                  Global Percentage Margin
+                  General Percentage Margin
                 </div>
                 <p className="text-xs text-slate-600 mt-1">
-                  Standard percentage markup + optional flat fee across all global-enabled platforms.
+                  Same percentage markup + optional flat fee for all platforms without a custom override.
                 </p>
               </button>
             </div>
@@ -278,7 +258,7 @@ export function PricingRulesView({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-700">Tax % (Added on top)</span>
+              <span className="text-xs font-medium text-slate-700">Default Tax % (Fallback)</span>
               <input
                 type="number"
                 min={0}
@@ -293,7 +273,9 @@ export function PricingRulesView({
                 }
                 className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm tabular-nums"
               />
-              <span className="text-[11px] text-slate-400">Example: 21 for 21% VAT/tax</span>
+              <span className="text-[11px] text-slate-400">
+                Used only when a platform&apos;s own Tax % is left blank.
+              </span>
             </label>
 
             {rule.mode === 'margin' ? (
@@ -357,7 +339,7 @@ export function PricingRulesView({
             )}
           </div>
 
-          <div className="flex flex-wrap gap-5 pt-2">
+          <div className="pt-2">
             <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
@@ -366,20 +348,6 @@ export function PricingRulesView({
                 className="rounded border-slate-300"
               />
               Round final prices to whole dollars ($70, $90, $120)
-            </label>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={rule.applyTaxToCustomPlatforms}
-                onChange={(e) =>
-                  setRule((prev) => ({
-                    ...prev,
-                    applyTaxToCustomPlatforms: e.target.checked,
-                  }))
-                }
-                className="rounded border-slate-300"
-              />
-              Also add Tax % to custom-rule platforms (keep OFF to leave Linkio unchanged)
             </label>
           </div>
         </div>
@@ -410,13 +378,13 @@ export function PricingRulesView({
               <span className="font-medium text-white text-right">{previewBreakdown.sourceLabel}</span>
             </div>
             <div className="flex justify-between text-slate-300">
-              <span>Price Before Tax</span>
+              <span>Base Price (Before Tax)</span>
               <span className="font-semibold text-white tabular-nums">
                 ${previewBreakdown.baseSellPrice}
               </span>
             </div>
             <div className="flex justify-between text-slate-300">
-              <span>Tax ({rule.taxPercent}%)</span>
+              <span>Default Tax ({rule.taxPercent}%)</span>
               <span className="font-semibold text-emerald-300 tabular-nums">
                 +${previewBreakdown.taxAmount.toFixed(2)}
               </span>
@@ -442,7 +410,7 @@ export function PricingRulesView({
               Value-Based Price Slabs ({rule.brackets.length})
             </h3>
             <p className="text-xs text-slate-500">
-              Every cost between Min and Max gets the exact Target Selling Price (then Tax % is added on top).
+              Every cost between Min and Max gets this exact base selling price across all platforms — then each platform&apos;s own Tax % is added on top.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -472,7 +440,7 @@ export function PricingRulesView({
                 <th className="px-4 py-2.5">Min Cost ($)</th>
                 <th className="px-4 py-2.5">Max Cost ($)</th>
                 <th className="px-4 py-2.5">Sell Price Before Tax ($)</th>
-                <th className="px-4 py-2.5">Final With {rule.taxPercent}% Tax ($)</th>
+                <th className="px-4 py-2.5">With {rule.taxPercent}% Default Tax ($)</th>
                 <th className="px-4 py-2.5">≈ EUR</th>
                 <th className="px-4 py-2.5 w-12"></th>
               </tr>
@@ -541,7 +509,7 @@ export function PricingRulesView({
           {SAMPLE_COSTS.slice(0, 10).map((c) => {
             const p = computePriceBreakdown(
               c,
-              { pricingSource: 'global', priceMarkupPercent: 0, priceFlatMarkup: 0 },
+              { priceMarkupPercent: 0, priceFlatMarkup: 0 },
               rule
             );
             return (
@@ -556,38 +524,29 @@ export function PricingRulesView({
         </div>
       </div>
 
-      {/* Platform Assignment Table (Protects Linkio & Existing Rules!) */}
+      {/* Platform Tax % & Custom Override Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">
-                Which Platforms Use Global Rules ({globalCount}/{platforms.length})
-              </h3>
-              <p className="text-xs text-slate-500">
-                Platforms set to <strong>Custom Platform Rule</strong> keep their exact existing margin (Linkio &amp; GuestPostNow remain untouched unless you switch them).
-              </p>
-            </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Platform Tax % &amp; Rule Assignment ({generalCount}/{platforms.length} on General Rules)
+            </h3>
+            <p className="text-xs text-slate-500">
+              Every platform automatically uses <strong>General Pricing Rules</strong> unless you assign a custom override in the popup.
+            </p>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void handleApplyGlobalToAll(false)}
-              disabled={bulkApplying || platforms.length === 0}
-              className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-50"
-            >
-              Apply Global to All (Keep Linkio Safe)
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const def = createDefaultGlobalPricingRule();
-                setRule(def);
-              }}
-              className="hidden"
-            />
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setAssignTargetId(platforms[0]?.id);
+              setAssignModalOpen(true);
+            }}
+            disabled={platforms.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-40"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Assign Rule to Platform
+          </button>
         </div>
 
         <div className="overflow-x-auto">
@@ -595,15 +554,16 @@ export function PricingRulesView({
             <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
               <tr>
                 <th className="px-5 py-2.5">Platform</th>
-                <th className="px-5 py-2.5">Active Rule</th>
-                <th className="px-5 py-2.5">Custom Margin Backup</th>
+                <th className="px-5 py-2.5">Rule Source</th>
+                <th className="px-5 py-2.5">Platform Tax %</th>
                 <th className="px-5 py-2.5">Sample $45 Cost</th>
-                <th className="px-5 py-2.5 text-right">Switch</th>
+                <th className="px-5 py-2.5 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {platforms.map((p) => {
-                const isGlobal = p.pricingSource === 'global';
+                const isCustom = hasCustomAssignedRule(p);
+                const taxInfo = resolvePlatformTaxPercent(p, rule);
                 const sample = computePriceBreakdown(45, p, rule);
                 return (
                   <tr key={p.id} className="hover:bg-slate-50/70">
@@ -611,20 +571,25 @@ export function PricingRulesView({
                     <td className="px-5 py-3">
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded font-medium text-[11px] ${
-                          isGlobal
-                            ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                            : 'bg-slate-100 text-slate-700 border border-slate-200'
+                          isCustom
+                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                            : 'bg-blue-50 text-blue-700 border border-blue-200'
                         }`}
                       >
-                        {isGlobal
-                          ? rule.mode === 'tiered'
-                            ? 'Global Slabs'
-                            : `Global +${rule.marginPercent}%`
-                          : 'Custom Platform Rule'}
+                        {isCustom
+                          ? p.customPricingRule?.mode === 'tiered'
+                            ? 'Custom Slabs'
+                            : `Custom +${p.customPricingRule?.marginPercent ?? 0}%`
+                          : rule.mode === 'tiered'
+                            ? 'General Slabs'
+                            : `General +${rule.marginPercent}%`}
                       </span>
                     </td>
-                    <td className="px-5 py-3 text-slate-500 tabular-nums">
-                      +{p.priceMarkupPercent}%{p.priceFlatMarkup ? ` / +$${p.priceFlatMarkup}` : ''}
+                    <td className="px-5 py-3 font-mono tabular-nums text-slate-700">
+                      {taxInfo.taxPercent}%
+                      {taxInfo.taxSource === 'global' && (
+                        <span className="ml-1 text-[11px] text-slate-400">(General)</span>
+                      )}
                     </td>
                     <td className="px-5 py-3 font-semibold text-emerald-700 tabular-nums">
                       ${sample.finalPrice}
@@ -632,19 +597,13 @@ export function PricingRulesView({
                     <td className="px-5 py-3 text-right">
                       <button
                         type="button"
-                        disabled={togglingId === p.id}
-                        onClick={() => void handleTogglePlatform(p)}
-                        className={`px-3 py-1 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 ${
-                          isGlobal
-                            ? 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                            : 'bg-blue-700 text-white border-blue-700 hover:bg-blue-800'
-                        }`}
+                        onClick={() => {
+                          setAssignTargetId(p.id);
+                          setAssignModalOpen(true);
+                        }}
+                        className="px-3 py-1 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50"
                       >
-                        {togglingId === p.id
-                          ? 'Updating...'
-                          : isGlobal
-                            ? 'Keep Custom'
-                            : 'Use Global Rules'}
+                        Tax / Assign Rule
                       </button>
                     </td>
                   </tr>
@@ -654,6 +613,24 @@ export function PricingRulesView({
           </table>
         </div>
       </div>
+
+      <AssignRuleModal
+        open={assignModalOpen}
+        platforms={platforms}
+        initialPlatformId={assignTargetId}
+        globalRule={rule}
+        eurRate={eurRate}
+        onClose={() => setAssignModalOpen(false)}
+        onSaveAssignment={async (platId, assignment) => {
+          await onSavePricingAssignment(platId, assignment);
+          const target = platforms.find((x) => x.id === platId);
+          setNotice(
+            `Saved ${assignment.customPricingRule?.enabled ? 'custom rule' : 'General Rules'} & Tax % for ${
+              target?.name || 'platform'
+            }.`
+          );
+        }}
+      />
     </div>
   );
 }

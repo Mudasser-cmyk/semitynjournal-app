@@ -1,4 +1,3 @@
-import { computePlatformPrice } from '../data/platformPresets';
 import type {
   CampaignQueueItem,
   GlobalPricingRule,
@@ -271,20 +270,20 @@ export function exportGuestPostNowFromSites(
   flatMarkup: number;
   usedGlobal: boolean;
 } {
-  const markupPercent = platform?.priceMarkupPercent ?? 90;
-  const flatMarkup = platform?.priceFlatMarkup ?? 0;
-  const usedGlobal = Boolean(globalPricingRule && platform?.pricingSource === 'global');
+  const markupPercent = platform?.customPricingRule?.enabled
+    ? platform.customPricingRule.marginPercent
+    : (platform?.priceMarkupPercent ?? 90);
+  const flatMarkup = platform?.customPricingRule?.enabled
+    ? platform.customPricingRule.flatMarkup
+    : (platform?.priceFlatMarkup ?? 0);
+  const usedGlobal = !platform?.customPricingRule?.enabled;
   const res = exportGuestPostNowCsv(
     sites.map((s) => ({
       domain: s.domain,
       url: s.url,
       samplePostUrl: s.samplePostUrl,
-      guestPostPrice: usedGlobal
-        ? computeEffectivePrice(s.guestPostPrice, platform, globalPricingRule)
-        : computePlatformPrice(s.guestPostPrice, markupPercent, flatMarkup),
-      linkInsertionPrice: usedGlobal
-        ? computeEffectivePrice(s.linkInsertionPrice, platform, globalPricingRule)
-        : computePlatformPrice(s.linkInsertionPrice, markupPercent, flatMarkup),
+      guestPostPrice: computeEffectivePrice(s.guestPostPrice, platform, globalPricingRule),
+      linkInsertionPrice: computeEffectivePrice(s.linkInsertionPrice, platform, globalPricingRule),
       currency: s.currency,
       niche: s.niche,
       linkType: s.linkType,

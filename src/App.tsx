@@ -46,7 +46,7 @@ import { PricingRulesView } from './components/PricingRulesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { BUILTIN_PLATFORM_PRESETS, normalizeDomain } from './data/platformPresets';
 import { isGuestPostNowPlatform } from './utils/guestPostNowExport';
-import { isLinkavistaPlatform } from './utils/pricingRules';
+import { isLinkavistaPlatform, isSemjuicePlatform } from './utils/pricingRules';
 import { auth } from './firebase';
 import {
   appendAuditLog,
@@ -85,7 +85,7 @@ import {
   saveWorkspaceSettings,
   togglePitchListActive,
   updateCampaignItemAndTotals,
-  updatePlatformPricingSource,
+  updatePlatformPricingAssignment,
   upsertSite,
 } from './services/firestoreService';
 import type {
@@ -101,6 +101,7 @@ import type {
   PitchList,
   PitchSiteSnapshot,
   PlatformConfig,
+  PlatformCustomPricingRule,
   PlatformKnownSite,
   PlatformOrderItemResult,
   PlatformSelectors,
@@ -146,6 +147,9 @@ export default function App() {
     collaboratorApiKey: '',
     linkwatcherApiKey: '',
     linkavistaApiKey: '',
+    semjuicePublicKey: '',
+    semjuiceSecretKey: '',
+    semjuiceApiBaseUrl: '',
     customLookupApis: [],
     geminiApiKeys: [],
   });
@@ -253,6 +257,20 @@ export default function App() {
           try {
             localStorage.setItem(lvSeedKey, '1');
             await savePlatform(uid, lvPreset);
+            effectivePlatforms = await fetchPlatforms(uid);
+          } catch {
+            // Non-fatal: user can also add via 1-click button in Platforms & Rules
+          }
+        }
+      }
+      const sjSeedKey = `sj_seeded_semjuice_v1_${uid}`;
+      const hasSj = effectivePlatforms.some((p) => isSemjuicePlatform(p.slug || p.name));
+      if (!hasSj && !localStorage.getItem(sjSeedKey)) {
+        const sjPreset = BUILTIN_PLATFORM_PRESETS.find((b) => b.slug === 'semjuice');
+        if (sjPreset) {
+          try {
+            localStorage.setItem(sjSeedKey, '1');
+            await savePlatform(uid, sjPreset);
             effectivePlatforms = await fetchPlatforms(uid);
           } catch {
             // Non-fatal: user can also add via 1-click button in Platforms & Rules
@@ -369,7 +387,9 @@ export default function App() {
               duplicatePolicy: existing.duplicatePolicy,
               priceMarkupPercent: existing.priceMarkupPercent,
               priceFlatMarkup: existing.priceFlatMarkup,
-              pricingSource: existing.pricingSource || 'platform',
+              pricingSource: existing.customPricingRule?.enabled ? 'platform' : 'global',
+              taxPercent: existing.taxPercent,
+              customPricingRule: existing.customPricingRule,
               addSiteUrl: existing.addSiteUrl || flow.addSiteUrl || '',
               mySitesUrl: existing.mySitesUrl,
               browserProfile: existing.browserProfile,
@@ -611,14 +631,29 @@ export default function App() {
     return savedId;
   }
 
-  async function handleTogglePlatformPricingSource(
+  async function handleSavePricingAssignment(
     platformId: string,
-    source: 'global' | 'platform'
+    assignment: {
+      taxPercent?: number;
+      customPricingRule?: PlatformCustomPricingRule;
+    }
   ) {
     if (!user) return;
-    await updatePlatformPricingSource(user.uid, platformId, source);
+    await updatePlatformPricingAssignment(user.uid, platformId, assignment);
     setPlatforms((prev) =>
-      prev.map((p) => (p.id === platformId ? { ...p, pricingSource: source } : p))
+      prev.map((p) => {
+        if (p.id !== platformId) return p;
+        const nextCustom =
+          assignment.customPricingRule !== undefined
+            ? assignment.customPricingRule
+            : p.customPricingRule;
+        return {
+          ...p,
+          taxPercent: assignment.taxPercent,
+          customPricingRule: nextCustom,
+          pricingSource: nextCustom?.enabled ? 'platform' : 'global',
+        };
+      })
     );
   }
 
@@ -734,6 +769,9 @@ export default function App() {
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     linkavistaApiKey?: string;
+    semjuicePublicKey?: string;
+    semjuiceSecretKey?: string;
+    semjuiceApiBaseUrl?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
     telegramBotToken?: string;
@@ -744,6 +782,9 @@ export default function App() {
       ...next,
       linkioAccessMode: next.linkioAccessMode ?? secrets.linkioAccessMode,
       linkavistaApiKey: next.linkavistaApiKey ?? secrets.linkavistaApiKey ?? '',
+      semjuicePublicKey: next.semjuicePublicKey ?? secrets.semjuicePublicKey ?? '',
+      semjuiceSecretKey: next.semjuiceSecretKey ?? secrets.semjuiceSecretKey ?? '',
+      semjuiceApiBaseUrl: next.semjuiceApiBaseUrl ?? secrets.semjuiceApiBaseUrl ?? '',
       geminiApiKeys: next.geminiApiKeys ?? secrets.geminiApiKeys ?? [],
       telegramBotToken: next.telegramBotToken ?? secrets.telegramBotToken ?? '',
       alertWebhookUrl: next.alertWebhookUrl ?? secrets.alertWebhookUrl ?? '',
@@ -921,11 +962,14 @@ export default function App() {
               ? 'collaborator'
               : s.includes('linkavista')
                 ? 'linkavista'
-                : s.includes('linkwatcher')
-                  ? 'linkwatcher'
-                  : null;
+                : s.includes('semjuice')
+                  ? 'semjuice'
+                  : s.includes('linkwatcher')
+                    ? 'linkwatcher'
+                    : null;
 
         let apiKey = '';
+        let secretKey = '';
         let endpointUrl = '';
         let accessMode: 'full_api' | 'mcp' = 'full_api';
         let authScheme: 'bearer' | 'x_api_key' = 'bearer';
@@ -945,6 +989,11 @@ export default function App() {
         } else if (builtin === 'linkavista') {
           apiKey = secrets.linkavistaApiKey?.trim() || '';
           authScheme = 'x_api_key';
+        } else if (builtin === 'semjuice') {
+          apiKey = secrets.semjuicePublicKey?.trim() || '';
+          secretKey = secrets.semjuiceSecretKey?.trim() || '';
+          endpointUrl = secrets.semjuiceApiBaseUrl?.trim() || '';
+          authScheme = 'x_api_key';
         } else if (builtin === 'linkwatcher') {
           apiKey = secrets.linkwatcherApiKey?.trim() || '';
         } else {
@@ -963,6 +1012,7 @@ export default function App() {
         }
 
         if (!apiKey && !endpointUrl) continue;
+        if (builtin === 'semjuice' && (!apiKey || !secretKey || !endpointUrl)) continue;
 
         try {
           const resp = await fetch('/api/platforms/test-and-sync', {
@@ -973,6 +1023,7 @@ export default function App() {
               name: p.name,
               accessMode,
               apiKey,
+              secretKey: secretKey || undefined,
               endpointUrl,
               authScheme,
             }),
@@ -1416,7 +1467,7 @@ export default function App() {
               settings={workspaceSettings}
               platforms={platforms}
               onSaveSettings={handleSaveWorkspaceSettings}
-              onTogglePlatformPricingSource={handleTogglePlatformPricingSource}
+              onSavePricingAssignment={handleSavePricingAssignment}
             />
           )}
 
@@ -1462,11 +1513,14 @@ export default function App() {
               sites={sites}
               knownSites={knownSites}
               secrets={secrets}
+              globalPricingRule={workspaceSettings.pricingRule}
+              eurRate={workspaceSettings.fxRates?.EUR || 0.92}
               syncToken={syncToken}
               recordedNotice={recordedNotice}
               onClearRecordedNotice={() => setRecordedNotice('')}
               onPullRecordedSteps={syncRecordedFlows}
               onSavePlatform={handleSavePlatform}
+              onSavePricingAssignment={handleSavePricingAssignment}
               onDeletePlatform={handleDeletePlatform}
               onRecordKnownDomains={handleRecordKnownDomains}
               onDeleteKnownSite={handleDeleteKnownSite}

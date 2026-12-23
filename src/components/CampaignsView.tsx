@@ -6,7 +6,13 @@ import {
   exportGuestPostNowFromCampaign,
   isGuestPostNowPlatform,
 } from '../utils/guestPostNowExport';
-import { computeEffectivePrice, isLinkavistaPlatform } from '../utils/pricingRules';
+import {
+  computeEffectivePrice,
+  hasCustomAssignedRule,
+  isLinkavistaPlatform,
+  isSemjuicePlatform,
+  resolvePlatformTaxPercent,
+} from '../utils/pricingRules';
 import type {
   CampaignQueueItem,
   CampaignRun,
@@ -117,14 +123,17 @@ export function CampaignsView({
       sites,
       camp.name
     );
-    const usedGlobal = Boolean(globalPricingRule && plat?.pricingSource === 'global');
-    const pct = plat?.priceMarkupPercent ?? 90;
-    const flat = plat?.priceFlatMarkup ?? 0;
-    const marginLabel = usedGlobal
-      ? 'Global Pricing Rules'
-      : flat
-        ? `+${pct}% / +$${flat}`
-        : `+${pct}%`;
+    const usedGlobal = !hasCustomAssignedRule(plat);
+    const taxInfo = resolvePlatformTaxPercent(plat, globalPricingRule);
+    const customRule = plat?.customPricingRule;
+    const baseLabel = usedGlobal
+      ? 'General Pricing Rules'
+      : customRule?.mode === 'tiered'
+        ? 'Custom Value Slabs'
+        : customRule?.flatMarkup
+          ? `Custom +${customRule.marginPercent}% / +$${customRule.flatMarkup}`
+          : `Custom +${customRule?.marginPercent ?? 0}%`;
+    const marginLabel = taxInfo.taxPercent > 0 ? `${baseLabel} + ${taxInfo.taxPercent}% tax` : baseLabel;
     setStatusNotice(
       exportedCount > 0
         ? `Pushed ${exportedCount} site(s) to GuestPostNow Sheet (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} applied in whole USD). Upload at GuestPostNow /add-new-website.`
@@ -155,6 +164,19 @@ export function CampaignsView({
     return isLinkavistaPlatform(plat.slug || plat.name) && Boolean(secrets.linkavistaApiKey?.trim());
   }
 
+  function isSemjuiceDirectApi(plat?: PlatformConfig | null): boolean {
+    if (!plat) return false;
+    return (
+      isSemjuicePlatform(plat.slug || plat.name) &&
+      plat.mode === 'api' &&
+      Boolean(
+        secrets.semjuicePublicKey?.trim() &&
+          secrets.semjuiceSecretKey?.trim() &&
+          secrets.semjuiceApiBaseUrl?.trim()
+      )
+    );
+  }
+
   function findCustomApiForPlatform(plat?: PlatformConfig | null) {
     if (!plat) return undefined;
     return (secrets.customLookupApis || []).find(
@@ -169,6 +191,7 @@ export function CampaignsView({
     if (!plat) return false;
     if (isGrowwerDirectApi(plat)) return false;
     if (isLinkavistaPlatform(plat.slug || plat.name)) return false;
+    if (isSemjuicePlatform(plat.slug || plat.name)) return false;
     const isLinkio = plat.slug === 'linkio' || plat.name.toLowerCase().includes('linkio');
     if (isLinkio) return false;
     return Boolean(findCustomApiForPlatform(plat));
@@ -179,6 +202,7 @@ export function CampaignsView({
       isGrowwerDirectApi(plat) ||
       isLinkioDirectApi(plat) ||
       isLinkavistaDirectApi(plat) ||
+      isSemjuiceDirectApi(plat) ||
       isCustomDirectApi(plat)
     );
   }
@@ -422,6 +446,8 @@ export function CampaignsView({
         await runLinkioApiCampaign(created.campaign, created.items, activePlatform);
       } else if (isLinkavistaDirectApi(activePlatform)) {
         await runLinkavistaApiCampaign(created.campaign, created.items, activePlatform);
+      } else if (isSemjuiceDirectApi(activePlatform)) {
+        await runSemjuiceApiCampaign(created.campaign, created.items, activePlatform);
       } else if (isCustomDirectApi(activePlatform)) {
         await runCustomApiCampaign(created.campaign, created.items, activePlatform);
       } else {
@@ -674,6 +700,87 @@ export function CampaignsView({
     }
   }
 
+  async function runSemjuiceApiCampaign(
+    camp: CampaignRun,
+    items: CampaignQueueItem[],
+    plat: PlatformConfig
+  ) {
+    const publicKey = secrets.semjuicePublicKey?.trim() || '';
+    const secretKey = secrets.semjuiceSecretKey?.trim() || '';
+    const baseUrl = secrets.semjuiceApiBaseUrl?.trim() || '';
+    if (!publicKey || !secretKey || !baseUrl) {
+      setStatusNotice(
+        'SEMJuice Public Key, Secret Key, and private API Endpoint URL are required. Configure them in API & Quotas or Platforms & Rules → SEMJuice.'
+      );
+      return;
+    }
+
+    const pendingItems = items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    if (pendingItems.length === 0) {
+      setStatusNotice('All sites in this campaign are already completed or skipped.');
+      return;
+    }
+
+    setRunningApi(true);
+    try {
+      const eurRate = fxRates?.EUR && fxRates.EUR > 0 ? fxRates.EUR : 0.92;
+      const resp = await fetch('/api/platforms/semjuice/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          publicKey,
+          secretKey,
+          baseUrl,
+          usdToEurRate: eurRate,
+          sites: pendingItems.map((i) => {
+            const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
+            return {
+              id: i.siteId,
+              domain: i.domain,
+              url: i.url,
+              niche: full?.niche || i.niche,
+              country: full?.country || 'United States',
+              linkType: full?.linkType || 'Dofollow',
+              currency: full?.currency || i.currency || 'USD',
+              guestPostPrice: i.guestPostPrice,
+              linkInsertionPrice: i.linkInsertionPrice,
+              language: full?.language || i.language,
+              editorialNotes: full?.editorialNotes || '',
+            };
+          }),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'SEMJuice API push failed');
+
+      if (Array.isArray(data.existingDomains) && data.existingDomains.length > 0) {
+        await onRecordKnownDomains(plat.id, data.existingDomains, 'api_sync');
+      }
+
+      const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
+      for (const r of data.results || []) {
+        const match = pendingItems.find((i) => i.siteId === r.siteId || i.domain === r.domain);
+        if (match) {
+          updates.push({
+            itemId: match.id,
+            status: r.status as QueueItemStatus,
+            message: r.message,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        await onApplyItemUpdates(camp.id, updates);
+        const refreshed = await onLoadCampaignItems(camp.id);
+        setActiveItems(refreshed);
+      }
+      setStatusNotice(data.message || `SEMJuice API finished (${updates.length} processed).`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'SEMJuice API upload failed');
+    } finally {
+      setRunningApi(false);
+    }
+  }
+
   async function runCustomApiCampaign(
     camp: CampaignRun,
     items: CampaignQueueItem[],
@@ -832,11 +939,19 @@ export function CampaignsView({
                 ? 'Direct API (No Browser Needed)'
                 : activePlatform.browserProfile}{' '}
               · <strong>Pricing:</strong>{' '}
-              {activePlatform.pricingSource === 'global'
-                ? globalPricingRule?.mode === 'margin'
-                  ? `Global +${globalPricingRule.marginPercent}%${globalPricingRule.taxPercent ? ` + ${globalPricingRule.taxPercent}% tax` : ''}`
-                  : `Global Value Slabs${globalPricingRule?.taxPercent ? ` + ${globalPricingRule.taxPercent}% tax` : ''}`
-                : `+${activePlatform.priceMarkupPercent}% / +$${activePlatform.priceFlatMarkup}`}
+              {(() => {
+                const { taxPercent } = resolvePlatformTaxPercent(activePlatform, globalPricingRule);
+                const taxSuffix = taxPercent > 0 ? ` + ${taxPercent}% tax` : ' + 0% tax';
+                if (hasCustomAssignedRule(activePlatform)) {
+                  const cr = activePlatform.customPricingRule!;
+                  return cr.mode === 'tiered'
+                    ? `Custom Slabs${taxSuffix}`
+                    : `Custom +${cr.marginPercent}%${cr.flatMarkup ? ` / +$${cr.flatMarkup}` : ''}${taxSuffix}`;
+                }
+                return globalPricingRule?.mode === 'margin'
+                  ? `General +${globalPricingRule.marginPercent}%${taxSuffix}`
+                  : `General Value Slabs${taxSuffix}`;
+              })()}
             </div>
             <div>
               <strong>Duplicate Rule:</strong>{' '}
@@ -865,12 +980,33 @@ export function CampaignsView({
                   : 'Paste your Linkavista X-API-Key in API & Quotas to push directly via API.'}
               </div>
             )}
+            {isSemjuicePlatform(activePlatform.slug || activePlatform.name) && (
+              <div
+                className={
+                  isSemjuiceDirectApi(activePlatform)
+                    ? 'text-emerald-700 font-medium'
+                    : 'text-amber-700 font-medium'
+                }
+              >
+                {isSemjuiceDirectApi(activePlatform)
+                  ? 'SEMJuice Publisher API configured — uses General Pricing Rules + Platform Tax %.'
+                  : 'Save your SEMJuice Public Key, Secret Key, and private API Endpoint URL (from app.semjuice.com) in API & Quotas or Platforms & Rules.'}
+              </div>
+            )}
             {isGuestPostNow(activePlatform) && (
               <div className="text-emerald-700 font-medium">
                 GuestPostNow Sheet Mode — prices automatically use{' '}
-                {activePlatform.pricingSource === 'global'
-                  ? 'Global Pricing Rules'
-                  : `+${activePlatform.priceMarkupPercent}%${activePlatform.priceFlatMarkup ? ` / +$${activePlatform.priceFlatMarkup}` : ''} margin`}{' '}
+                {(() => {
+                  const { taxPercent } = resolvePlatformTaxPercent(activePlatform, globalPricingRule);
+                  const taxSuffix = taxPercent > 0 ? ` + ${taxPercent}% tax` : '';
+                  if (hasCustomAssignedRule(activePlatform)) {
+                    const cr = activePlatform.customPricingRule!;
+                    return cr.mode === 'tiered'
+                      ? `Custom Value Slabs${taxSuffix}`
+                      : `Custom +${cr.marginPercent}%${cr.flatMarkup ? ` / +$${cr.flatMarkup}` : ''}${taxSuffix}`;
+                  }
+                  return `General Pricing Rules${taxSuffix}`;
+                })()}{' '}
                 (converted to whole USD).
               </div>
             )}
@@ -1079,6 +1215,21 @@ export function CampaignsView({
                       >
                         <Play className="w-3.5 h-3.5" />
                         {runningApi ? 'Pushing...' : 'Push via Linkavista API'}
+                      </button>
+                    );
+                  }
+                  if (isSemjuiceDirectApi(campPlatform) && campPlatform) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={runningApi || activeCampaign.status === 'completed'}
+                        onClick={() =>
+                          runSemjuiceApiCampaign(activeCampaign, activeItems, campPlatform)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-40"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {runningApi ? 'Pushing...' : 'Push via SEMJuice API'}
                       </button>
                     );
                   }

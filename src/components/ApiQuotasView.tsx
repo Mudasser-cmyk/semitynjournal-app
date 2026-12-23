@@ -76,6 +76,9 @@ interface ApiQuotasViewProps {
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     linkavistaApiKey?: string;
+    semjuicePublicKey?: string;
+    semjuiceSecretKey?: string;
+    semjuiceApiBaseUrl?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
   }) => Promise<void>;
@@ -139,6 +142,9 @@ export function ApiQuotasView({
   const [growwerKey, setGrowwerKey] = useState(secrets.growwerApiKey || '');
   const [linkwatcherKey, setLinkwatcherKey] = useState(secrets.linkwatcherApiKey || '');
   const [linkavistaKey, setLinkavistaKey] = useState(secrets.linkavistaApiKey || '');
+  const [semjuicePublicKey, setSemjuicePublicKey] = useState(secrets.semjuicePublicKey || '');
+  const [semjuiceSecretKey, setSemjuiceSecretKey] = useState(secrets.semjuiceSecretKey || '');
+  const [semjuiceApiBaseUrl, setSemjuiceApiBaseUrl] = useState(secrets.semjuiceApiBaseUrl || '');
   const [customApis, setCustomApis] = useState<CustomLookupApiConfig[]>(
     secrets.customLookupApis || []
   );
@@ -161,6 +167,11 @@ export function ApiQuotasView({
     sandbox?: boolean;
     message: string;
   } | null>(null);
+  const [testingSemjuice, setTestingSemjuice] = useState(false);
+  const [semjuiceTestResult, setSemjuiceTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     setFsStats(getFirestoreDailyStats());
@@ -178,6 +189,9 @@ export function ApiQuotasView({
     setGrowwerKey(secrets.growwerApiKey || '');
     setLinkwatcherKey(secrets.linkwatcherApiKey || '');
     setLinkavistaKey(secrets.linkavistaApiKey || '');
+    setSemjuicePublicKey(secrets.semjuicePublicKey || '');
+    setSemjuiceSecretKey(secrets.semjuiceSecretKey || '');
+    setSemjuiceApiBaseUrl(secrets.semjuiceApiBaseUrl || '');
     setCustomApis(secrets.customLookupApis || []);
     if ((secrets.geminiApiKeys || []).length > 0) {
       setNewLabel(`Gemini Key #${(secrets.geminiApiKeys || []).length + 1}`);
@@ -223,6 +237,9 @@ export function ApiQuotasView({
         collaboratorApiKey: collabKey,
         linkwatcherApiKey: linkwatcherKey,
         linkavistaApiKey: linkavistaKey,
+        semjuicePublicKey,
+        semjuiceSecretKey,
+        semjuiceApiBaseUrl,
         customLookupApis: customApis,
         geminiApiKeys: cleanList,
       });
@@ -383,6 +400,35 @@ export function ApiQuotasView({
     }
   }
 
+  async function handleTestSemjuice() {
+    if (!semjuicePublicKey.trim() || !semjuiceSecretKey.trim()) return;
+    setTestingSemjuice(true);
+    setSemjuiceTestResult(null);
+    try {
+      const resp = await fetch('/api/platforms/semjuice/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          publicKey: semjuicePublicKey.trim(),
+          secretKey: semjuiceSecretKey.trim(),
+          baseUrl: semjuiceApiBaseUrl.trim(),
+        }),
+      });
+      const data = await resp.json();
+      setSemjuiceTestResult({
+        ok: Boolean(data.ok),
+        message: data.message || data.error || 'Checked',
+      });
+    } catch (err) {
+      setSemjuiceTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Test failed',
+      });
+    } finally {
+      setTestingSemjuice(false);
+    }
+  }
+
   function handleAddCustomApi() {
     if (!customName.trim() || !customUrl.trim()) return;
     const next: CustomLookupApiConfig = {
@@ -413,6 +459,9 @@ export function ApiQuotasView({
         growwerApiKey: growwerKey.trim(),
         linkwatcherApiKey: linkwatcherKey.trim(),
         linkavistaApiKey: linkavistaKey.trim(),
+        semjuicePublicKey: semjuicePublicKey.trim(),
+        semjuiceSecretKey: semjuiceSecretKey.trim(),
+        semjuiceApiBaseUrl: semjuiceApiBaseUrl.trim(),
         customLookupApis: customApis,
         geminiApiKeys: geminiKeys,
       });
@@ -1114,6 +1163,62 @@ export function ApiQuotasView({
                   <XCircle className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span>{linkavistaTestResult.message}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2 md:col-span-2 pt-3 border-t border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-medium text-slate-700">
+                SEMJuice Publisher API (app.semjuice.com)
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleTestSemjuice()}
+                disabled={testingSemjuice || !semjuicePublicKey.trim() || !semjuiceSecretKey.trim()}
+                className="text-xs font-medium text-blue-700 hover:underline disabled:opacity-40"
+              >
+                {testingSemjuice ? 'Testing...' : 'Test Connection'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <input
+                type="password"
+                value={semjuicePublicKey}
+                onChange={(e) => setSemjuicePublicKey(e.target.value)}
+                placeholder="Public API key"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
+              />
+              <input
+                type="password"
+                value={semjuiceSecretKey}
+                onChange={(e) => setSemjuiceSecretKey(e.target.value)}
+                placeholder="Secret API key"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
+              />
+            </div>
+            <input
+              type="url"
+              value={semjuiceApiBaseUrl}
+              onChange={(e) => setSemjuiceApiBaseUrl(e.target.value)}
+              placeholder="API Endpoint URL from your app.semjuice.com API docs (e.g. https://app.semjuice.com/api/...)"
+              className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
+            />
+            <p className="text-[11px] text-slate-500">
+              Stored privately in your workspace (never hardcoded in app code). Because SEMJuice&apos;s API docs are private behind login, paste your exact <span className="font-mono">https://*.semjuice.com/...</span> endpoint URL from inside your account to enable live API testing &amp; sync.
+            </p>
+            {semjuiceTestResult && (
+              <div
+                className={`flex items-center gap-1.5 text-xs ${
+                  semjuiceTestResult.ok ? 'text-emerald-700' : 'text-red-600'
+                }`}
+              >
+                {semjuiceTestResult.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{semjuiceTestResult.message}</span>
               </div>
             )}
           </div>

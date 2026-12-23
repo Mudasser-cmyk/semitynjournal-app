@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -225,6 +226,9 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
         collaboratorApiKey: data.collaboratorApiKey || '',
         linkwatcherApiKey: data.linkwatcherApiKey || '',
         linkavistaApiKey: data.linkavistaApiKey || '',
+        semjuicePublicKey: data.semjuicePublicKey || '',
+        semjuiceSecretKey: data.semjuiceSecretKey || '',
+        semjuiceApiBaseUrl: data.semjuiceApiBaseUrl || '',
         customLookupApis: Array.isArray(data.customLookupApis) ? data.customLookupApis : [],
         geminiApiKeys: Array.isArray(data.geminiApiKeys) ? data.geminiApiKeys : [],
         telegramBotToken: data.telegramBotToken || '',
@@ -240,6 +244,9 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
       collaboratorApiKey: '',
       linkwatcherApiKey: '',
       linkavistaApiKey: '',
+      semjuicePublicKey: '',
+      semjuiceSecretKey: '',
+      semjuiceApiBaseUrl: '',
       customLookupApis: [],
       geminiApiKeys: [],
       telegramBotToken: '',
@@ -299,6 +306,9 @@ export async function savePrivateSecrets(
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     linkavistaApiKey?: string;
+    semjuicePublicKey?: string;
+    semjuiceSecretKey?: string;
+    semjuiceApiBaseUrl?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
     telegramBotToken?: string;
@@ -321,6 +331,9 @@ export async function savePrivateSecrets(
       collaboratorApiKey: clampStr(secrets.collaboratorApiKey, 256),
       linkwatcherApiKey: clampStr(secrets.linkwatcherApiKey ?? '', 256),
       linkavistaApiKey: clampStr(secrets.linkavistaApiKey ?? '', 256),
+      semjuicePublicKey: clampStr(secrets.semjuicePublicKey ?? '', 256),
+      semjuiceSecretKey: clampStr(secrets.semjuiceSecretKey ?? '', 256),
+      semjuiceApiBaseUrl: clampStr(secrets.semjuiceApiBaseUrl ?? '', 500),
       customLookupApis: sanitizeCustomLookupApis(secrets.customLookupApis),
       geminiApiKeys: sanitizeGeminiApiKeys(secrets.geminiApiKeys),
       telegramBotToken: clampStr(secrets.telegramBotToken ?? '', 256),
@@ -588,12 +601,34 @@ export async function savePlatform(
   const cleanSteps = sanitizeAutomationSteps(platform.automationSteps);
 
   try {
+    const taxPayload =
+      typeof platform.taxPercent === 'number' && Number.isFinite(platform.taxPercent)
+        ? clampNum(platform.taxPercent, 0, 100)
+        : undefined;
+    const customRulePayload = platform.customPricingRule
+      ? {
+          enabled: Boolean(platform.customPricingRule.enabled),
+          mode: platform.customPricingRule.mode === 'tiered' ? 'tiered' : 'margin',
+          marginPercent: clampNum(platform.customPricingRule.marginPercent, -90, 1000),
+          flatMarkup: clampNum(platform.customPricingRule.flatMarkup, -10000, 100000),
+          aboveMaxMultiplier: clampNum(platform.customPricingRule.aboveMaxMultiplier ?? 1.7, 1, 10),
+          brackets: Array.isArray(platform.customPricingRule.brackets)
+            ? platform.customPricingRule.brackets.slice(0, 40).map((b, idx) => ({
+                id: clampStr(b?.id || `b_${idx + 1}`, 48) || `b_${idx + 1}`,
+                minCost: clampNum(b?.minCost, 0, 1000000),
+                maxCost: clampNum(b?.maxCost, 0, 1000000),
+                targetPrice: clampNum(b?.targetPrice, 1, 10000000),
+              }))
+            : [],
+        }
+      : undefined;
+
     if (existingId) {
-      await updateDoc(doc(db, 'users', uid, 'platforms', id), {
+      const updatePayload: Record<string, unknown> = {
         name: clampStr(platform.name, 100) || 'Custom Platform',
         mode: platform.mode,
         duplicatePolicy: platform.duplicatePolicy,
-        pricingSource: platform.pricingSource === 'global' ? 'global' : 'platform',
+        pricingSource: customRulePayload?.enabled ? 'platform' : 'global',
         priceMarkupPercent: clampNum(platform.priceMarkupPercent, -90, 1000),
         priceFlatMarkup: clampNum(platform.priceFlatMarkup, -10000, 100000),
         addSiteUrl: clampStr(platform.addSiteUrl, 500),
@@ -605,15 +640,19 @@ export async function savePlatform(
         setupNotes: cleanSetupNotes,
         automationSteps: cleanSteps,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (taxPayload !== undefined) updatePayload.taxPercent = taxPayload;
+      else updatePayload.taxPercent = deleteField();
+      if (customRulePayload !== undefined) updatePayload.customPricingRule = customRulePayload;
+      await updateDoc(doc(db, 'users', uid, 'platforms', id), updatePayload);
     } else {
-      await setDoc(doc(db, 'users', uid, 'platforms', id), {
+      const createPayload: Record<string, unknown> = {
         ownerId: uid,
         slug: cleanSlug,
         name: clampStr(platform.name, 100) || 'Custom Platform',
         mode: platform.mode,
         duplicatePolicy: platform.duplicatePolicy,
-        pricingSource: platform.pricingSource === 'global' ? 'global' : 'platform',
+        pricingSource: customRulePayload?.enabled ? 'platform' : 'global',
         priceMarkupPercent: clampNum(platform.priceMarkupPercent, -90, 1000),
         priceFlatMarkup: clampNum(platform.priceFlatMarkup, -10000, 100000),
         addSiteUrl: clampStr(platform.addSiteUrl, 500),
@@ -627,7 +666,10 @@ export async function savePlatform(
         knownExistingDomainsCount: 0,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (taxPayload !== undefined) createPayload.taxPercent = taxPayload;
+      if (customRulePayload !== undefined) createPayload.customPricingRule = customRulePayload;
+      await setDoc(doc(db, 'users', uid, 'platforms', id), createPayload);
     }
     trackFirestoreUsage('write', 1, 'platforms');
     return id;
@@ -647,6 +689,58 @@ export async function updatePlatformPricingSource(
       pricingSource: pricingSource === 'global' ? 'global' : 'platform',
       updatedAt: serverTimestamp(),
     });
+    trackFirestoreUsage('write', 1, 'platforms');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updatePlatformPricingAssignment(
+  uid: string,
+  platformId: string,
+  assignment: {
+    taxPercent?: number;
+    customPricingRule?: PlatformConfig['customPricingRule'];
+  }
+): Promise<void> {
+  const path = `users/${uid}/platforms/${platformId}`;
+  try {
+    const cleanCustom = assignment.customPricingRule
+      ? {
+          enabled: Boolean(assignment.customPricingRule.enabled),
+          mode: assignment.customPricingRule.mode === 'tiered' ? 'tiered' : 'margin',
+          marginPercent: clampNum(assignment.customPricingRule.marginPercent, -90, 1000),
+          flatMarkup: clampNum(assignment.customPricingRule.flatMarkup, -10000, 100000),
+          aboveMaxMultiplier: clampNum(assignment.customPricingRule.aboveMaxMultiplier ?? 1.7, 1, 10),
+          brackets: Array.isArray(assignment.customPricingRule.brackets)
+            ? assignment.customPricingRule.brackets.slice(0, 40).map((b, idx) => ({
+                id: clampStr(b?.id || `b_${idx + 1}`, 48) || `b_${idx + 1}`,
+                minCost: clampNum(b?.minCost, 0, 1000000),
+                maxCost: clampNum(b?.maxCost, 0, 1000000),
+                targetPrice: clampNum(b?.targetPrice, 1, 10000000),
+              }))
+            : [],
+        }
+      : {
+          enabled: false,
+          mode: 'margin',
+          marginPercent: 90,
+          flatMarkup: 0,
+          aboveMaxMultiplier: 1.7,
+          brackets: [],
+        };
+
+    const payload: Record<string, unknown> = {
+      pricingSource: cleanCustom.enabled ? 'platform' : 'global',
+      customPricingRule: cleanCustom,
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof assignment.taxPercent === 'number' && Number.isFinite(assignment.taxPercent)) {
+      payload.taxPercent = clampNum(assignment.taxPercent, 0, 100);
+    } else {
+      payload.taxPercent = deleteField();
+    }
+    await updateDoc(doc(db, 'users', uid, 'platforms', platformId), payload);
     trackFirestoreUsage('write', 1, 'platforms');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

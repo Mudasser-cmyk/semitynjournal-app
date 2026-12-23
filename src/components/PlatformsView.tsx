@@ -1,4 +1,5 @@
 import {
+  BadgeDollarSign,
   CheckCircle2,
   Database,
   Download,
@@ -27,12 +28,16 @@ import {
   exportGuestPostNowFromSites,
   isGuestPostNowPlatform,
 } from '../utils/guestPostNowExport';
+import { hasCustomAssignedRule, resolvePlatformTaxPercent } from '../utils/pricingRules';
+import { AssignRuleModal } from './AssignRuleModal';
 import type {
   AutomationStep,
   CustomLookupApiConfig,
   DuplicatePolicy,
   GeminiApiKeyConfig,
+  GlobalPricingRule,
   PlatformConfig,
+  PlatformCustomPricingRule,
   PlatformKnownSite,
   PlatformMode,
   PlatformSelectors,
@@ -47,6 +52,8 @@ interface PlatformsViewProps {
   sites: PublisherSite[];
   knownSites: PlatformKnownSite[];
   secrets: UserIntegrationSecrets;
+  globalPricingRule?: GlobalPricingRule;
+  eurRate?: number;
   syncToken?: string;
   recordedNotice?: string;
   onClearRecordedNotice?: () => void;
@@ -58,6 +65,13 @@ interface PlatformsViewProps {
     >,
     existingId?: string
   ) => Promise<string>;
+  onSavePricingAssignment?: (
+    platformId: string,
+    assignment: {
+      taxPercent?: number;
+      customPricingRule?: PlatformCustomPricingRule;
+    }
+  ) => Promise<void>;
   onDeletePlatform: (platformId: string) => Promise<void>;
   onRecordKnownDomains: (
     platformId: string,
@@ -76,6 +90,9 @@ interface PlatformsViewProps {
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
     linkavistaApiKey?: string;
+    semjuicePublicKey?: string;
+    semjuiceSecretKey?: string;
+    semjuiceApiBaseUrl?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
   }) => Promise<void>;
@@ -98,6 +115,7 @@ function resolveBuiltinKey(slugValue: string, nameValue: string): string {
   if (s.includes('growwer')) return 'growwer';
   if (s.includes('collaborator')) return 'collaborator';
   if (s.includes('linkavista')) return 'linkavista';
+  if (s.includes('semjuice')) return 'semjuice';
   if (s.includes('linkwatcher')) return 'linkwatcher';
   return '';
 }
@@ -109,6 +127,7 @@ function defaultEndpointFor(builtin: string, accessChoice: PlatformApiAccessChoi
   if (builtin === 'growwer') return 'https://tool.growwer.com/api/v1';
   if (builtin === 'collaborator') return 'https://collaborator.pro/api/v2/public';
   if (builtin === 'linkavista') return 'https://linkavista.com/api/v1/publisher';
+  if (builtin === 'semjuice') return '';
   if (builtin === 'linkwatcher') {
     return accessChoice === 'mcp'
       ? 'https://app.linkwatcher.io/mcp'
@@ -122,11 +141,14 @@ export function PlatformsView({
   sites,
   knownSites,
   secrets,
+  globalPricingRule,
+  eurRate = 0.92,
   syncToken,
   recordedNotice,
   onClearRecordedNotice,
   onPullRecordedSteps,
   onSavePlatform,
+  onSavePricingAssignment,
   onDeletePlatform,
   onRecordKnownDomains,
   onDeleteKnownSite,
@@ -134,13 +156,16 @@ export function PlatformsView({
   onSaveSecrets,
 }: PlatformsViewProps) {
   const [modalOpen, setModalOpen] = useState(false);
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignTargetPlatformId, setAssignTargetPlatformId] = useState<string | undefined>(undefined);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
   const [mode, setMode] = useState<PlatformMode>('extension');
   const [duplicatePolicy, setDuplicatePolicy] = useState<DuplicatePolicy>('skip_existing');
-  const [priceMarkupPercent, setPriceMarkupPercent] = useState(15);
+  const [priceMarkupPercent, setPriceMarkupPercent] = useState(0);
   const [priceFlatMarkup, setPriceFlatMarkup] = useState(0);
+  const [taxPercentInput, setTaxPercentInput] = useState<string>('');
   const [addSiteUrl, setAddSiteUrl] = useState('');
   const [mySitesUrl, setMySitesUrl] = useState('');
   const [browserProfile, setBrowserProfile] = useState('Chrome Profile 1');
@@ -152,6 +177,7 @@ export function PlatformsView({
   // Per-Platform Full Access API vs MCP Config inside Platforms & Rules
   const [apiAccessChoice, setApiAccessChoice] = useState<PlatformApiAccessChoice>('none');
   const [platformApiKey, setPlatformApiKey] = useState('');
+  const [platformApiSecret, setPlatformApiSecret] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
   const [apiEndpointUrl, setApiEndpointUrl] = useState('');
   const [apiOrderUrl, setApiOrderUrl] = useState('');
@@ -237,6 +263,18 @@ export function PlatformsView({
         ? { label: 'Publisher API v1 Connected', configured: true, mode: 'full_api' }
         : { label: 'No API Key (Paste X-API-Key)', configured: false, mode: 'none' };
     }
+    if (builtin === 'semjuice') {
+      const hasKeys = Boolean(
+        secrets.semjuicePublicKey?.trim() && secrets.semjuiceSecretKey?.trim()
+      );
+      if (hasKeys && secrets.semjuiceApiBaseUrl?.trim()) {
+        return { label: 'Publisher API Ready', configured: true, mode: 'full_api' };
+      }
+      if (hasKeys) {
+        return { label: 'Keys Saved (Add Endpoint URL)', configured: true, mode: 'full_api' };
+      }
+      return { label: 'No API Keys Saved', configured: false, mode: 'none' };
+    }
     if (builtin === 'linkwatcher') {
       return secrets.linkwatcherApiKey?.trim()
         ? { label: 'API / MCP Connected', configured: true, mode: 'full_api' }
@@ -284,8 +322,9 @@ export function PlatformsView({
     setSlug('');
     setMode('extension');
     setDuplicatePolicy('skip_existing');
-    setPriceMarkupPercent(15);
+    setPriceMarkupPercent(0);
     setPriceFlatMarkup(0);
+    setTaxPercentInput('');
     setAddSiteUrl('');
     setMySitesUrl('');
     setBrowserProfile('Chrome Profile 1');
@@ -299,6 +338,7 @@ export function PlatformsView({
     setHtmlSnippet('');
     setApiAccessChoice('none');
     setPlatformApiKey('');
+    setPlatformApiSecret('');
     setShowApiKey(false);
     setApiEndpointUrl('');
     setApiOrderUrl('');
@@ -317,6 +357,7 @@ export function PlatformsView({
     setDuplicatePolicy(p.duplicatePolicy);
     setPriceMarkupPercent(p.priceMarkupPercent);
     setPriceFlatMarkup(p.priceFlatMarkup);
+    setTaxPercentInput(typeof p.taxPercent === 'number' ? String(p.taxPercent) : '');
     setAddSiteUrl(p.addSiteUrl);
     setMySitesUrl(p.mySitesUrl);
     setBrowserProfile(p.browserProfile);
@@ -385,7 +426,19 @@ export function PlatformsView({
     } else if (builtin === 'linkavista') {
       setApiAccessChoice(secrets.linkavistaApiKey?.trim() || p.mode === 'api' ? 'full_api' : 'none');
       setPlatformApiKey(secrets.linkavistaApiKey || '');
+      setPlatformApiSecret('');
       setApiEndpointUrl(defaultEndpointFor('linkavista', 'full_api'));
+      setApiOrderUrl('');
+      setApiDetailsUrl('');
+      setApiAuthScheme('x_api_key');
+      setCustomApiId(undefined);
+    } else if (builtin === 'semjuice') {
+      setApiAccessChoice(
+        secrets.semjuicePublicKey?.trim() || p.mode === 'api' ? 'full_api' : 'none'
+      );
+      setPlatformApiKey(secrets.semjuicePublicKey || '');
+      setPlatformApiSecret(secrets.semjuiceSecretKey || '');
+      setApiEndpointUrl(secrets.semjuiceApiBaseUrl || '');
       setApiOrderUrl('');
       setApiDetailsUrl('');
       setApiAuthScheme('x_api_key');
@@ -498,6 +551,7 @@ export function PlatformsView({
           name: name || activeSlug || 'Platform',
           accessMode: apiAccessChoice,
           apiKey: platformApiKey.trim(),
+          secretKey: platformApiSecret.trim(),
           endpointUrl: apiEndpointUrl.trim(),
           authScheme: apiAuthScheme,
         }),
@@ -565,6 +619,10 @@ export function PlatformsView({
       }
 
       const existingPlat = editingId ? platforms.find((pl) => pl.id === editingId) : undefined;
+      const parsedTax =
+        taxPercentInput.trim() === ''
+          ? undefined
+          : Math.max(0, Math.min(100, Number(taxPercentInput) || 0));
       const savedPlatformId = await onSavePlatform(
         {
           slug: cleanSlug,
@@ -573,7 +631,9 @@ export function PlatformsView({
           duplicatePolicy,
           priceMarkupPercent,
           priceFlatMarkup,
-          pricingSource: existingPlat?.pricingSource || (builtin === 'linkavista' ? 'global' : 'platform'),
+          taxPercent: parsedTax,
+          customPricingRule: existingPlat?.customPricingRule,
+          pricingSource: existingPlat?.customPricingRule?.enabled ? 'platform' : 'global',
           addSiteUrl,
           mySitesUrl,
           browserProfile,
@@ -595,6 +655,9 @@ export function PlatformsView({
         collaboratorApiKey: secrets.collaboratorApiKey || '',
         linkwatcherApiKey: secrets.linkwatcherApiKey || '',
         linkavistaApiKey: secrets.linkavistaApiKey || '',
+        semjuicePublicKey: secrets.semjuicePublicKey || '',
+        semjuiceSecretKey: secrets.semjuiceSecretKey || '',
+        semjuiceApiBaseUrl: secrets.semjuiceApiBaseUrl || '',
         customLookupApis: [...(secrets.customLookupApis || [])],
         geminiApiKeys: secrets.geminiApiKeys || [],
       };
@@ -610,6 +673,12 @@ export function PlatformsView({
         nextSecrets.collaboratorApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
       } else if (builtin === 'linkavista') {
         nextSecrets.linkavistaApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+      } else if (builtin === 'semjuice') {
+        nextSecrets.semjuicePublicKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+        nextSecrets.semjuiceSecretKey =
+          apiAccessChoice === 'none' ? '' : platformApiSecret.trim();
+        nextSecrets.semjuiceApiBaseUrl =
+          apiAccessChoice === 'none' ? '' : apiEndpointUrl.trim();
       } else if (builtin === 'linkwatcher') {
         nextSecrets.linkwatcherApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
       } else {
@@ -681,7 +750,9 @@ export function PlatformsView({
         duplicatePolicy: nextPolicy,
         priceMarkupPercent: p.priceMarkupPercent,
         priceFlatMarkup: p.priceFlatMarkup,
-        pricingSource: p.pricingSource || 'platform',
+        taxPercent: p.taxPercent,
+        customPricingRule: p.customPricingRule,
+        pricingSource: p.customPricingRule?.enabled ? 'platform' : 'global',
         addSiteUrl: p.addSiteUrl,
         mySitesUrl: p.mySitesUrl,
         browserProfile: p.browserProfile,
@@ -806,6 +877,14 @@ export function PlatformsView({
           openEditPlatform(p);
           throw new Error('Paste your Linkavista Publisher API Key (X-API-Key) first.');
         }
+      } else if (builtin === 'semjuice') {
+        apiKey = secrets.semjuicePublicKey?.trim() || '';
+        endpointUrl = secrets.semjuiceApiBaseUrl?.trim() || '';
+        authScheme = 'x_api_key';
+        if (!apiKey || !secrets.semjuiceSecretKey?.trim() || !endpointUrl) {
+          openEditPlatform(p);
+          throw new Error('Paste your SEMJuice Public Key, Secret Key, and API Endpoint URL first.');
+        }
       } else if (builtin === 'linkwatcher') {
         apiKey = secrets.linkwatcherApiKey?.trim() || '';
         if (!apiKey) {
@@ -830,6 +909,7 @@ export function PlatformsView({
           name: p.name,
           accessMode,
           apiKey,
+          secretKey: builtin === 'semjuice' ? secrets.semjuiceSecretKey?.trim() || '' : undefined,
           endpointUrl,
           authScheme,
         }),
@@ -858,10 +938,14 @@ export function PlatformsView({
 
   function downloadPlatformCsv(p: PlatformConfig) {
     if (isGuestPostNowPlatform(p.slug || p.name)) {
-      const { exportedCount, fileCount, markupPercent } = exportGuestPostNowFromSites(sites, p);
+      const { exportedCount, fileCount, usedGlobal } = exportGuestPostNowFromSites(
+        sites,
+        p,
+        globalPricingRule
+      );
       setSyncMessage(
         exportedCount > 0
-          ? `GuestPostNow sheet exported (${exportedCount} sites, ${fileCount} CSV file${fileCount > 1 ? 's' : ''}, +${markupPercent}% margin applied).`
+          ? `GuestPostNow sheet exported (${exportedCount} sites, ${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${usedGlobal ? 'General Pricing Rules' : 'Custom Rule'} + Tax applied).`
           : 'No eligible sites with a valid domain and Guest Post price to export.'
       );
       return;
@@ -1008,6 +1092,16 @@ export function PlatformsView({
               Add Linkavista (API)
             </button>
           )}
+          {!platforms.some((p) => p.slug === 'semjuice') && (
+            <button
+              type="button"
+              onClick={() => addMissingPreset('semjuice')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add SEMJuice (API)
+            </button>
+          )}
           {!platforms.some((p) => p.slug === 'linkwatcher') && (
             <button
               type="button"
@@ -1016,6 +1110,19 @@ export function PlatformsView({
             >
               <Plus className="w-3.5 h-3.5" />
               Add Linkwatcher
+            </button>
+          )}
+          {onSavePricingAssignment && platforms.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setAssignTargetPlatformId(platforms[0]?.id);
+                setAssignModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 whitespace-nowrap"
+            >
+              <BadgeDollarSign className="w-3.5 h-3.5" />
+              Assign Rule to Platform
             </button>
           )}
           <button
@@ -1139,12 +1246,31 @@ export function PlatformsView({
                     </button>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-500">Price Rule</span>
-                    <span className="font-mono tabular-nums font-medium text-slate-900">
-                      {p.pricingSource === 'global'
-                        ? 'Global Pricing Rules'
-                        : `+${p.priceMarkupPercent}% / +$${p.priceFlatMarkup}`}
-                    </span>
+                    <span className="text-slate-500">Platform Tax (%)</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onSavePricingAssignment) {
+                          setAssignTargetPlatformId(p.id);
+                          setAssignModalOpen(true);
+                        } else {
+                          openEditPlatform(p);
+                        }
+                      }}
+                      className="font-mono tabular-nums font-semibold text-slate-900 hover:text-blue-700 hover:underline"
+                    >
+                      {(() => {
+                        const t = resolvePlatformTaxPercent(p, globalPricingRule);
+                        const custom = hasCustomAssignedRule(p);
+                        const taxLabel =
+                          t.taxSource === 'platform'
+                            ? `${t.taxPercent}% Tax`
+                            : t.taxSource === 'global'
+                              ? `${t.taxPercent}% Tax (General)`
+                              : '0% Tax';
+                        return custom ? `${taxLabel} · Custom Rule` : taxLabel;
+                      })()}
+                    </button>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-slate-500">Previously Added Sites</span>
@@ -1528,27 +1654,21 @@ export function PlatformsView({
                     className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
                   />
                 </label>
-                <label className="block text-xs font-medium text-slate-700">
-                  Price Markup (%)
+                <label className="block text-xs font-medium text-slate-700 sm:col-span-2">
+                  Platform Tax / Fee (%)
                   <input
                     type="number"
-                    min={-90}
-                    max={1000}
-                    value={priceMarkupPercent}
-                    onChange={(e) => setPriceMarkupPercent(Number(e.target.value))}
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={taxPercentInput}
+                    onChange={(e) => setTaxPercentInput(e.target.value)}
+                    placeholder={`Blank = follow General Pricing Rules Tax (${globalPricingRule?.taxPercent ?? 0}%)`}
                     className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono tabular-nums"
                   />
-                </label>
-                <label className="block text-xs font-medium text-slate-700">
-                  Flat Markup (+$)
-                  <input
-                    type="number"
-                    min={-10000}
-                    max={100000}
-                    value={priceFlatMarkup}
-                    onChange={(e) => setPriceFlatMarkup(Number(e.target.value))}
-                    className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm font-mono tabular-nums"
-                  />
+                  <span className="mt-1 block text-[11px] font-normal text-slate-500">
+                    Base prices automatically follow the <strong>General Pricing Rules</strong> page. Only set this platform&apos;s own Tax % here (or use &ldquo;Assign Rule to Platform&rdquo; to override).
+                  </span>
                 </label>
                 <label className="block text-xs font-medium text-slate-700">
                   Add Site Page URL
@@ -1652,7 +1772,9 @@ export function PlatformsView({
                                   ? 'gw_sk_...'
                                   : currentModalBuiltin === 'linkavista'
                                     ? 'lav_... (X-API-Key)'
-                                    : 'Paste your private API / MCP key'
+                                    : currentModalBuiltin === 'semjuice'
+                                      ? 'Public API key'
+                                      : 'Paste your private API / MCP key'
                             }
                             className="flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
                           />
@@ -1684,6 +1806,34 @@ export function PlatformsView({
                           </button>
                         </div>
                       </label>
+
+                      {currentModalBuiltin === 'semjuice' && (
+                        <div className="space-y-2.5 pt-1">
+                          <label className="block text-xs font-medium text-slate-700">
+                            SEMJuice Secret API Key
+                            <input
+                              type={showApiKey ? 'text' : 'password'}
+                              value={platformApiSecret}
+                              onChange={(e) => setPlatformApiSecret(e.target.value)}
+                              placeholder="Secret API key"
+                              className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                            />
+                          </label>
+                          <label className="block text-xs font-medium text-slate-700">
+                            SEMJuice Private API Endpoint URL (https://*.semjuice.com/...)
+                            <input
+                              type="url"
+                              value={apiEndpointUrl}
+                              onChange={(e) => setApiEndpointUrl(e.target.value)}
+                              placeholder="https://app.semjuice.com/api/..."
+                              className="mt-1 w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                            />
+                          </label>
+                          <p className="text-[11px] text-slate-500">
+                            Copy the exact API endpoint URL shown inside your logged-in app.semjuice.com dashboard to test or sync directly.
+                          </p>
+                        </div>
+                      )}
 
                       {!currentModalBuiltin && (
                         <>
@@ -2093,6 +2243,24 @@ export function PlatformsView({
             </form>
           </div>
         </div>
+      )}
+
+      {onSavePricingAssignment && (
+        <AssignRuleModal
+          open={assignModalOpen}
+          platforms={platforms}
+          initialPlatformId={assignTargetPlatformId}
+          globalRule={globalPricingRule}
+          eurRate={eurRate}
+          onClose={() => setAssignModalOpen(false)}
+          onSaveAssignment={async (platId, assignment) => {
+            await onSavePricingAssignment(platId, assignment);
+            const target = platforms.find((x) => x.id === platId);
+            setSyncMessage(
+              `Updated pricing rule & tax % for ${target?.name || 'platform'}.`
+            );
+          }}
+        />
       )}
     </div>
   );

@@ -1,4 +1,9 @@
-import type { GlobalPricingRule, PlatformConfig, PricingBracket } from '../types';
+import type {
+  GlobalPricingRule,
+  PlatformConfig,
+  PlatformCustomPricingRule,
+  PricingBracket,
+} from '../types';
 
 export const DEFAULT_PRICING_BRACKETS: PricingBracket[] = [
   { id: 'b_0_20', minCost: 0, maxCost: 20, targetPrice: 70 },
@@ -29,14 +34,25 @@ export function createDefaultGlobalPricingRule(): GlobalPricingRule {
   };
 }
 
-export function sanitizePricingRule(input?: Partial<GlobalPricingRule> | null): GlobalPricingRule {
-  const def = createDefaultGlobalPricingRule();
-  if (!input || typeof input !== 'object') return def;
+export function createDefaultCustomPricingRule(
+  globalRule?: GlobalPricingRule | null
+): PlatformCustomPricingRule {
+  const base = sanitizePricingRule(globalRule);
+  return {
+    enabled: false,
+    mode: 'margin',
+    marginPercent: base.marginPercent || 90,
+    flatMarkup: 0,
+    aboveMaxMultiplier: base.aboveMaxMultiplier || 1.7,
+    brackets: base.brackets.map((b) => ({ ...b })),
+  };
+}
 
-  const rawBrackets = Array.isArray(input.brackets) ? input.brackets : def.brackets;
-  const cleanBrackets: PricingBracket[] = rawBrackets
+function sanitizeBrackets(rawBrackets: unknown, fallback: PricingBracket[]): PricingBracket[] {
+  const list = Array.isArray(rawBrackets) ? rawBrackets : fallback;
+  const clean: PricingBracket[] = list
     .slice(0, 40)
-    .map((b, idx) => ({
+    .map((b: any, idx: number) => ({
       id: String(b?.id || `b_${idx + 1}`).slice(0, 48).replace(/[^a-zA-Z0-9_-]/g, '_'),
       minCost: Math.max(0, Math.min(1000000, Number(b?.minCost) || 0)),
       maxCost: Math.max(0, Math.min(1000000, Number(b?.maxCost) || 0)),
@@ -44,6 +60,12 @@ export function sanitizePricingRule(input?: Partial<GlobalPricingRule> | null): 
     }))
     .filter((b) => b.maxCost >= b.minCost)
     .sort((a, b) => a.minCost - b.minCost || a.maxCost - b.maxCost);
+  return clean.length > 0 ? clean : fallback.map((b) => ({ ...b }));
+}
+
+export function sanitizePricingRule(input?: Partial<GlobalPricingRule> | null): GlobalPricingRule {
+  const def = createDefaultGlobalPricingRule();
+  if (!input || typeof input !== 'object') return def;
 
   return {
     mode: input.mode === 'margin' ? 'margin' : 'tiered',
@@ -56,7 +78,27 @@ export function sanitizePricingRule(input?: Partial<GlobalPricingRule> | null): 
       Math.min(10, Number(input.aboveMaxMultiplier ?? def.aboveMaxMultiplier) || 1.7)
     ),
     roundToWhole: input.roundToWhole !== false,
-    brackets: cleanBrackets.length > 0 ? cleanBrackets : def.brackets,
+    brackets: sanitizeBrackets(input.brackets, def.brackets),
+  };
+}
+
+export function sanitizeCustomPricingRule(
+  input?: Partial<PlatformCustomPricingRule> | null,
+  fallbackGlobal?: GlobalPricingRule | null
+): PlatformCustomPricingRule {
+  const def = createDefaultCustomPricingRule(fallbackGlobal);
+  if (!input || typeof input !== 'object') return def;
+
+  return {
+    enabled: Boolean(input.enabled),
+    mode: input.mode === 'tiered' ? 'tiered' : 'margin',
+    marginPercent: Math.max(-90, Math.min(1000, Number(input.marginPercent ?? def.marginPercent) || 0)),
+    flatMarkup: Math.max(-10000, Math.min(100000, Number(input.flatMarkup ?? def.flatMarkup) || 0)),
+    aboveMaxMultiplier: Math.max(
+      1,
+      Math.min(10, Number(input.aboveMaxMultiplier ?? def.aboveMaxMultiplier ?? 1.7) || 1.7)
+    ),
+    brackets: sanitizeBrackets(input.brackets, def.brackets || DEFAULT_PRICING_BRACKETS),
   };
 }
 
@@ -68,6 +110,7 @@ export interface PriceBreakdown {
   finalPrice: number;
   sourceLabel: string;
   usedGlobal: boolean;
+  taxSource: 'platform' | 'global' | 'none';
 }
 
 function roundPrice(value: number, whole: boolean): number {
@@ -81,7 +124,7 @@ function roundPrice(value: number, whole: boolean): number {
  */
 export function lookupTieredPrice(
   baseCost: number,
-  rule: GlobalPricingRule
+  rule: Pick<GlobalPricingRule, 'brackets' | 'aboveMaxMultiplier' | 'roundToWhole'>
 ): { price: number; label: string } {
   const cost = Number(baseCost) || 0;
   if (cost <= 0) return { price: 0, label: 'No base cost' };
@@ -115,7 +158,6 @@ export function lookupTieredPrice(
     };
   }
 
-  // Fallback for edge cases below first slab minCost
   const first = sorted[0];
   if (first && cost < first.minCost) {
     return {
@@ -127,9 +169,42 @@ export function lookupTieredPrice(
   return { price: roundPrice(cost, rule.roundToWhole), label: 'Base price' };
 }
 
+/**
+ * Resolves the effective Tax % for a platform:
+ * - If the platform has its own numeric taxPercent set (including 0), that value wins.
+ * - Otherwise, falls back to the general Pricing Rules taxPercent.
+ */
+export function resolvePlatformTaxPercent(
+  platform?: Pick<PlatformConfig, 'taxPercent'> | null,
+  globalRule?: GlobalPricingRule | null
+): { taxPercent: number; taxSource: 'platform' | 'global' | 'none' } {
+  if (typeof platform?.taxPercent === 'number' && Number.isFinite(platform.taxPercent)) {
+    const clamped = Math.max(0, Math.min(100, platform.taxPercent));
+    return { taxPercent: clamped, taxSource: clamped > 0 ? 'platform' : 'none' };
+  }
+  const gTax = Math.max(0, Math.min(100, Number(globalRule?.taxPercent) || 0));
+  return { taxPercent: gTax, taxSource: gTax > 0 ? 'global' : 'none' };
+}
+
+export function hasCustomAssignedRule(
+  platform?: Pick<PlatformConfig, 'customPricingRule'> | null
+): boolean {
+  return Boolean(platform?.customPricingRule?.enabled);
+}
+
+/**
+ * Unified Pricing Engine:
+ * - By DEFAULT, EVERY platform follows the General Pricing Rules (same Value Slabs or Global Margin %).
+ * - ONLY when a custom rule is explicitly assigned via "Assign Rule to Platform" popup
+ *   (customPricingRule.enabled === true) does that platform use its custom rule.
+ * - Each platform applies its own Tax % on top (or falls back to the global default Tax % if blank).
+ */
 export function computePriceBreakdown(
   baseCost: number,
-  platform?: Pick<PlatformConfig, 'pricingSource' | 'priceMarkupPercent' | 'priceFlatMarkup'> | null,
+  platform?: Pick<
+    PlatformConfig,
+    'pricingSource' | 'taxPercent' | 'customPricingRule' | 'priceMarkupPercent' | 'priceFlatMarkup'
+  > | null,
   globalRule?: GlobalPricingRule | null
 ): PriceBreakdown {
   const cost = Number(baseCost) || 0;
@@ -141,70 +216,85 @@ export function computePriceBreakdown(
       taxAmount: 0,
       finalPrice: 0,
       sourceLabel: '—',
-      usedGlobal: false,
+      usedGlobal: true,
+      taxSource: 'none',
     };
   }
 
-  const rule = globalRule ? sanitizePricingRule(globalRule) : null;
-  const useGlobal = Boolean(rule && platform?.pricingSource === 'global');
+  const rule = sanitizePricingRule(globalRule);
+  const { taxPercent, taxSource } = resolvePlatformTaxPercent(platform, rule);
 
-  if (useGlobal && rule) {
+  const custom = platform?.customPricingRule;
+  if (custom?.enabled) {
+    const cleanCustom = sanitizeCustomPricingRule(custom, rule);
     let baseSellPrice = 0;
     let sourceLabel = '';
-    if (rule.mode === 'tiered') {
-      const hit = lookupTieredPrice(cost, rule);
+    if (cleanCustom.mode === 'tiered') {
+      const hit = lookupTieredPrice(cost, {
+        brackets: cleanCustom.brackets || rule.brackets,
+        aboveMaxMultiplier: cleanCustom.aboveMaxMultiplier || rule.aboveMaxMultiplier,
+        roundToWhole: rule.roundToWhole,
+      });
       baseSellPrice = hit.price;
-      sourceLabel = hit.label;
+      sourceLabel = `Custom ${hit.label}`;
     } else {
-      const raw = cost * (1 + rule.marginPercent / 100) + rule.flatMarkup;
+      const raw = cost * (1 + cleanCustom.marginPercent / 100) + cleanCustom.flatMarkup;
       baseSellPrice = Math.max(1, raw);
       sourceLabel =
-        rule.flatMarkup > 0
-          ? `Global +${rule.marginPercent}% + $${rule.flatMarkup}`
-          : `Global +${rule.marginPercent}%`;
+        cleanCustom.flatMarkup !== 0
+          ? `Custom +${cleanCustom.marginPercent}% / +$${cleanCustom.flatMarkup}`
+          : `Custom +${cleanCustom.marginPercent}%`;
     }
-    const taxPct = Math.max(0, rule.taxPercent || 0);
-    const taxAmount = baseSellPrice * (taxPct / 100);
+    const taxAmount = baseSellPrice * (taxPercent / 100);
     const finalPrice = roundPrice(baseSellPrice + taxAmount, rule.roundToWhole);
     return {
       baseCost: cost,
       baseSellPrice: roundPrice(baseSellPrice, rule.roundToWhole),
-      taxPercent: taxPct,
+      taxPercent,
       taxAmount: Math.round(taxAmount * 100) / 100,
       finalPrice,
-      sourceLabel: taxPct > 0 ? `${sourceLabel} + ${taxPct}% tax` : sourceLabel,
-      usedGlobal: true,
+      sourceLabel: taxPercent > 0 ? `${sourceLabel} + ${taxPercent}% tax` : sourceLabel,
+      usedGlobal: false,
+      taxSource,
     };
   }
 
-  // Platform-specific margin rule (keeps Linkio, GuestPostNow, and existing platforms 100% intact!)
-  const pct = platform?.priceMarkupPercent ?? 0;
-  const flat = platform?.priceFlatMarkup ?? 0;
-  const raw = cost * (1 + pct / 100) + flat;
-  const baseSellPrice = Math.max(1, raw);
-  const applyTax = Boolean(rule && rule.applyTaxToCustomPlatforms && rule.taxPercent > 0);
-  const taxPct = applyTax && rule ? rule.taxPercent : 0;
-  const taxAmount = baseSellPrice * (taxPct / 100);
-  const whole = applyTax && rule ? rule.roundToWhole : false;
-  const finalPrice = roundPrice(baseSellPrice + taxAmount, whole);
+  // Default for ALL platforms without an explicit custom rule assignment:
+  let baseSellPrice = 0;
+  let sourceLabel = '';
+  if (rule.mode === 'tiered') {
+    const hit = lookupTieredPrice(cost, rule);
+    baseSellPrice = hit.price;
+    sourceLabel = hit.label;
+  } else {
+    const raw = cost * (1 + rule.marginPercent / 100) + rule.flatMarkup;
+    baseSellPrice = Math.max(1, raw);
+    sourceLabel =
+      rule.flatMarkup !== 0
+        ? `General +${rule.marginPercent}% + $${rule.flatMarkup}`
+        : `General +${rule.marginPercent}%`;
+  }
+  const taxAmount = baseSellPrice * (taxPercent / 100);
+  const finalPrice = roundPrice(baseSellPrice + taxAmount, rule.roundToWhole);
 
   return {
     baseCost: cost,
-    baseSellPrice: Math.round(baseSellPrice * 100) / 100,
-    taxPercent: taxPct,
+    baseSellPrice: roundPrice(baseSellPrice, rule.roundToWhole),
+    taxPercent,
     taxAmount: Math.round(taxAmount * 100) / 100,
     finalPrice,
-    sourceLabel:
-      flat > 0
-        ? `Platform +${pct}% + $${flat}${taxPct > 0 ? ` + ${taxPct}% tax` : ''}`
-        : `Platform +${pct}%${taxPct > 0 ? ` + ${taxPct}% tax` : ''}`,
-    usedGlobal: false,
+    sourceLabel: taxPercent > 0 ? `${sourceLabel} + ${taxPercent}% tax` : sourceLabel,
+    usedGlobal: true,
+    taxSource,
   };
 }
 
 export function computeEffectivePrice(
   baseCost: number,
-  platform?: Pick<PlatformConfig, 'pricingSource' | 'priceMarkupPercent' | 'priceFlatMarkup'> | null,
+  platform?: Pick<
+    PlatformConfig,
+    'pricingSource' | 'taxPercent' | 'customPricingRule' | 'priceMarkupPercent' | 'priceFlatMarkup'
+  > | null,
   globalRule?: GlobalPricingRule | null
 ): number {
   return computePriceBreakdown(baseCost, platform, globalRule).finalPrice;
@@ -212,4 +302,8 @@ export function computeEffectivePrice(
 
 export function isLinkavistaPlatform(slugOrName?: string): boolean {
   return String(slugOrName || '').toLowerCase().includes('linkavista');
+}
+
+export function isSemjuicePlatform(slugOrName?: string): boolean {
+  return String(slugOrName || '').toLowerCase().includes('semjuice');
 }

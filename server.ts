@@ -23,6 +23,10 @@ import {
   testLinkavistaApiKey,
 } from './server/linkavistaApi.ts';
 import {
+  pushSitesToSemjuice,
+  testSemjuiceConnection,
+} from './server/semjuiceApi.ts';
+import {
   isSafePublicHttpUrl,
   runMultiPlatformCheck,
   testCollaboratorToken,
@@ -1814,10 +1818,11 @@ async function createApp() {
   // 8b. Unified Platform API / MCP Test & Existing Sites Sync (Works for ALL platforms & rules)
   app.post('/api/platforms/test-and-sync', async (req, res) => {
     try {
-      const { slug, name, accessMode, apiKey, endpointUrl, authScheme } = req.body || {};
+      const { slug, name, accessMode, apiKey, secretKey, endpointUrl, authScheme } = req.body || {};
       const cleanSlug = String(slug || '').trim().toLowerCase();
       const cleanName = String(name || cleanSlug || 'Platform').trim();
       const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      const cleanSecret = typeof secretKey === 'string' ? secretKey.trim() : '';
       const cleanUrl = typeof endpointUrl === 'string' ? endpointUrl.trim() : '';
       const cleanMode =
         accessMode === 'full_api' || accessMode === 'mcp' || accessMode === 'rest_get'
@@ -1919,6 +1924,27 @@ async function createApp() {
           existingDomains: existing.ok ? existing.domains : [],
           priceByDomain: existing.ok ? existing.priceByDomain : {},
           message: `${ping.message}${existing.ok ? ` · ${existing.domains.length} existing site(s) synced` : ''}`,
+        });
+        return;
+      }
+
+      if (cleanSlug === 'semjuice' || cleanName.toLowerCase().includes('semjuice')) {
+        const result = await testSemjuiceConnection({
+          publicKey: cleanKey,
+          secretKey: cleanSecret,
+          baseUrl: cleanUrl,
+        });
+        if (!result.ok) {
+          res.status(400).json({ ok: false, error: result.error || result.message });
+          return;
+        }
+        res.json({
+          ok: true,
+          platform: 'SEMJuice',
+          modeUsed: 'full_api',
+          existingDomains: result.existingDomains || [],
+          priceByDomain: result.priceByDomain || {},
+          message: result.message,
         });
         return;
       }
@@ -3131,6 +3157,44 @@ async function createApp() {
       res.json(result);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Linkavista API sync failed';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  // 17c. SEMJuice Publisher API Test & Sync (SSRF-restricted to https://*.semjuice.com, never logs keys)
+  app.post('/api/platforms/semjuice/test', async (req, res) => {
+    try {
+      const { publicKey, secretKey, baseUrl } = req.body || {};
+      const result = await testSemjuiceConnection({
+        publicKey: typeof publicKey === 'string' ? publicKey : '',
+        secretKey: typeof secretKey === 'string' ? secretKey : '',
+        baseUrl: typeof baseUrl === 'string' ? baseUrl : '',
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'SEMJuice API test failed';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/platforms/semjuice/sync', async (req, res) => {
+    try {
+      const { publicKey, secretKey, baseUrl, sites, usdToEurRate } = req.body || {};
+      if (!Array.isArray(sites) || sites.length === 0) {
+        res.status(400).json({ ok: false, error: 'No sites provided to push to SEMJuice.' });
+        return;
+      }
+      const eurRate = Number(usdToEurRate);
+      const result = await pushSitesToSemjuice({
+        publicKey: typeof publicKey === 'string' ? publicKey : '',
+        secretKey: typeof secretKey === 'string' ? secretKey : '',
+        baseUrl: typeof baseUrl === 'string' ? baseUrl : '',
+        sites: sites.slice(0, 100),
+        usdToEurRate: Number.isFinite(eurRate) && eurRate > 0 ? eurRate : 0.92,
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'SEMJuice API sync failed';
       res.status(502).json({ ok: false, error: msg });
     }
   });

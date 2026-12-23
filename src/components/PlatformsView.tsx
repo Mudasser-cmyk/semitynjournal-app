@@ -276,12 +276,9 @@ export function PlatformsView({
         secrets.semjuicePublicKey?.trim() && secrets.semjuiceSecretKey?.trim()
       );
       if (hasKeys && secrets.semjuiceApiBaseUrl?.trim()) {
-        return { label: 'Publisher API Ready', configured: true, mode: 'full_api' };
+        return { label: 'Custom Site API Set', configured: true, mode: 'full_api' };
       }
-      if (hasKeys) {
-        return { label: 'Keys Saved (Add Endpoint URL)', configured: true, mode: 'full_api' };
-      }
-      return { label: 'No API Keys Saved', configured: false, mode: 'none' };
+      return { label: 'Extension Mode (Post API only)', configured: false, mode: 'none' };
     }
     if (builtin === 'linkwatcher') {
       return secrets.linkwatcherApiKey?.trim()
@@ -1135,7 +1132,7 @@ export function PlatformsView({
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add SEMJuice (API)
+              Add SEMJuice (Extension)
             </button>
           )}
           {!platforms.some((p) => p.slug === 'linkwatcher') && (

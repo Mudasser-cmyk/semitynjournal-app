@@ -470,6 +470,46 @@ function hashKeyForCache(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 24);
 }
 
+function formatLinkavistaError(res: { status: number; data: any; rawText: string }): string {
+  const parts: string[] = [];
+  const d = res.data;
+  if (d && typeof d === 'object') {
+    const errVal = d.error;
+    if (typeof errVal === 'string' && errVal.trim()) {
+      parts.push(errVal.trim());
+    } else if (errVal && typeof errVal === 'object') {
+      const code = typeof errVal.code === 'string' ? errVal.code.trim() : '';
+      const msg = typeof errVal.message === 'string' ? errVal.message.trim() : '';
+      if (msg && code) parts.push(`${code}: ${msg}`);
+      else if (msg || code) parts.push(msg || code);
+    }
+    if (typeof d.message === 'string' && d.message.trim()) {
+      const msg = d.message.trim();
+      if (!parts.some((p) => p.includes(msg))) parts.push(msg);
+    }
+    if (d.errors && typeof d.errors === 'object') {
+      const fieldErrs: string[] = [];
+      for (const [field, val] of Object.entries(d.errors)) {
+        const text = Array.isArray(val) ? val.join(', ') : String(val || '');
+        if (text.trim()) fieldErrs.push(`${field}: ${text.trim()}`);
+        if (fieldErrs.length >= 3) break;
+      }
+      if (fieldErrs.length > 0) parts.push(fieldErrs.join(' | '));
+    }
+    if (d.max_cents !== undefined && Number(d.max_cents) > 0) {
+      parts.push(`max cap: €${Math.round(Number(d.max_cents) / 100)}`);
+    }
+    if (d.min_cents !== undefined && Number(d.min_cents) > 0) {
+      parts.push(`min: €${Math.round(Number(d.min_cents) / 100)}`);
+    }
+  } else if (res.rawText && res.rawText.trim()) {
+    const snippet = res.rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (snippet) parts.push(snippet);
+  }
+  const base = parts.length > 0 ? parts.join(' — ') : 'Request rejected';
+  return `HTTP ${res.status}: ${base}`.slice(0, 240);
+}
+
 export async function pushSitesToLinkavista(params: {
   apiKey: string;
   sites: LinkavistaSiteInput[];
@@ -557,6 +597,8 @@ export async function pushSitesToLinkavista(params: {
 
   const newlyConfirmedDomains: string[] = [];
   const results: LinkavistaSyncResult['results'] = [];
+  let postSandboxCount = 0;
+  let postOkCount = 0;
 
   for (const s of params.sites.slice(0, 25)) {
     const dom = normalizeHost(s.domain || s.url);
@@ -649,11 +691,7 @@ export async function pushSitesToLinkavista(params: {
       },
     };
 
-    const idempotencyKey = crypto
-      .createHash('sha256')
-      .update(`lv:${dom}:${gpCents}:${safeLiCents}:${langCode}`)
-      .digest('hex')
-      .slice(0, 32);
+    const idempotencyKey = crypto.randomUUID().replace(/-/g, '');
 
     let createRes: { status: number; ok: boolean; data: any; rawText: string };
     try {
@@ -685,7 +723,10 @@ export async function pushSitesToLinkavista(params: {
       const remoteId = createdObj?.id ? ` #${createdObj.id}` : '';
       const remoteStatus = createdObj?.status ? String(createdObj.status) : 'draft';
       const respSandbox = Boolean(isSandbox || createRes.data?.sandbox || createdObj?.sandbox);
-      if (!respSandbox) {
+      postOkCount += 1;
+      if (respSandbox) {
+        postSandboxCount += 1;
+      } else {
         existingSet.add(dom);
         newlyConfirmedDomains.push(dom);
       }
@@ -712,20 +753,26 @@ export async function pushSitesToLinkavista(params: {
         message: 'Already registered on Linkavista (409 skipped).',
       });
     } else {
-      const errDetail =
-        createRes.data?.error ||
-        createRes.data?.message ||
-        `HTTP ${createRes.status}`;
-      const maxCents = createRes.data?.max_cents;
       results.push({
         siteId: s.id,
         domain: dom,
         status: 'failed',
-        message: maxCents
-          ? `${errDetail} (Linkavista max cap: €${Math.round(Number(maxCents) / 100)})`
-          : String(errDetail).slice(0, 180),
+        message: formatLinkavistaError(createRes),
       });
     }
+  }
+
+  if (postOkCount > 0 && postSandboxCount === postOkCount && !params.allowSandbox) {
+    return {
+      ok: false,
+      sandbox: true,
+      existingDomains: [],
+      priceByDomain: cache.priceByDomain,
+      results,
+      error:
+        'Linkavista returned SANDBOX simulation on site creation — ZERO sites were saved. Open Linkavista → Publisher API → click "Switch to real mode" and retry.',
+      message: 'Stopped: Linkavista is returning Sandbox simulation instead of saving sites.',
+    };
   }
 
   const addedCount = results.filter((r) => r.status === 'added').length;

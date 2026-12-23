@@ -295,7 +295,7 @@ export const BUILTIN_PLATFORM_PRESETS: PlatformPresetTemplate[] = [
   {
     slug: 'semjuice',
     name: 'SEMJuice',
-    mode: 'api',
+    mode: 'extension',
     duplicatePolicy: 'skip_existing',
     pricingSource: 'global',
     priceMarkupPercent: 90,
@@ -306,7 +306,7 @@ export const BUILTIN_PLATFORM_PRESETS: PlatformPresetTemplate[] = [
     autoSaveEnabled: true,
     delaySeconds: 4,
     setupNotes:
-      'Publisher account at https://app.semjuice.com/. Paste your Public API Key, Secret API Key, and private API Endpoint URL (from inside your SEMJuice dashboard) in API & Quotas or inside this card. Prices follow General Pricing Rules + Platform Tax % automatically. You can also switch Mode to Chrome Extension anytime.',
+      'SEMJuice API keys are for automatic article publishing (WordPress), not adding websites. Use Chrome Extension mode (and Record Steps on app.semjuice.com) to add sites with General Pricing Rules + Platform Tax % automatically.',
     selectors: {
       urlInput: 'input[name*="url"], input[name*="domain"], input[name*="site"]',
       gpPriceInput: 'input[name*="price"], input[name*="tarif"]',

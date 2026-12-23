@@ -58,7 +58,7 @@ service cloud.firestore {
       return data.keys().hasAll(['ownerId', 'growwerApiKey', 'linkioApiKey', 'collaboratorApiKey', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'growwerApiKey', 'linkioApiKey', 'linkioAccessMode', 'collaboratorApiKey',
-          'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys',
+          'linkwatcherApiKey', 'linkavistaApiKey', 'customLookupApis', 'geminiApiKeys',
           'telegramBotToken', 'alertWebhookUrl', 'updatedAt'
         ])
         && isValidId(data.ownerId)
@@ -69,6 +69,7 @@ service cloud.firestore {
         && (!('linkioAccessMode' in data) || (data.linkioAccessMode is string && data.linkioAccessMode in ['full_api', 'mcp'] && data.linkioAccessMode.size() <= 20))
         && data.collaboratorApiKey is string && data.collaboratorApiKey.size() <= 256
         && (!('linkwatcherApiKey' in data) || (data.linkwatcherApiKey is string && data.linkwatcherApiKey.size() <= 256))
+        && (!('linkavistaApiKey' in data) || (data.linkavistaApiKey is string && data.linkavistaApiKey.size() <= 256))
         && (!('customLookupApis' in data) || (data.customLookupApis is list && data.customLookupApis.size() <= 40 && (data.customLookupApis.size() == 0 || data.customLookupApis[0] is map)))
         && (!('geminiApiKeys' in data) || (data.geminiApiKeys is list && data.geminiApiKeys.size() <= 10 && (data.geminiApiKeys.size() == 0 || data.geminiApiKeys[0] is map)))
         && (!('telegramBotToken' in data) || (data.telegramBotToken is string && data.telegramBotToken.size() <= 256))
@@ -140,7 +141,7 @@ service cloud.firestore {
           'knownExistingDomainsCount', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'slug', 'name', 'mode', 'duplicatePolicy',
+          'ownerId', 'slug', 'name', 'mode', 'duplicatePolicy', 'pricingSource',
           'priceMarkupPercent', 'priceFlatMarkup', 'addSiteUrl', 'mySitesUrl',
           'browserProfile', 'autoSaveEnabled', 'delaySeconds', 'selectors',
           'setupNotes', 'automationSteps',
@@ -153,6 +154,7 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && data.mode in ['api', 'mcp_readonly_ext', 'csv_extension', 'extension']
         && data.duplicatePolicy in ['skip_existing', 'update_or_readd']
+        && (!('pricingSource' in data) || (data.pricingSource is string && data.pricingSource in ['global', 'platform'] && data.pricingSource.size() <= 20))
         && (data.priceMarkupPercent is int || data.priceMarkupPercent is float) && data.priceMarkupPercent >= -90 && data.priceMarkupPercent <= 1000
         && (data.priceFlatMarkup is int || data.priceFlatMarkup is float) && data.priceFlatMarkup >= -10000 && data.priceFlatMarkup <= 100000
         && data.addSiteUrl is string && data.addSiteUrl.size() <= 500
@@ -274,7 +276,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'defaultCurrency', 'minProfitPercent', 'minFlatProfit',
-          'platformCommissions', 'fxRates', 'telegramChatId', 'alertsEnabled',
+          'platformCommissions', 'fxRates', 'pricingRule', 'telegramChatId', 'alertsEnabled',
           'alertOnOrder', 'alertOnUploadFail', 'alertOnSyncIssue',
           'brandName', 'brandTagline', 'contactEmail', 'updatedAt'
         ])
@@ -286,6 +288,7 @@ service cloud.firestore {
         && (data.minFlatProfit is int || data.minFlatProfit is float) && data.minFlatProfit >= 0 && data.minFlatProfit <= 100000
         && data.platformCommissions is map && data.platformCommissions.size() <= 60
         && data.fxRates is map && data.fxRates.size() <= 12
+        && (!('pricingRule' in data) || (data.pricingRule is map && data.pricingRule.size() <= 12))
         && data.telegramChatId is string && data.telegramChatId.size() <= 80
         && data.alertsEnabled is bool
         && data.alertOnOrder is bool
@@ -458,7 +461,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'growwerApiKey', 'linkioApiKey', 'linkioAccessMode', 'collaboratorApiKey',
-            'linkwatcherApiKey', 'customLookupApis', 'geminiApiKeys',
+            'linkwatcherApiKey', 'linkavistaApiKey', 'customLookupApis', 'geminiApiKeys',
             'telegramBotToken', 'alertWebhookUrl', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && docId == 'secrets';
@@ -510,10 +513,11 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'mode', 'duplicatePolicy', 'priceMarkupPercent', 'priceFlatMarkup',
+              'name', 'mode', 'duplicatePolicy', 'pricingSource', 'priceMarkupPercent', 'priceFlatMarkup',
               'addSiteUrl', 'mySitesUrl', 'browserProfile', 'autoSaveEnabled',
               'delaySeconds', 'selectors', 'setupNotes', 'automationSteps', 'updatedAt'
             ])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['pricingSource', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['knownExistingDomainsCount', 'updatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(platformId);
@@ -622,7 +626,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'defaultCurrency', 'minProfitPercent', 'minFlatProfit',
-            'platformCommissions', 'fxRates', 'telegramChatId', 'alertsEnabled',
+            'platformCommissions', 'fxRates', 'pricingRule', 'telegramChatId', 'alertsEnabled',
             'alertOnOrder', 'alertOnUploadFail', 'alertOnSyncIssue',
             'brandName', 'brandTagline', 'contactEmail', 'updatedAt'
           ]);

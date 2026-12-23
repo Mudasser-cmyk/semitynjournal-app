@@ -38,6 +38,7 @@ import type {
   UserProfile,
   WorkspaceSettings,
 } from '../types';
+import { createDefaultGlobalPricingRule, sanitizePricingRule } from '../utils/pricingRules';
 import { DEFAULT_FX_RATES } from '../utils/pricing';
 import { trackFirestoreUsage } from './firestoreTracker';
 
@@ -223,6 +224,7 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
             : undefined,
         collaboratorApiKey: data.collaboratorApiKey || '',
         linkwatcherApiKey: data.linkwatcherApiKey || '',
+        linkavistaApiKey: data.linkavistaApiKey || '',
         customLookupApis: Array.isArray(data.customLookupApis) ? data.customLookupApis : [],
         geminiApiKeys: Array.isArray(data.geminiApiKeys) ? data.geminiApiKeys : [],
         telegramBotToken: data.telegramBotToken || '',
@@ -237,6 +239,7 @@ export async function getPrivateSecrets(uid: string): Promise<UserIntegrationSec
       linkioAccessMode: undefined,
       collaboratorApiKey: '',
       linkwatcherApiKey: '',
+      linkavistaApiKey: '',
       customLookupApis: [],
       geminiApiKeys: [],
       telegramBotToken: '',
@@ -295,6 +298,7 @@ export async function savePrivateSecrets(
     linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
+    linkavistaApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
     telegramBotToken?: string;
@@ -316,6 +320,7 @@ export async function savePrivateSecrets(
       linkioAccessMode: resolvedLinkioMode,
       collaboratorApiKey: clampStr(secrets.collaboratorApiKey, 256),
       linkwatcherApiKey: clampStr(secrets.linkwatcherApiKey ?? '', 256),
+      linkavistaApiKey: clampStr(secrets.linkavistaApiKey ?? '', 256),
       customLookupApis: sanitizeCustomLookupApis(secrets.customLookupApis),
       geminiApiKeys: sanitizeGeminiApiKeys(secrets.geminiApiKeys),
       telegramBotToken: clampStr(secrets.telegramBotToken ?? '', 256),
@@ -588,6 +593,7 @@ export async function savePlatform(
         name: clampStr(platform.name, 100) || 'Custom Platform',
         mode: platform.mode,
         duplicatePolicy: platform.duplicatePolicy,
+        pricingSource: platform.pricingSource === 'global' ? 'global' : 'platform',
         priceMarkupPercent: clampNum(platform.priceMarkupPercent, -90, 1000),
         priceFlatMarkup: clampNum(platform.priceFlatMarkup, -10000, 100000),
         addSiteUrl: clampStr(platform.addSiteUrl, 500),
@@ -607,6 +613,7 @@ export async function savePlatform(
         name: clampStr(platform.name, 100) || 'Custom Platform',
         mode: platform.mode,
         duplicatePolicy: platform.duplicatePolicy,
+        pricingSource: platform.pricingSource === 'global' ? 'global' : 'platform',
         priceMarkupPercent: clampNum(platform.priceMarkupPercent, -90, 1000),
         priceFlatMarkup: clampNum(platform.priceFlatMarkup, -10000, 100000),
         addSiteUrl: clampStr(platform.addSiteUrl, 500),
@@ -626,6 +633,23 @@ export async function savePlatform(
     return id;
   } catch (error) {
     handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function updatePlatformPricingSource(
+  uid: string,
+  platformId: string,
+  pricingSource: 'global' | 'platform'
+): Promise<void> {
+  const path = `users/${uid}/platforms/${platformId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'platforms', platformId), {
+      pricingSource: pricingSource === 'global' ? 'global' : 'platform',
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'platforms');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -1164,6 +1188,7 @@ export function createDefaultWorkspaceSettings(uid: string): WorkspaceSettings {
       icopify: 15,
     },
     fxRates: { ...DEFAULT_FX_RATES },
+    pricingRule: createDefaultGlobalPricingRule(),
     telegramChatId: '',
     alertsEnabled: false,
     alertOnOrder: true,
@@ -1197,6 +1222,7 @@ export async function fetchWorkspaceSettings(uid: string): Promise<WorkspaceSett
           d.fxRates && typeof d.fxRates === 'object'
             ? { ...DEFAULT_FX_RATES, ...(d.fxRates as WorkspaceSettings['fxRates']) }
             : def.fxRates,
+        pricingRule: sanitizePricingRule(d.pricingRule),
         telegramChatId: clampStr(d.telegramChatId || '', 80),
         alertsEnabled: Boolean(d.alertsEnabled),
         alertOnOrder: d.alertOnOrder !== false,
@@ -1245,6 +1271,7 @@ export async function saveWorkspaceSettings(
       minFlatProfit: clampNum(settings.minFlatProfit, 0, 100000),
       platformCommissions: cleanCommissions,
       fxRates: cleanFx,
+      pricingRule: sanitizePricingRule(settings.pricingRule),
       telegramChatId: clampStr(settings.telegramChatId, 80),
       alertsEnabled: Boolean(settings.alertsEnabled),
       alertOnOrder: Boolean(settings.alertOnOrder),

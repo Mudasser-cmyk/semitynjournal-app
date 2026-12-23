@@ -75,6 +75,7 @@ interface ApiQuotasViewProps {
     linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
+    linkavistaApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
   }) => Promise<void>;
@@ -137,6 +138,7 @@ export function ApiQuotasView({
   );
   const [growwerKey, setGrowwerKey] = useState(secrets.growwerApiKey || '');
   const [linkwatcherKey, setLinkwatcherKey] = useState(secrets.linkwatcherApiKey || '');
+  const [linkavistaKey, setLinkavistaKey] = useState(secrets.linkavistaApiKey || '');
   const [customApis, setCustomApis] = useState<CustomLookupApiConfig[]>(
     secrets.customLookupApis || []
   );
@@ -151,6 +153,12 @@ export function ApiQuotasView({
   const [testingCollab, setTestingCollab] = useState(false);
   const [collabTestResult, setCollabTestResult] = useState<{
     ok: boolean;
+    message: string;
+  } | null>(null);
+  const [testingLinkavista, setTestingLinkavista] = useState(false);
+  const [linkavistaTestResult, setLinkavistaTestResult] = useState<{
+    ok: boolean;
+    sandbox?: boolean;
     message: string;
   } | null>(null);
 
@@ -169,6 +177,7 @@ export function ApiQuotasView({
     );
     setGrowwerKey(secrets.growwerApiKey || '');
     setLinkwatcherKey(secrets.linkwatcherApiKey || '');
+    setLinkavistaKey(secrets.linkavistaApiKey || '');
     setCustomApis(secrets.customLookupApis || []);
     if ((secrets.geminiApiKeys || []).length > 0) {
       setNewLabel(`Gemini Key #${(secrets.geminiApiKeys || []).length + 1}`);
@@ -213,6 +222,7 @@ export function ApiQuotasView({
         linkioAccessMode: linkioMode,
         collaboratorApiKey: collabKey,
         linkwatcherApiKey: linkwatcherKey,
+        linkavistaApiKey: linkavistaKey,
         customLookupApis: customApis,
         geminiApiKeys: cleanList,
       });
@@ -347,6 +357,32 @@ export function ApiQuotasView({
     }
   }
 
+  async function handleTestLinkavista() {
+    if (!linkavistaKey.trim()) return;
+    setTestingLinkavista(true);
+    setLinkavistaTestResult(null);
+    try {
+      const resp = await fetch('/api/platforms/linkavista/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: linkavistaKey.trim() }),
+      });
+      const data = await resp.json();
+      setLinkavistaTestResult({
+        ok: Boolean(data.ok),
+        sandbox: Boolean(data.sandbox),
+        message: data.message || data.error || 'Checked',
+      });
+    } catch (err) {
+      setLinkavistaTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Test failed',
+      });
+    } finally {
+      setTestingLinkavista(false);
+    }
+  }
+
   function handleAddCustomApi() {
     if (!customName.trim() || !customUrl.trim()) return;
     const next: CustomLookupApiConfig = {
@@ -376,6 +412,7 @@ export function ApiQuotasView({
         linkioAccessMode: linkioMode,
         growwerApiKey: growwerKey.trim(),
         linkwatcherApiKey: linkwatcherKey.trim(),
+        linkavistaApiKey: linkavistaKey.trim(),
         customLookupApis: customApis,
         geminiApiKeys: geminiKeys,
       });
@@ -1036,6 +1073,50 @@ export function ApiQuotasView({
               className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
             />
           </label>
+
+          <div className="space-y-1.5 md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-medium text-slate-700">
+                Linkavista Publisher API Key (Header: X-API-Key · Secret not required)
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleTestLinkavista()}
+                disabled={testingLinkavista || !linkavistaKey.trim()}
+                className="text-xs font-medium text-blue-700 hover:underline disabled:opacity-40"
+              >
+                {testingLinkavista ? 'Testing...' : 'Test Key'}
+              </button>
+            </div>
+            <input
+              type="password"
+              value={linkavistaKey}
+              onChange={(e) => setLinkavistaKey(e.target.value)}
+              placeholder="lav_..."
+              className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono"
+            />
+            <p className="text-[11px] text-slate-500">
+              Stored privately in your workspace. On Linkavista, click &ldquo;Switch to real mode&rdquo; when you are ready for live submissions (Sandbox calls are simulated).
+            </p>
+            {linkavistaTestResult && (
+              <div
+                className={`flex items-center gap-1.5 text-xs ${
+                  linkavistaTestResult.ok
+                    ? linkavistaTestResult.sandbox
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                    : 'text-red-600'
+                }`}
+              >
+                {linkavistaTestResult.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{linkavistaTestResult.message}</span>
+              </div>
+            )}
+          </div>
         </div>
 
         {addingCustom && (

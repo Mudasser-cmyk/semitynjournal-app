@@ -18,6 +18,11 @@ import {
   type UserPlatformSummary,
 } from './server/orderPlacer.ts';
 import {
+  fetchLinkavistaExistingSites,
+  pushSitesToLinkavista,
+  testLinkavistaApiKey,
+} from './server/linkavistaApi.ts';
+import {
   isSafePublicHttpUrl,
   runMultiPlatformCheck,
   testCollaboratorToken,
@@ -1894,6 +1899,30 @@ async function createApp() {
         return;
       }
 
+      if (cleanSlug === 'linkavista' || cleanName.toLowerCase().includes('linkavista')) {
+        if (cleanKey.length < 10) {
+          res.status(400).json({ ok: false, error: 'Enter your Linkavista Publisher API key (X-API-Key).' });
+          return;
+        }
+        const ping = await testLinkavistaApiKey(cleanKey);
+        if (!ping.ok) {
+          res.status(400).json({ ok: false, error: ping.error || ping.message });
+          return;
+        }
+        const existing = await fetchLinkavistaExistingSites(cleanKey);
+        res.json({
+          ok: true,
+          platform: 'Linkavista',
+          modeUsed: 'full_api',
+          sandbox: ping.sandbox,
+          scopes: ping.scopes,
+          existingDomains: existing.ok ? existing.domains : [],
+          priceByDomain: existing.ok ? existing.priceByDomain : {},
+          message: `${ping.message}${existing.ok ? ` · ${existing.domains.length} existing site(s) synced` : ''}`,
+        });
+        return;
+      }
+
       if (cleanSlug === 'linkwatcher' || cleanName.toLowerCase().includes('linkwatcher')) {
         if (cleanKey.length < 8) {
           res.status(400).json({ ok: false, error: 'Enter your Linkwatcher API / MCP key.' });
@@ -3062,6 +3091,46 @@ async function createApp() {
       res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Collaborator test failed';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  // 17b. Linkavista Publisher API v1 Test & Direct Push/Sync (Server-proxied, never logs apiKey)
+  app.post('/api/platforms/linkavista/test', async (req, res) => {
+    try {
+      const { apiKey } = req.body || {};
+      if (typeof apiKey !== 'string' || apiKey.trim().length < 10) {
+        res.status(400).json({ ok: false, error: 'Linkavista Publisher API key (X-API-Key) is required.' });
+        return;
+      }
+      const result = await testLinkavistaApiKey(apiKey);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Linkavista API test failed';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/platforms/linkavista/sync', async (req, res) => {
+    try {
+      const { apiKey, sites, usdToEurRate } = req.body || {};
+      if (typeof apiKey !== 'string' || apiKey.trim().length < 10) {
+        res.status(400).json({ ok: false, error: 'Linkavista Publisher API key (X-API-Key) is required.' });
+        return;
+      }
+      if (!Array.isArray(sites) || sites.length === 0) {
+        res.status(400).json({ ok: false, error: 'No sites provided to push to Linkavista.' });
+        return;
+      }
+      const eurRate = Number(usdToEurRate);
+      const result = await pushSitesToLinkavista({
+        apiKey: apiKey.trim(),
+        sites: sites.slice(0, 100),
+        usdToEurRate: Number.isFinite(eurRate) && eurRate > 0 ? eurRate : 0.92,
+      });
+      res.json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Linkavista API sync failed';
       res.status(502).json({ ok: false, error: msg });
     }
   });

@@ -1,14 +1,17 @@
 import { Check, Copy, Download, FileSpreadsheet, Play, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
-import { computePlatformPrice, inferSiteType, normalizeDomain } from '../data/platformPresets';
+import { inferSiteType, normalizeDomain } from '../data/platformPresets';
 import { downloadCsv } from '../utils/exportCsv';
 import {
   exportGuestPostNowFromCampaign,
   isGuestPostNowPlatform,
 } from '../utils/guestPostNowExport';
+import { computeEffectivePrice, isLinkavistaPlatform } from '../utils/pricingRules';
 import type {
   CampaignQueueItem,
   CampaignRun,
+  FxRatesMap,
+  GlobalPricingRule,
   OfferingType,
   PlatformConfig,
   PlatformKnownSite,
@@ -24,6 +27,8 @@ interface CampaignsViewProps {
   knownSites: PlatformKnownSite[];
   campaigns: CampaignRun[];
   secrets: UserIntegrationSecrets;
+  globalPricingRule?: GlobalPricingRule;
+  fxRates?: FxRatesMap;
   onCreateCampaign: (params: {
     name: string;
     platform: PlatformConfig;
@@ -61,6 +66,8 @@ export function CampaignsView({
   knownSites,
   campaigns,
   secrets,
+  globalPricingRule,
+  fxRates,
   onCreateCampaign,
   onLoadCampaignItems,
   onApplyItemUpdates,
@@ -110,12 +117,17 @@ export function CampaignsView({
       sites,
       camp.name
     );
+    const usedGlobal = Boolean(globalPricingRule && plat?.pricingSource === 'global');
     const pct = plat?.priceMarkupPercent ?? 90;
     const flat = plat?.priceFlatMarkup ?? 0;
-    const marginLabel = flat ? `+${pct}% / +$${flat}` : `+${pct}%`;
+    const marginLabel = usedGlobal
+      ? 'Global Pricing Rules'
+      : flat
+        ? `+${pct}% / +$${flat}`
+        : `+${pct}%`;
     setStatusNotice(
       exportedCount > 0
-        ? `Pushed ${exportedCount} site(s) to GuestPostNow Sheet (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} margin applied in whole USD). Upload at GuestPostNow /add-new-website.`
+        ? `Pushed ${exportedCount} site(s) to GuestPostNow Sheet (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} applied in whole USD). Upload at GuestPostNow /add-new-website.`
         : 'No eligible sites with a valid domain and Guest Post price to export.'
     );
   }
@@ -138,6 +150,11 @@ export function CampaignsView({
     );
   }
 
+  function isLinkavistaDirectApi(plat?: PlatformConfig | null): boolean {
+    if (!plat) return false;
+    return isLinkavistaPlatform(plat.slug || plat.name) && Boolean(secrets.linkavistaApiKey?.trim());
+  }
+
   function findCustomApiForPlatform(plat?: PlatformConfig | null) {
     if (!plat) return undefined;
     return (secrets.customLookupApis || []).find(
@@ -151,13 +168,19 @@ export function CampaignsView({
   function isCustomDirectApi(plat?: PlatformConfig | null): boolean {
     if (!plat) return false;
     if (isGrowwerDirectApi(plat)) return false;
+    if (isLinkavistaPlatform(plat.slug || plat.name)) return false;
     const isLinkio = plat.slug === 'linkio' || plat.name.toLowerCase().includes('linkio');
     if (isLinkio) return false;
     return Boolean(findCustomApiForPlatform(plat));
   }
 
   function isDirectApiPlatform(plat?: PlatformConfig | null): boolean {
-    return isGrowwerDirectApi(plat) || isLinkioDirectApi(plat) || isCustomDirectApi(plat);
+    return (
+      isGrowwerDirectApi(plat) ||
+      isLinkioDirectApi(plat) ||
+      isLinkavistaDirectApi(plat) ||
+      isCustomDirectApi(plat)
+    );
   }
 
   const knownSetForSelectedPlatform = useMemo(() => {
@@ -355,16 +378,8 @@ export function CampaignsView({
     try {
       const chosen = sites.filter((s) => selectedSiteIds.includes(s.id));
       const queueItems = chosen.map((s) => {
-        const gp = computePlatformPrice(
-          s.guestPostPrice,
-          activePlatform.priceMarkupPercent,
-          activePlatform.priceFlatMarkup
-        );
-        const li = computePlatformPrice(
-          s.linkInsertionPrice,
-          activePlatform.priceMarkupPercent,
-          activePlatform.priceFlatMarkup
-        );
+        const gp = computeEffectivePrice(s.guestPostPrice, activePlatform, globalPricingRule);
+        const li = computeEffectivePrice(s.linkInsertionPrice, activePlatform, globalPricingRule);
         const already = knownSetForSelectedPlatform.has(normalizeDomain(s.domain));
         const shouldSkip = already && activePlatform.duplicatePolicy === 'skip_existing';
         return {
@@ -405,6 +420,8 @@ export function CampaignsView({
         await runGrowwerApiCampaign(created.campaign, created.items, activePlatform);
       } else if (isLinkioDirectApi(activePlatform)) {
         await runLinkioApiCampaign(created.campaign, created.items, activePlatform);
+      } else if (isLinkavistaDirectApi(activePlatform)) {
+        await runLinkavistaApiCampaign(created.campaign, created.items, activePlatform);
       } else if (isCustomDirectApi(activePlatform)) {
         await runCustomApiCampaign(created.campaign, created.items, activePlatform);
       } else {
@@ -580,6 +597,83 @@ export function CampaignsView({
     }
   }
 
+  async function runLinkavistaApiCampaign(
+    camp: CampaignRun,
+    items: CampaignQueueItem[],
+    plat: PlatformConfig
+  ) {
+    const apiKey = secrets.linkavistaApiKey?.trim() || '';
+    if (!apiKey) {
+      setStatusNotice(
+        'Campaign created, but Linkavista Publisher API Key is missing. Paste it in API & Quotas or Platforms & Rules → Linkavista.'
+      );
+      return;
+    }
+
+    const pendingItems = items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    if (pendingItems.length === 0) {
+      setStatusNotice('All sites in this campaign are already completed or skipped.');
+      return;
+    }
+
+    setRunningApi(true);
+    try {
+      const eurRate = fxRates?.EUR && fxRates.EUR > 0 ? fxRates.EUR : 0.92;
+      const resp = await fetch('/api/platforms/linkavista/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey,
+          usdToEurRate: eurRate,
+          sites: pendingItems.map((i) => {
+            const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
+            return {
+              id: i.siteId,
+              domain: i.domain,
+              url: i.url,
+              niche: full?.niche || i.niche,
+              country: full?.country || 'United States',
+              linkType: full?.linkType || 'Dofollow',
+              currency: full?.currency || i.currency || 'USD',
+              guestPostPrice: i.guestPostPrice,
+              linkInsertionPrice: i.linkInsertionPrice,
+              language: full?.language || i.language,
+              editorialNotes: full?.editorialNotes || '',
+            };
+          }),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Linkavista API push failed');
+
+      if (Array.isArray(data.existingDomains) && data.existingDomains.length > 0) {
+        await onRecordKnownDomains(plat.id, data.existingDomains, 'api_sync');
+      }
+
+      const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
+      for (const r of data.results || []) {
+        const match = pendingItems.find((i) => i.siteId === r.siteId || i.domain === r.domain);
+        if (match) {
+          updates.push({
+            itemId: match.id,
+            status: r.status as QueueItemStatus,
+            message: r.message,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        await onApplyItemUpdates(camp.id, updates);
+        const refreshed = await onLoadCampaignItems(camp.id);
+        setActiveItems(refreshed);
+      }
+      setStatusNotice(data.message || `Linkavista API finished (${updates.length} processed).`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Linkavista API upload failed');
+    } finally {
+      setRunningApi(false);
+    }
+  }
+
   async function runCustomApiCampaign(
     camp: CampaignRun,
     items: CampaignQueueItem[],
@@ -737,8 +831,12 @@ export function CampaignsView({
               {isDirectApiPlatform(activePlatform)
                 ? 'Direct API (No Browser Needed)'
                 : activePlatform.browserProfile}{' '}
-              · <strong>Markup:</strong> +{activePlatform.priceMarkupPercent}% / +$
-              {activePlatform.priceFlatMarkup}
+              · <strong>Pricing:</strong>{' '}
+              {activePlatform.pricingSource === 'global'
+                ? globalPricingRule?.mode === 'margin'
+                  ? `Global +${globalPricingRule.marginPercent}%${globalPricingRule.taxPercent ? ` + ${globalPricingRule.taxPercent}% tax` : ''}`
+                  : `Global Value Slabs${globalPricingRule?.taxPercent ? ` + ${globalPricingRule.taxPercent}% tax` : ''}`
+                : `+${activePlatform.priceMarkupPercent}% / +$${activePlatform.priceFlatMarkup}`}
             </div>
             <div>
               <strong>Duplicate Rule:</strong>{' '}
@@ -760,10 +858,20 @@ export function CampaignsView({
                 Linkio Full Access API connected — will check duplicates &amp; submit directly via API.
               </div>
             )}
+            {isLinkavistaPlatform(activePlatform.slug || activePlatform.name) && (
+              <div className={secrets.linkavistaApiKey?.trim() ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                {secrets.linkavistaApiKey?.trim()
+                  ? 'Linkavista Publisher API v1 connected — converts prices to EUR cents, skips 409 duplicates.'
+                  : 'Paste your Linkavista X-API-Key in API & Quotas to push directly via API.'}
+              </div>
+            )}
             {isGuestPostNow(activePlatform) && (
               <div className="text-emerald-700 font-medium">
-                GuestPostNow Sheet Mode — prices automatically include +{activePlatform.priceMarkupPercent}%
-                {activePlatform.priceFlatMarkup ? ` / +$${activePlatform.priceFlatMarkup}` : ''} margin (converted to whole USD).
+                GuestPostNow Sheet Mode — prices automatically use{' '}
+                {activePlatform.pricingSource === 'global'
+                  ? 'Global Pricing Rules'
+                  : `+${activePlatform.priceMarkupPercent}%${activePlatform.priceFlatMarkup ? ` / +$${activePlatform.priceFlatMarkup}` : ''} margin`}{' '}
+                (converted to whole USD).
               </div>
             )}
           </div>
@@ -842,11 +950,7 @@ export function CampaignsView({
               filteredPickerSites.map((s) => {
                 const already = knownSetForSelectedPlatform.has(normalizeDomain(s.domain));
                 const computedGp = activePlatform
-                  ? computePlatformPrice(
-                      s.guestPostPrice,
-                      activePlatform.priceMarkupPercent,
-                      activePlatform.priceFlatMarkup
-                    )
+                  ? computeEffectivePrice(s.guestPostPrice, activePlatform, globalPricingRule)
                   : s.guestPostPrice;
                 return (
                   <label
@@ -960,6 +1064,21 @@ export function CampaignsView({
                       >
                         <Play className="w-3.5 h-3.5" />
                         {runningApi ? 'Running API...' : 'Run Linkio API'}
+                      </button>
+                    );
+                  }
+                  if (isLinkavistaDirectApi(campPlatform) && campPlatform) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={runningApi || activeCampaign.status === 'completed'}
+                        onClick={() =>
+                          runLinkavistaApiCampaign(activeCampaign, activeItems, campPlatform)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-40"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {runningApi ? 'Pushing...' : 'Push via Linkavista API'}
                       </button>
                     );
                   }

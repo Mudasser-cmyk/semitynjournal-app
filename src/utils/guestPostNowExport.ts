@@ -1,7 +1,13 @@
 import { computePlatformPrice } from '../data/platformPresets';
-import type { CampaignQueueItem, PlatformConfig, PublisherSite } from '../types';
+import type {
+  CampaignQueueItem,
+  GlobalPricingRule,
+  PlatformConfig,
+  PublisherSite,
+} from '../types';
 import { downloadCsv } from './exportCsv';
 import { convertCurrency } from './pricing';
+import { computeEffectivePrice } from './pricingRules';
 
 export const GUEST_POST_NOW_HEADERS = [
   'Title',
@@ -256,22 +262,29 @@ export function exportGuestPostNowCsv(
 
 export function exportGuestPostNowFromSites(
   sites: PublisherSite[],
-  platform?: PlatformConfig | null
+  platform?: PlatformConfig | null,
+  globalPricingRule?: GlobalPricingRule | null
 ): {
   exportedCount: number;
   fileCount: number;
   markupPercent: number;
   flatMarkup: number;
+  usedGlobal: boolean;
 } {
   const markupPercent = platform?.priceMarkupPercent ?? 90;
   const flatMarkup = platform?.priceFlatMarkup ?? 0;
+  const usedGlobal = Boolean(globalPricingRule && platform?.pricingSource === 'global');
   const res = exportGuestPostNowCsv(
     sites.map((s) => ({
       domain: s.domain,
       url: s.url,
       samplePostUrl: s.samplePostUrl,
-      guestPostPrice: computePlatformPrice(s.guestPostPrice, markupPercent, flatMarkup),
-      linkInsertionPrice: computePlatformPrice(s.linkInsertionPrice, markupPercent, flatMarkup),
+      guestPostPrice: usedGlobal
+        ? computeEffectivePrice(s.guestPostPrice, platform, globalPricingRule)
+        : computePlatformPrice(s.guestPostPrice, markupPercent, flatMarkup),
+      linkInsertionPrice: usedGlobal
+        ? computeEffectivePrice(s.linkInsertionPrice, platform, globalPricingRule)
+        : computePlatformPrice(s.linkInsertionPrice, markupPercent, flatMarkup),
       currency: s.currency,
       niche: s.niche,
       linkType: s.linkType,
@@ -280,7 +293,7 @@ export function exportGuestPostNowFromSites(
     })),
     'guestpostnow-inventory'
   );
-  return { ...res, markupPercent, flatMarkup };
+  return { ...res, markupPercent, flatMarkup, usedGlobal };
 }
 
 export function exportGuestPostNowFromCampaign(

@@ -12,6 +12,7 @@ import {
 } from 'firebase/auth';
 import {
   Activity,
+  BadgeDollarSign,
   BarChart3,
   Compass,
   Download,
@@ -41,9 +42,11 @@ import { InventoryView } from './components/InventoryView';
 import { OrdersView } from './components/OrdersView';
 import { PlatformFinderView } from './components/PlatformFinderView';
 import { PlatformsView } from './components/PlatformsView';
+import { PricingRulesView } from './components/PricingRulesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { BUILTIN_PLATFORM_PRESETS, normalizeDomain } from './data/platformPresets';
 import { isGuestPostNowPlatform } from './utils/guestPostNowExport';
+import { isLinkavistaPlatform } from './utils/pricingRules';
 import { auth } from './firebase';
 import {
   appendAuditLog,
@@ -82,6 +85,7 @@ import {
   saveWorkspaceSettings,
   togglePitchListActive,
   updateCampaignItemAndTotals,
+  updatePlatformPricingSource,
   upsertSite,
 } from './services/firestoreService';
 import type {
@@ -111,6 +115,7 @@ import type {
 
 type NavSection =
   | 'inventory'
+  | 'pricing'
   | 'check'
   | 'orders'
   | 'platforms'
@@ -140,6 +145,7 @@ export default function App() {
     linkioAccessMode: 'full_api',
     collaboratorApiKey: '',
     linkwatcherApiKey: '',
+    linkavistaApiKey: '',
     customLookupApis: [],
     geminiApiKeys: [],
   });
@@ -233,6 +239,20 @@ export default function App() {
           try {
             localStorage.setItem(gpnSeedKey, '1');
             await savePlatform(uid, gpnPreset);
+            effectivePlatforms = await fetchPlatforms(uid);
+          } catch {
+            // Non-fatal: user can also add via 1-click button in Platforms & Rules
+          }
+        }
+      }
+      const lvSeedKey = `sj_seeded_linkavista_v1_${uid}`;
+      const hasLv = effectivePlatforms.some((p) => isLinkavistaPlatform(p.slug || p.name));
+      if (!hasLv && !localStorage.getItem(lvSeedKey)) {
+        const lvPreset = BUILTIN_PLATFORM_PRESETS.find((b) => b.slug === 'linkavista');
+        if (lvPreset) {
+          try {
+            localStorage.setItem(lvSeedKey, '1');
+            await savePlatform(uid, lvPreset);
             effectivePlatforms = await fetchPlatforms(uid);
           } catch {
             // Non-fatal: user can also add via 1-click button in Platforms & Rules
@@ -349,6 +369,7 @@ export default function App() {
               duplicatePolicy: existing.duplicatePolicy,
               priceMarkupPercent: existing.priceMarkupPercent,
               priceFlatMarkup: existing.priceFlatMarkup,
+              pricingSource: existing.pricingSource || 'platform',
               addSiteUrl: existing.addSiteUrl || flow.addSiteUrl || '',
               mySitesUrl: existing.mySitesUrl,
               browserProfile: existing.browserProfile,
@@ -590,6 +611,17 @@ export default function App() {
     return savedId;
   }
 
+  async function handleTogglePlatformPricingSource(
+    platformId: string,
+    source: 'global' | 'platform'
+  ) {
+    if (!user) return;
+    await updatePlatformPricingSource(user.uid, platformId, source);
+    setPlatforms((prev) =>
+      prev.map((p) => (p.id === platformId ? { ...p, pricingSource: source } : p))
+    );
+  }
+
   async function handleDeletePlatform(platformId: string) {
     if (!user) return;
     await removePlatform(user.uid, platformId);
@@ -701,6 +733,7 @@ export default function App() {
     linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
+    linkavistaApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
     telegramBotToken?: string;
@@ -710,6 +743,7 @@ export default function App() {
     await savePrivateSecrets(user.uid, {
       ...next,
       linkioAccessMode: next.linkioAccessMode ?? secrets.linkioAccessMode,
+      linkavistaApiKey: next.linkavistaApiKey ?? secrets.linkavistaApiKey ?? '',
       geminiApiKeys: next.geminiApiKeys ?? secrets.geminiApiKeys ?? [],
       telegramBotToken: next.telegramBotToken ?? secrets.telegramBotToken ?? '',
       alertWebhookUrl: next.alertWebhookUrl ?? secrets.alertWebhookUrl ?? '',
@@ -885,9 +919,11 @@ export default function App() {
             ? 'growwer'
             : s.includes('collaborator')
               ? 'collaborator'
-              : s.includes('linkwatcher')
-                ? 'linkwatcher'
-                : null;
+              : s.includes('linkavista')
+                ? 'linkavista'
+                : s.includes('linkwatcher')
+                  ? 'linkwatcher'
+                  : null;
 
         let apiKey = '';
         let endpointUrl = '';
@@ -905,6 +941,9 @@ export default function App() {
           apiKey = secrets.growwerApiKey?.trim() || '';
         } else if (builtin === 'collaborator') {
           apiKey = secrets.collaboratorApiKey?.trim() || '';
+          authScheme = 'x_api_key';
+        } else if (builtin === 'linkavista') {
+          apiKey = secrets.linkavistaApiKey?.trim() || '';
           authScheme = 'x_api_key';
         } else if (builtin === 'linkwatcher') {
           apiKey = secrets.linkwatcherApiKey?.trim() || '';
@@ -1078,6 +1117,7 @@ export default function App() {
 
   const navItems: Array<{ id: NavSection; label: string; icon: typeof Layers }> = [
     { id: 'inventory', label: 'Master Inventory', icon: Layers },
+    { id: 'pricing', label: 'Pricing Rules', icon: BadgeDollarSign },
     { id: 'check', label: 'Check From Platform', icon: ScanSearch },
     {
       id: 'orders',
@@ -1101,6 +1141,7 @@ export default function App() {
 
   const sectionTitle: Record<NavSection, string> = {
     inventory: 'Master Inventory',
+    pricing: 'Global Pricing Rules & Tax',
     check: 'Check From Platform',
     orders: 'Multi-Platform Orders & Checkout',
     platforms: 'Platforms & Duplicate Rules',
@@ -1357,6 +1398,7 @@ export default function App() {
               syncToken={syncToken}
               sites={sites}
               platforms={platforms}
+              globalPricingRule={workspaceSettings.pricingRule}
               loading={loadingData}
               linkedSheetUrl={profile?.linkedSheetUrl}
               linkedSheetName={profile?.linkedSheetName}
@@ -1366,6 +1408,15 @@ export default function App() {
               onDeleteSite={handleDeleteSite}
               onRemoveDuplicateSites={handleRemoveDuplicateSites}
               onRemoveDomainFromPlatforms={handleRemoveDomainFromPlatforms}
+            />
+          )}
+
+          {section === 'pricing' && (
+            <PricingRulesView
+              settings={workspaceSettings}
+              platforms={platforms}
+              onSaveSettings={handleSaveWorkspaceSettings}
+              onTogglePlatformPricingSource={handleTogglePlatformPricingSource}
             />
           )}
 
@@ -1442,6 +1493,8 @@ export default function App() {
               knownSites={knownSites}
               campaigns={campaigns}
               secrets={secrets}
+              globalPricingRule={workspaceSettings.pricingRule}
+              fxRates={workspaceSettings.fxRates}
               onCreateCampaign={handleCreateCampaign}
               onLoadCampaignItems={handleLoadCampaignItems}
               onApplyItemUpdates={handleApplyItemUpdates}

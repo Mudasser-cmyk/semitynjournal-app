@@ -25,7 +25,7 @@ import {
   exportGuestPostNowFromSites,
   isGuestPostNowPlatform,
 } from '../utils/guestPostNowExport';
-import type { PlatformConfig, PublisherSite } from '../types';
+import type { GlobalPricingRule, PlatformConfig, PublisherSite } from '../types';
 
 interface InventoryViewProps {
   uid: string;
@@ -33,6 +33,7 @@ interface InventoryViewProps {
   sites: PublisherSite[];
   platforms?: PlatformConfig[];
   loading: boolean;
+  globalPricingRule?: GlobalPricingRule;
   linkedSheetUrl?: string;
   linkedSheetName?: string;
   onSaveLinkedSheet: (url: string, name: string) => Promise<void>;
@@ -79,6 +80,7 @@ export function InventoryView({
   syncToken,
   sites,
   platforms,
+  globalPricingRule,
   loading,
   linkedSheetUrl,
   linkedSheetName,
@@ -733,14 +735,16 @@ export function InventoryView({
               const gpnRule = (platforms || []).find((p) =>
                 isGuestPostNowPlatform(p.slug || p.name)
               );
-              const { exportedCount, fileCount, markupPercent, flatMarkup } =
-                exportGuestPostNowFromSites(target, gpnRule);
-              const marginLabel = flatMarkup
-                ? `+${markupPercent}% / +$${flatMarkup}`
-                : `+${markupPercent}%`;
+              const { exportedCount, fileCount, markupPercent, flatMarkup, usedGlobal } =
+                exportGuestPostNowFromSites(target, gpnRule, globalPricingRule);
+              const marginLabel = usedGlobal
+                ? 'Global Pricing Rules'
+                : flatMarkup
+                  ? `+${markupPercent}% / +$${flatMarkup}`
+                  : `+${markupPercent}%`;
               setDupNotice(
                 exportedCount > 0
-                  ? `Exported ${exportedCount} site(s) in exact GuestPostNow template (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} margin applied).`
+                  ? `Exported ${exportedCount} site(s) in exact GuestPostNow template (${fileCount} CSV file${fileCount > 1 ? 's' : ''}, ${marginLabel} applied).`
                   : 'No eligible sites with a valid domain and Guest Post price to export.'
               );
             }}

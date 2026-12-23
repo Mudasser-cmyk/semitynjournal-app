@@ -1,0 +1,482 @@
+import crypto from 'crypto';
+
+const LINKAVISTA_API_BASE = 'https://linkavista.com/api/v1';
+const USER_AGENT = 'SemitynJournal/1.0';
+
+export interface LinkavistaSiteInput {
+  id: string;
+  domain: string;
+  url: string;
+  niche?: string;
+  country?: string;
+  language?: string;
+  linkType?: string;
+  guestPostPrice: number;
+  linkInsertionPrice?: number;
+  currency?: string;
+  editorialNotes?: string;
+}
+
+export interface LinkavistaTestResult {
+  ok: boolean;
+  sandbox: boolean;
+  publisherId?: number;
+  publisherName?: string;
+  scopes: string[];
+  activeSitesCount?: number;
+  pendingOrdersCount?: number;
+  balanceEur?: number;
+  currency?: string;
+  message: string;
+  error?: string;
+}
+
+export interface LinkavistaSyncResult {
+  ok: boolean;
+  sandbox: boolean;
+  existingDomains: string[];
+  priceByDomain: Record<string, number>;
+  results: Array<{
+    siteId: string;
+    domain: string;
+    status: 'added' | 'already_listed' | 'skipped' | 'failed';
+    message: string;
+  }>;
+  message: string;
+}
+
+function normalizeHost(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split('/')[0]
+    .split('?')[0];
+}
+
+function buildHeaders(apiKey: string, extra?: Record<string, string>): Record<string, string> {
+  return {
+    'X-API-Key': apiKey.trim(),
+    Accept: 'application/json',
+    'User-Agent': USER_AGENT,
+    ...(extra || {}),
+  };
+}
+
+async function lvFetchJson(
+  url: string,
+  apiKey: string,
+  init?: RequestInit
+): Promise<{ status: number; ok: boolean; data: any; rawText: string }> {
+  const resp = await fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(15000),
+    headers: buildHeaders(
+      apiKey,
+      init?.body
+        ? { 'Content-Type': 'application/json', ...((init.headers as Record<string, string>) || {}) }
+        : ((init?.headers as Record<string, string>) || {})
+    ),
+  });
+  const rawText = await resp.text().catch(() => '');
+  let data: any = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+  return { status: resp.status, ok: resp.ok, data, rawText };
+}
+
+function mapLanguageCode(rawLang: string | undefined, availableCodes: Set<string>): string {
+  const s = String(rawLang || '').trim().toLowerCase();
+  const map: Record<string, string> = {
+    english: 'en',
+    en: 'en',
+    french: 'fr',
+    fr: 'fr',
+    spanish: 'es',
+    es: 'es',
+    german: 'de',
+    de: 'de',
+    italian: 'it',
+    it: 'it',
+    portuguese: 'pt',
+    pt: 'pt',
+    dutch: 'nl',
+    nl: 'nl',
+    polish: 'pl',
+    pl: 'pl',
+    turkish: 'tr',
+    tr: 'tr',
+    romanian: 'ro',
+    ro: 'ro',
+    czech: 'cs',
+    cs: 'cs',
+    swedish: 'sv',
+    sv: 'sv',
+    danish: 'da',
+    da: 'da',
+    norwegian: 'no',
+    no: 'no',
+    finnish: 'fi',
+    fi: 'fi',
+    arabic: 'ar',
+    ar: 'ar',
+  };
+  const preferred = map[s] || (s.length === 2 ? s : 'en');
+  if (availableCodes.size === 0 || availableCodes.has(preferred)) return preferred;
+  if (availableCodes.has('en')) return 'en';
+  return Array.from(availableCodes)[0] || 'en';
+}
+
+function pickCategoryIds(
+  niche: string | undefined,
+  categories: Array<{ id: number; name?: string; slug?: string }>
+): number[] {
+  if (!categories.length) return [1];
+  const rawTokens = String(niche || 'general')
+    .toLowerCase()
+    .split(/[,/|;&]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const matched = new Set<number>();
+  for (const token of rawTokens) {
+    const words = token.split(/\s+/).filter((w) => w.length >= 3);
+    const exact = categories.find((c) => {
+      const n = String(c.name || '').toLowerCase();
+      const sl = String(c.slug || '').toLowerCase();
+      return n === token || sl === token || n.includes(token) || sl.includes(token);
+    });
+    if (exact) {
+      matched.add(exact.id);
+      if (matched.size >= 3) break;
+      continue;
+    }
+    for (const w of words) {
+      const hit = categories.find((c) => {
+        const n = String(c.name || '').toLowerCase();
+        const sl = String(c.slug || '').toLowerCase();
+        return n.includes(w) || sl.includes(w);
+      });
+      if (hit) {
+        matched.add(hit.id);
+        break;
+      }
+    }
+    if (matched.size >= 3) break;
+  }
+
+  if (matched.size > 0) return Array.from(matched);
+
+  const fallback = categories.find((c) =>
+    /general|news|blog|actualit|divers|other|business|tech/i.test(`${c.name || ''} ${c.slug || ''}`)
+  );
+  return [fallback ? fallback.id : categories[0].id];
+}
+
+function convertToEurCents(price: number, currency: string | undefined, usdToEurRate: number): number {
+  const num = Number(price) || 0;
+  if (num <= 0) return 0;
+  const cur = String(currency || 'USD').trim().toUpperCase();
+  let eur = num;
+  if (cur === 'USD') eur = num * usdToEurRate;
+  else if (cur === 'GBP') eur = num * (usdToEurRate / 0.79);
+  else if (cur === 'CAD') eur = num * (usdToEurRate / 1.37);
+  else if (cur === 'AUD') eur = num * (usdToEurRate / 1.52);
+  // Round to whole euro cents cleanly, minimum 100 cents (€1.00)
+  return Math.max(100, Math.round(Math.round(eur) * 100));
+}
+
+export async function testLinkavistaApiKey(apiKey: string): Promise<LinkavistaTestResult> {
+  const cleanKey = String(apiKey || '').trim();
+  if (cleanKey.length < 10) {
+    return {
+      ok: false,
+      sandbox: false,
+      scopes: [],
+      message: 'Enter a valid Linkavista Publisher API key.',
+      error: 'API key too short.',
+    };
+  }
+
+  const ping = await lvFetchJson(`${LINKAVISTA_API_BASE}/publisher/ping`, cleanKey);
+  if (!ping.ok) {
+    const errMsg =
+      ping.data?.error || ping.data?.message || `Linkavista API returned HTTP ${ping.status}`;
+    return {
+      ok: false,
+      sandbox: false,
+      scopes: [],
+      message: String(errMsg).slice(0, 220),
+      error: String(errMsg).slice(0, 220),
+    };
+  }
+
+  const pingData = ping.data?.data || ping.data || {};
+  const scopes: string[] = Array.isArray(pingData.scopes) ? pingData.scopes : [];
+  const sandbox = Boolean(pingData.sandbox);
+
+  const meRes = await lvFetchJson(`${LINKAVISTA_API_BASE}/publisher/me`, cleanKey).catch(() => null);
+  const meData = meRes?.ok ? meRes.data?.data || meRes.data || {} : {};
+
+  const balanceCents = typeof meData.balance_cents === 'number' ? meData.balance_cents : undefined;
+  const modeLabel = sandbox ? 'SANDBOX MODE' : 'REAL LIVE MODE';
+  const summaryParts = [
+    `Connected (${modeLabel})`,
+    typeof meData.active_sites_count === 'number' ? `${meData.active_sites_count} active site(s)` : '',
+    typeof meData.pending_orders_count === 'number' ? `${meData.pending_orders_count} pending order(s)` : '',
+    balanceCents !== undefined ? `€${(balanceCents / 100).toFixed(2)} balance` : '',
+  ].filter(Boolean);
+
+  return {
+    ok: true,
+    sandbox,
+    publisherId: typeof pingData.publisher_id === 'number' ? pingData.publisher_id : undefined,
+    publisherName: meData.name ? String(meData.name) : undefined,
+    scopes,
+    activeSitesCount: typeof meData.active_sites_count === 'number' ? meData.active_sites_count : undefined,
+    pendingOrdersCount: typeof meData.pending_orders_count === 'number' ? meData.pending_orders_count : undefined,
+    balanceEur: balanceCents !== undefined ? Math.round(balanceCents) / 100 : undefined,
+    currency: String(meData.currency || 'EUR'),
+    message: summaryParts.join(' · ') + (sandbox ? ' — Switch to real mode on Linkavista when ready.' : ''),
+  };
+}
+
+export async function fetchLinkavistaExistingSites(apiKey: string): Promise<{
+  ok: boolean;
+  sandbox: boolean;
+  domains: string[];
+  priceByDomain: Record<string, number>;
+  error?: string;
+}> {
+  const cleanKey = String(apiKey || '').trim();
+  const domains: string[] = [];
+  const seen = new Set<string>();
+  const priceByDomain: Record<string, number> = {};
+  let sandbox = false;
+
+  for (let page = 1; page <= 15; page++) {
+    const res = await lvFetchJson(
+      `${LINKAVISTA_API_BASE}/publisher/sites?per_page=200&page=${page}`,
+      cleanKey
+    );
+    if (!res.ok) {
+      if (page === 1) {
+        return {
+          ok: false,
+          sandbox,
+          domains: [],
+          priceByDomain: {},
+          error: String(res.data?.error || res.data?.message || `HTTP ${res.status}`),
+        };
+      }
+      break;
+    }
+    if (res.data?.sandbox || res.data?.meta?.sandbox) sandbox = true;
+    const rows: any[] = Array.isArray(res.data?.data)
+      ? res.data.data
+      : Array.isArray(res.data?.sites)
+        ? res.data.sites
+        : [];
+    if (rows.length === 0) break;
+
+    for (const s of rows) {
+      const dom = normalizeHost(s?.domain || s?.url || '');
+      if (!dom || !dom.includes('.') || seen.has(dom)) continue;
+      seen.add(dom);
+      domains.push(dom);
+      const cents = Number(s?.pricing?.price_cents ?? s?.price_cents ?? 0);
+      if (cents > 0) priceByDomain[dom] = Math.round(cents) / 100;
+    }
+
+    const lastPage = Number(res.data?.meta?.last_page ?? res.data?.last_page ?? 1);
+    if (page >= lastPage || rows.length < 200) break;
+  }
+
+  return { ok: true, sandbox, domains, priceByDomain };
+}
+
+export async function pushSitesToLinkavista(params: {
+  apiKey: string;
+  sites: LinkavistaSiteInput[];
+  usdToEurRate?: number;
+}): Promise<LinkavistaSyncResult> {
+  const cleanKey = String(params.apiKey || '').trim();
+  const eurRate = params.usdToEurRate && params.usdToEurRate > 0 ? params.usdToEurRate : 0.92;
+
+  const ping = await testLinkavistaApiKey(cleanKey);
+  if (!ping.ok) {
+    throw new Error(ping.error || 'Linkavista API key validation failed.');
+  }
+
+  const existingRes = await fetchLinkavistaExistingSites(cleanKey);
+  const existingSet = new Set(existingRes.domains);
+
+  // Fetch live categories & enabled language codes once per batch
+  const [catsRes, langsRes] = await Promise.all([
+    lvFetchJson(`${LINKAVISTA_API_BASE}/categories`, cleanKey).catch(() => null),
+    lvFetchJson(`${LINKAVISTA_API_BASE}/languages`, cleanKey).catch(() => null),
+  ]);
+
+  const categories: Array<{ id: number; name?: string; slug?: string }> = Array.isArray(
+    catsRes?.data?.data
+  )
+    ? catsRes!.data.data
+    : Array.isArray(catsRes?.data)
+      ? catsRes!.data
+      : [];
+
+  const langRows: any[] = Array.isArray(langsRes?.data?.data)
+    ? langsRes!.data.data
+    : Array.isArray(langsRes?.data)
+      ? langsRes!.data
+      : [];
+  const langCodes = new Set<string>(
+    langRows
+      .map((l) => String(typeof l === 'string' ? l : l?.code || l?.slug || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const results: LinkavistaSyncResult['results'] = [];
+
+  for (const s of params.sites.slice(0, 100)) {
+    const dom = normalizeHost(s.domain || s.url);
+    if (!dom || !dom.includes('.')) {
+      results.push({
+        siteId: s.id,
+        domain: s.domain || 'unknown',
+        status: 'failed',
+        message: 'Invalid domain name.',
+      });
+      continue;
+    }
+
+    if (existingSet.has(dom)) {
+      results.push({
+        siteId: s.id,
+        domain: dom,
+        status: 'already_listed',
+        message: 'Already registered in your Linkavista account (skipped).',
+      });
+      continue;
+    }
+
+    const gpCents = convertToEurCents(s.guestPostPrice, s.currency, eurRate);
+    if (gpCents < 100) {
+      results.push({
+        siteId: s.id,
+        domain: dom,
+        status: 'skipped',
+        message: 'Skipped: Guest Post price must be at least €1.',
+      });
+      continue;
+    }
+
+    const rawLiCents =
+      s.linkInsertionPrice && s.linkInsertionPrice > 0
+        ? convertToEurCents(s.linkInsertionPrice, s.currency, eurRate)
+        : 0;
+    // Linkavista API requires existing_article_price_cents <= price_cents
+    const acceptLi = rawLiCents >= 100;
+    const safeLiCents = acceptLi ? Math.min(rawLiCents, gpCents) : 0;
+
+    const fullUrl = /^https?:\/\//i.test(s.url || '') ? s.url : `https://${dom}`;
+    const langCode = mapLanguageCode(s.language, langCodes);
+    const catIds = pickCategoryIds(s.niche, categories);
+    const linkAttr = /nofollow/i.test(s.linkType || '') ? 'nofollow' : 'dofollow';
+    const rawNote = String(
+      s.editorialNotes || 'Maximum 20% allow for plagiarism and AI, Grammar score should be minimum 85%.'
+    )
+      .replace(/<[^>]+>/g, '')
+      .trim()
+      .slice(0, 480);
+
+    const payload: Record<string, unknown> = {
+      url: fullUrl,
+      name: dom,
+      languages: [langCode],
+      categories: catIds,
+      price_cents: gpCents,
+      link_attribution: linkAttr,
+      writing_modes: {
+        platform: true,
+        advertiser: true,
+        editor: false,
+      },
+      accept_existing_article_sale: acceptLi,
+      ...(acceptLi ? { existing_article_price_cents: safeLiCents } : {}),
+      guidelines: {
+        min_words: 700,
+        min_images: 0,
+        max_images: 3,
+        max_links: 1,
+        notes: rawNote,
+      },
+    };
+
+    const idempotencyKey = crypto
+      .createHash('sha256')
+      .update(`lv:${dom}:${gpCents}:${safeLiCents}:${langCode}`)
+      .digest('hex')
+      .slice(0, 32);
+
+    const createRes = await lvFetchJson(`${LINKAVISTA_API_BASE}/publisher/sites`, cleanKey, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+
+    if (createRes.ok) {
+      existingSet.add(dom);
+      results.push({
+        siteId: s.id,
+        domain: dom,
+        status: 'added',
+        message: ping.sandbox
+          ? `Simulated draft created in Sandbox (€${Math.round(gpCents / 100)} EUR). Switch Linkavista to Real Mode to save permanently.`
+          : `Added draft on Linkavista (€${Math.round(gpCents / 100)} EUR). Verify ownership in Linkavista within 48h.`,
+      });
+    } else if (
+      createRes.status === 409 ||
+      /already_registered|already exists/i.test(JSON.stringify(createRes.data || createRes.rawText))
+    ) {
+      existingSet.add(dom);
+      results.push({
+        siteId: s.id,
+        domain: dom,
+        status: 'already_listed',
+        message: 'Already registered on Linkavista (409 skipped).',
+      });
+    } else {
+      const errDetail =
+        createRes.data?.error ||
+        createRes.data?.message ||
+        `HTTP ${createRes.status}`;
+      const maxCents = createRes.data?.max_cents;
+      results.push({
+        siteId: s.id,
+        domain: dom,
+        status: 'failed',
+        message: maxCents
+          ? `${errDetail} (Linkavista max cap: €${Math.round(Number(maxCents) / 100)})`
+          : String(errDetail).slice(0, 180),
+      });
+    }
+  }
+
+  const addedCount = results.filter((r) => r.status === 'added').length;
+  const skippedCount = results.filter((r) => r.status === 'already_listed' || r.status === 'skipped').length;
+  const failedCount = results.filter((r) => r.status === 'failed').length;
+
+  return {
+    ok: true,
+    sandbox: ping.sandbox,
+    existingDomains: Array.from(existingSet),
+    priceByDomain: existingRes.priceByDomain,
+    results,
+    message: `Linkavista (${ping.sandbox ? 'SANDBOX' : 'LIVE'}): ${addedCount} added, ${skippedCount} skipped, ${failedCount} failed.`,
+  };
+}

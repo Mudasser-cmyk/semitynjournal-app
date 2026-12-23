@@ -75,6 +75,7 @@ interface PlatformsViewProps {
     linkioAccessMode?: 'full_api' | 'mcp';
     collaboratorApiKey: string;
     linkwatcherApiKey?: string;
+    linkavistaApiKey?: string;
     customLookupApis?: CustomLookupApiConfig[];
     geminiApiKeys?: GeminiApiKeyConfig[];
   }) => Promise<void>;
@@ -96,6 +97,7 @@ function resolveBuiltinKey(slugValue: string, nameValue: string): string {
   if (s.includes('linkio')) return 'linkio';
   if (s.includes('growwer')) return 'growwer';
   if (s.includes('collaborator')) return 'collaborator';
+  if (s.includes('linkavista')) return 'linkavista';
   if (s.includes('linkwatcher')) return 'linkwatcher';
   return '';
 }
@@ -106,6 +108,7 @@ function defaultEndpointFor(builtin: string, accessChoice: PlatformApiAccessChoi
   }
   if (builtin === 'growwer') return 'https://tool.growwer.com/api/v1';
   if (builtin === 'collaborator') return 'https://collaborator.pro/api/v2/public';
+  if (builtin === 'linkavista') return 'https://linkavista.com/api/v1/publisher';
   if (builtin === 'linkwatcher') {
     return accessChoice === 'mcp'
       ? 'https://app.linkwatcher.io/mcp'
@@ -228,6 +231,11 @@ export function PlatformsView({
       return secrets.collaboratorApiKey?.trim()
         ? { label: 'Full Access API v2', configured: true, mode: 'full_api' }
         : { label: 'No API Key', configured: false, mode: 'none' };
+    }
+    if (builtin === 'linkavista') {
+      return secrets.linkavistaApiKey?.trim()
+        ? { label: 'Publisher API v1 Connected', configured: true, mode: 'full_api' }
+        : { label: 'No API Key (Paste X-API-Key)', configured: false, mode: 'none' };
     }
     if (builtin === 'linkwatcher') {
       return secrets.linkwatcherApiKey?.trim()
@@ -370,6 +378,14 @@ export function PlatformsView({
       );
       setPlatformApiKey(secrets.collaboratorApiKey || '');
       setApiEndpointUrl(defaultEndpointFor('collaborator', 'full_api'));
+      setApiOrderUrl('');
+      setApiDetailsUrl('');
+      setApiAuthScheme('x_api_key');
+      setCustomApiId(undefined);
+    } else if (builtin === 'linkavista') {
+      setApiAccessChoice(secrets.linkavistaApiKey?.trim() || p.mode === 'api' ? 'full_api' : 'none');
+      setPlatformApiKey(secrets.linkavistaApiKey || '');
+      setApiEndpointUrl(defaultEndpointFor('linkavista', 'full_api'));
       setApiOrderUrl('');
       setApiDetailsUrl('');
       setApiAuthScheme('x_api_key');
@@ -548,6 +564,7 @@ export function PlatformsView({
         resolvedMode = 'extension';
       }
 
+      const existingPlat = editingId ? platforms.find((pl) => pl.id === editingId) : undefined;
       const savedPlatformId = await onSavePlatform(
         {
           slug: cleanSlug,
@@ -556,6 +573,7 @@ export function PlatformsView({
           duplicatePolicy,
           priceMarkupPercent,
           priceFlatMarkup,
+          pricingSource: existingPlat?.pricingSource || (builtin === 'linkavista' ? 'global' : 'platform'),
           addSiteUrl,
           mySitesUrl,
           browserProfile,
@@ -576,6 +594,7 @@ export function PlatformsView({
         linkioAccessMode: secrets.linkioAccessMode,
         collaboratorApiKey: secrets.collaboratorApiKey || '',
         linkwatcherApiKey: secrets.linkwatcherApiKey || '',
+        linkavistaApiKey: secrets.linkavistaApiKey || '',
         customLookupApis: [...(secrets.customLookupApis || [])],
         geminiApiKeys: secrets.geminiApiKeys || [],
       };
@@ -589,6 +608,8 @@ export function PlatformsView({
         nextSecrets.growwerApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
       } else if (builtin === 'collaborator') {
         nextSecrets.collaboratorApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
+      } else if (builtin === 'linkavista') {
+        nextSecrets.linkavistaApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
       } else if (builtin === 'linkwatcher') {
         nextSecrets.linkwatcherApiKey = apiAccessChoice === 'none' ? '' : trimmedKey;
       } else {
@@ -660,6 +681,7 @@ export function PlatformsView({
         duplicatePolicy: nextPolicy,
         priceMarkupPercent: p.priceMarkupPercent,
         priceFlatMarkup: p.priceFlatMarkup,
+        pricingSource: p.pricingSource || 'platform',
         addSiteUrl: p.addSiteUrl,
         mySitesUrl: p.mySitesUrl,
         browserProfile: p.browserProfile,
@@ -776,6 +798,13 @@ export function PlatformsView({
         if (!apiKey) {
           openEditPlatform(p);
           throw new Error('Paste your Collaborator API Key first.');
+        }
+      } else if (builtin === 'linkavista') {
+        apiKey = secrets.linkavistaApiKey?.trim() || '';
+        authScheme = 'x_api_key';
+        if (!apiKey) {
+          openEditPlatform(p);
+          throw new Error('Paste your Linkavista Publisher API Key (X-API-Key) first.');
         }
       } else if (builtin === 'linkwatcher') {
         apiKey = secrets.linkwatcherApiKey?.trim() || '';
@@ -969,6 +998,16 @@ export function PlatformsView({
               Add GuestPostNow (+90%)
             </button>
           )}
+          {!platforms.some((p) => p.slug === 'linkavista') && (
+            <button
+              type="button"
+              onClick={() => addMissingPreset('linkavista')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-700 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Linkavista (API)
+            </button>
+          )}
           {!platforms.some((p) => p.slug === 'linkwatcher') && (
             <button
               type="button"
@@ -1100,9 +1139,11 @@ export function PlatformsView({
                     </button>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-500">Price Adjustment</span>
+                    <span className="text-slate-500">Price Rule</span>
                     <span className="font-mono tabular-nums font-medium text-slate-900">
-                      +{p.priceMarkupPercent}% / +${p.priceFlatMarkup}
+                      {p.pricingSource === 'global'
+                        ? 'Global Pricing Rules'
+                        : `+${p.priceMarkupPercent}% / +$${p.priceFlatMarkup}`}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
@@ -1609,7 +1650,9 @@ export function PlatformsView({
                                   : 'pub_...'
                                 : currentModalBuiltin === 'growwer'
                                   ? 'gw_sk_...'
-                                  : 'Paste your private API / MCP key'
+                                  : currentModalBuiltin === 'linkavista'
+                                    ? 'lav_... (X-API-Key)'
+                                    : 'Paste your private API / MCP key'
                             }
                             className="flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono"
                           />

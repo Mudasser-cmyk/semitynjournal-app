@@ -80,6 +80,7 @@ export interface UserIntegrationSecrets {
   linkioAccessMode?: 'full_api' | 'mcp';
   collaboratorApiKey: string;
   linkwatcherApiKey?: string;
+  linkavistaApiKey?: string;
   customLookupApis?: CustomLookupApiConfig[];
   geminiApiKeys?: GeminiApiKeyConfig[];
   telegramBotToken?: string;
@@ -117,6 +118,7 @@ export interface PlatformConfig {
   name: string;
   mode: PlatformMode;
   duplicatePolicy: DuplicatePolicy;
+  pricingSource?: 'global' | 'platform';
   priceMarkupPercent: number;
   priceFlatMarkup: number;
   addSiteUrl: string;
@@ -351,6 +353,24 @@ export interface FxRatesMap {
   source?: string;
 }
 
+export interface PricingBracket {
+  id: string;
+  minCost: number;
+  maxCost: number;
+  targetPrice: number;
+}
+
+export interface GlobalPricingRule {
+  mode: 'margin' | 'tiered';
+  marginPercent: number;
+  flatMarkup: number;
+  taxPercent: number;
+  applyTaxToCustomPlatforms: boolean;
+  aboveMaxMultiplier: number;
+  roundToWhole: boolean;
+  brackets: PricingBracket[];
+}
+
 export interface WorkspaceSettings {
   ownerId: string;
   defaultCurrency: 'USD' | 'EUR' | 'GBP';
@@ -358,6 +378,7 @@ export interface WorkspaceSettings {
   minFlatProfit: number;
   platformCommissions: Record<string, number>;
   fxRates: FxRatesMap;
+  pricingRule?: GlobalPricingRule;
   telegramChatId: string;
   alertsEnabled: boolean;
   alertOnOrder: boolean;

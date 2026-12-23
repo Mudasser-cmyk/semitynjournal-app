@@ -69,6 +69,10 @@
           "type": "string",
           "maxLength": 256
         },
+        "linkavistaApiKey": {
+          "type": "string",
+          "maxLength": 256
+        },
         "customLookupApis": {
           "type": "array"
         },
@@ -214,6 +218,10 @@
         "duplicatePolicy": {
           "type": "string",
           "enum": ["skip_existing", "update_or_readd"]
+        },
+        "pricingSource": {
+          "type": "string",
+          "enum": ["global", "platform"]
         },
         "priceMarkupPercent": {
           "type": "number"
@@ -535,6 +543,7 @@
         "minFlatProfit": { "type": "number" },
         "platformCommissions": { "type": "object" },
         "fxRates": { "type": "object" },
+        "pricingRule": { "type": "object" },
         "telegramChatId": { "type": "string", "maxLength": 80 },
         "alertsEnabled": { "type": "boolean" },
         "alertOnOrder": { "type": "boolean" },

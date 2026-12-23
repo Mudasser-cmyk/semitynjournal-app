@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { isSafePublicHttpUrl } from './platformChecker.ts';
 
 const LINKAVISTA_API_BASE = 'https://linkavista.com/api/v1';
 const USER_AGENT = 'SemitynJournal/1.0';
@@ -87,6 +88,161 @@ async function lvFetchJson(
     data = null;
   }
   return { status: resp.status, ok: resp.ok, data, rawText };
+}
+
+function decodeHtmlEntities(input: string): string {
+  return String(input || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : ' ';
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanDescriptionText(raw: string): string {
+  return decodeHtmlEntities(raw.replace(/<[^>]+>/g, ' '))
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\bwww\.\S+/gi, '')
+    .replace(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi, '')
+    .replace(/(?:\+?\d[\d\s\-()]{7,}\d)/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s\-–—|:;,."']+/, '')
+    .trim();
+}
+
+function extractMetaAttribute(html: string, attrName: string, attrValue: string): string {
+  const reA = new RegExp(
+    `<meta[^>]*${attrName}\\s*=\\s*["']${attrValue}["'][^>]*content\\s*=\\s*["']([^"']+)["'][^>]*>`,
+    'i'
+  );
+  const reB = new RegExp(
+    `<meta[^>]*content\\s*=\\s*["']([^"']+)["'][^>]*${attrName}\\s*=\\s*["']${attrValue}["'][^>]*>`,
+    'i'
+  );
+  const m = html.match(reA) || html.match(reB);
+  return m?.[1] ? cleanDescriptionText(m[1]) : '';
+}
+
+function truncateCleanly(text: string, maxLen = 480): string {
+  const clean = text.trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  const lastPeriod = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('! '), slice.lastIndexOf('? '));
+  if (lastPeriod >= 120) return slice.slice(0, lastPeriod + 1).trim();
+  const lastSpace = slice.lastIndexOf(' ');
+  return (lastSpace > 40 ? slice.slice(0, lastSpace) : slice).trim();
+}
+
+function formatBrandName(domain: string): string {
+  const root = normalizeHost(domain).split('.')[0] || 'This website';
+  const words = root.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!words) return 'This website';
+  return words
+    .split(' ')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+}
+
+export async function buildRealSiteDescription(site: {
+  url: string;
+  domain: string;
+  niche?: string;
+  country?: string;
+  language?: string;
+}): Promise<string> {
+  const targetUrl = /^https?:\/\//i.test(site.url || '')
+    ? site.url
+    : `https://${normalizeHost(site.domain)}`;
+  let metaDesc = '';
+  let ogDesc = '';
+  let pageTitle = '';
+
+  let currentUrl = targetUrl;
+  for (let hop = 0; hop < 3 && isSafePublicHttpUrl(currentUrl); hop++) {
+    try {
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; SemitynJournalBot/1.0)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) break;
+        const resolved = new URL(loc, currentUrl).toString();
+        if (!isSafePublicHttpUrl(resolved)) break;
+        currentUrl = resolved;
+        continue;
+      }
+      const contentType = resp.headers.get('content-type') || '';
+      if (resp.ok && contentType.toLowerCase().includes('text/html') && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8', { fatal: false });
+        let html = '';
+        while (html.length < 150000) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          html += decoder.decode(value, { stream: true });
+          if (/<\/head>/i.test(html)) break;
+        }
+        await reader.cancel().catch(() => {});
+        const head = html.slice(0, 150000);
+        metaDesc = extractMetaAttribute(head, 'name', 'description');
+        ogDesc = extractMetaAttribute(head, 'property', 'og:description');
+        const titleMatch = head.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        pageTitle = titleMatch?.[1] ? cleanDescriptionText(titleMatch[1]) : '';
+      }
+      break;
+    } catch {
+      // Non-fatal: fall back cleanly to structured site details
+      break;
+    }
+  }
+
+  const brand = formatBrandName(site.domain);
+  const niche = String(site.niche || '').trim();
+  const lang = String(site.language || 'English').trim();
+  const country = String(site.country || '').trim();
+
+  const bestMeta = metaDesc.length >= ogDesc.length ? metaDesc : ogDesc;
+  if (bestMeta.length >= 30) {
+    let combined = bestMeta;
+    if (combined.length < 90 && niche && !combined.toLowerCase().includes(niche.toLowerCase())) {
+      combined = `${combined.replace(/[.!?]+$/, '')}. Publishes ${lang.toLowerCase()} editorial content covering ${niche}.`;
+    }
+    return truncateCleanly(combined, 480);
+  }
+
+  if (pageTitle.length >= 12) {
+    const context = [
+      `${brand} — ${pageTitle.replace(/[.!?]+$/, '')}.`,
+      niche ? `Focuses on ${niche} topics` : 'Publishes original editorial articles',
+      country && country.toLowerCase() !== 'global' ? `for readers in ${country}` : '',
+      `in ${lang}.`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return truncateCleanly(context, 480);
+  }
+
+  const article = /^[aeiou]/i.test(lang) ? 'an' : 'a';
+  const fallbackParts = [
+    `${brand} is ${article} ${lang}-language online publication`,
+    niche ? `covering ${niche}` : 'covering general editorial topics',
+    country && country.toLowerCase() !== 'global' ? `with an audience in ${country}.` : '.',
+    'Accepts well-written, original guest articles and contextual link placements.',
+  ];
+  return truncateCleanly(fallbackParts.join(' ').replace(/\s+\./g, '.'), 480);
 }
 
 function mapLanguageCode(rawLang: string | undefined, availableCodes: Set<string>): string {
@@ -387,16 +543,32 @@ export async function pushSitesToLinkavista(params: {
     const langCode = mapLanguageCode(s.language, langCodes);
     const catIds = pickCategoryIds(s.niche, categories);
     const linkAttr = /nofollow/i.test(s.linkType || '') ? 'nofollow' : 'dofollow';
-    const rawNote = String(
-      s.editorialNotes || 'Maximum 20% allow for plagiarism and AI, Grammar score should be minimum 85%.'
-    )
+    const QUALITY_RULE =
+      'Maximum 20% allow for plagiarism and AI, Grammar score should be minimum 85%.';
+    const extraNote = String(s.editorialNotes || '')
       .replace(/<[^>]+>/g, '')
-      .trim()
-      .slice(0, 480);
+      .replace(/\s+/g, ' ')
+      .trim();
+    const hasQualityRule = /plagiarism/i.test(extraNote) && /grammar/i.test(extraNote);
+    const rawNote = (
+      !extraNote
+        ? QUALITY_RULE
+        : hasQualityRule
+          ? extraNote
+          : `${QUALITY_RULE} ${extraNote}`
+    ).slice(0, 480);
+    const siteDescription = await buildRealSiteDescription({
+      url: fullUrl,
+      domain: dom,
+      niche: s.niche,
+      country: s.country,
+      language: s.language,
+    });
 
     const payload: Record<string, unknown> = {
       url: fullUrl,
       name: dom,
+      ...(siteDescription.length >= 20 ? { description: siteDescription } : {}),
       languages: [langCode],
       categories: catIds,
       price_cents: gpCents,

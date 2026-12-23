@@ -80,6 +80,10 @@ interface PlatformsViewProps {
     priceByDomain?: Record<string, number>
   ) => Promise<number>;
   onDeleteKnownSite: (platformId: string, recordId: string) => Promise<number>;
+  onDeleteKnownSitesBatch?: (
+    platformId: string,
+    recordIds: string[]
+  ) => Promise<{ deletedCount: number; remainingCount: number }>;
   onDeduplicateKnownSites: (
     platformId: string
   ) => Promise<{ removedCount: number; remainingCount: number }>;
@@ -152,6 +156,7 @@ export function PlatformsView({
   onDeletePlatform,
   onRecordKnownDomains,
   onDeleteKnownSite,
+  onDeleteKnownSitesBatch,
   onDeduplicateKnownSites,
   onSaveSecrets,
 }: PlatformsViewProps) {
@@ -220,6 +225,9 @@ export function PlatformsView({
   const [compareFilter, setCompareFilter] = useState<'all' | 'added' | 'missing'>('all');
   const [cleaningKnown, setCleaningKnown] = useState(false);
   const [deletingKnownId, setDeletingKnownId] = useState<string | null>(null);
+  const [selectedKnownIds, setSelectedKnownIds] = useState<Set<string>>(new Set());
+  const [bulkDeletingKnown, setBulkDeletingKnown] = useState(false);
+  const [confirmResetAllKnown, setConfirmResetAllKnown] = useState(false);
 
   const findMatchingCustomApi = (p: { id?: string; slug?: string; name?: string }) => {
     const cleanName = (p.name || '').trim().toLowerCase();
@@ -1047,6 +1055,34 @@ export function PlatformsView({
     }
   }
 
+  async function handleBulkDeleteKnown(targetIds: string[], isResetAll: boolean) {
+    if (!inspectPlatform || targetIds.length === 0 || bulkDeletingKnown) return;
+    setBulkDeletingKnown(true);
+    try {
+      if (onDeleteKnownSitesBatch) {
+        const res = await onDeleteKnownSitesBatch(inspectPlatform.id, targetIds);
+        setSyncMessage(
+          isResetAll
+            ? `${inspectPlatform.name}: Reset complete — deleted ${res.deletedCount} listed site(s). You can now push fresh in Real Mode.`
+            : `${inspectPlatform.name}: deleted ${res.deletedCount} selected site(s); ${res.remainingCount} remaining.`
+        );
+      } else {
+        for (const id of targetIds) {
+          await onDeleteKnownSite(inspectPlatform.id, id);
+        }
+        setSyncMessage(
+          `${inspectPlatform.name}: deleted ${targetIds.length} listed site(s).`
+        );
+      }
+      setSelectedKnownIds(new Set());
+      setConfirmResetAllKnown(false);
+    } catch (err) {
+      setSyncMessage(err instanceof Error ? err.message : 'Bulk delete failed');
+    } finally {
+      setBulkDeletingKnown(false);
+    }
+  }
+
   const currentModalBuiltin = resolveBuiltinKey(
     slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
     name
@@ -1404,7 +1440,11 @@ export function PlatformsView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setInspectPlatformId(null)}
+                  onClick={() => {
+                    setInspectPlatformId(null);
+                    setSelectedKnownIds(new Set());
+                    setConfirmResetAllKnown(false);
+                  }}
                   className="p-1 text-slate-400 hover:text-slate-700"
                 >
                   <X className="w-5 h-5" />
@@ -1439,6 +1479,34 @@ export function PlatformsView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {inspectTab === 'listed' && inspectRecords.length > 0 && (
+                  <>
+                    {selectedKnownIds.size > 0 && (
+                      <button
+                        type="button"
+                        disabled={bulkDeletingKnown}
+                        onClick={() =>
+                          void handleBulkDeleteKnown(Array.from(selectedKnownIds), false)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-40"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {bulkDeletingKnown
+                          ? 'Deleting...'
+                          : `Delete Selected (${selectedKnownIds.size})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={bulkDeletingKnown}
+                      onClick={() => setConfirmResetAllKnown(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Reset All ({inspectRecords.length})
+                    </button>
+                  </>
+                )}
                 {inspectTab === 'compare' && (
                   <select
                     value={compareFilter}
@@ -1465,6 +1533,38 @@ export function PlatformsView({
               </div>
             </div>
 
+            {confirmResetAllKnown && inspectTab === 'listed' && (
+              <div className="px-6 py-3 bg-red-50 border-b border-red-200 flex flex-wrap items-center justify-between gap-3 text-xs text-red-900">
+                <span>
+                  Remove <strong>ALL {inspectRecords.length}</strong> recorded listed site(s) for{' '}
+                  <strong>{inspectPlatform.name}</strong>? (Your Master Inventory &amp; other platforms stay completely safe.)
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={bulkDeletingKnown}
+                    onClick={() => setConfirmResetAllKnown(false)}
+                    className="px-3 py-1.5 font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkDeletingKnown}
+                    onClick={() =>
+                      void handleBulkDeleteKnown(
+                        inspectRecords.map((r) => r.id),
+                        true
+                      )
+                    }
+                    className="px-3 py-1.5 font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-40"
+                  >
+                    {bulkDeletingKnown ? 'Resetting...' : 'Yes, Reset All'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto p-6">
               {inspectTab === 'listed' ? (
                 filteredInspectRecords.length === 0 ? (
@@ -1481,6 +1581,27 @@ export function PlatformsView({
                     <table className="w-full text-left text-xs">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <th className="py-2.5 px-3 w-9">
+                            <input
+                              type="checkbox"
+                              aria-label="Select all listed sites"
+                              checked={
+                                filteredInspectRecords.length > 0 &&
+                                filteredInspectRecords.every((r) => selectedKnownIds.has(r.id))
+                              }
+                              onChange={(e) => {
+                                setSelectedKnownIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) {
+                                    for (const r of filteredInspectRecords) next.add(r.id);
+                                  } else {
+                                    for (const r of filteredInspectRecords) next.delete(r.id);
+                                  }
+                                  return next;
+                                });
+                              }}
+                            />
+                          </th>
                           <th className="py-2.5 px-3">Domain</th>
                           <th className="py-2.5 px-3">Source</th>
                           <th className="py-2.5 px-3 text-right">Listed Price</th>
@@ -1490,7 +1611,27 @@ export function PlatformsView({
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {filteredInspectRecords.map((rec) => (
-                          <tr key={rec.id} className="hover:bg-slate-50/80">
+                          <tr
+                            key={rec.id}
+                            className={`hover:bg-slate-50/80 ${
+                              selectedKnownIds.has(rec.id) ? 'bg-red-50/40' : ''
+                            }`}
+                          >
+                            <td className="py-2 px-3">
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${rec.domain}`}
+                                checked={selectedKnownIds.has(rec.id)}
+                                onChange={(e) => {
+                                  setSelectedKnownIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (e.target.checked) next.add(rec.id);
+                                    else next.delete(rec.id);
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </td>
                             <td className="py-2 px-3 font-mono font-semibold text-slate-900">
                               {rec.domain}
                             </td>

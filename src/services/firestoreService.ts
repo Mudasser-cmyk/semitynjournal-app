@@ -846,6 +846,39 @@ export async function removeKnownPlatformSite(
   }
 }
 
+export async function removeKnownPlatformSitesBatch(
+  uid: string,
+  platformId: string,
+  recordIds: string[]
+): Promise<{ deletedCount: number; remainingCount: number }> {
+  const path = `users/${uid}/platformSites`;
+  const uniqueIds = Array.from(new Set(recordIds.filter((id) => typeof id === 'string' && id.trim())));
+  if (uniqueIds.length === 0) {
+    const existing = await fetchKnownPlatformSites(uid, platformId);
+    return { deletedCount: 0, remainingCount: existing.length };
+  }
+  try {
+    for (let offset = 0; offset < uniqueIds.length; offset += 250) {
+      const slice = uniqueIds.slice(offset, offset + 250);
+      const batch = writeBatch(db);
+      for (const id of slice) {
+        batch.delete(doc(db, 'users', uid, 'platformSites', id));
+      }
+      await batch.commit();
+      trackFirestoreUsage('delete', slice.length, 'platforms');
+    }
+    const remaining = await fetchKnownPlatformSites(uid, platformId);
+    await updateDoc(doc(db, 'users', uid, 'platforms', platformId), {
+      knownExistingDomainsCount: remaining.length,
+      updatedAt: serverTimestamp(),
+    });
+    trackFirestoreUsage('write', 1, 'platforms');
+    return { deletedCount: uniqueIds.length, remainingCount: remaining.length };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function deduplicateKnownPlatformSites(
   uid: string,
   platformId: string

@@ -636,65 +636,105 @@ export function CampaignsView({
       return;
     }
 
-    const pendingItems = items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    const pendingItems = items.filter(
+      (i) =>
+        i.status === 'pending' ||
+        i.status === 'failed' ||
+        /simulated draft created in sandbox|sandbox simulation/i.test(i.message || '')
+    );
     if (pendingItems.length === 0) {
       setStatusNotice('All sites in this campaign are already completed or skipped.');
       return;
     }
 
+    const CHUNK_SIZE = 5;
+    let totalAdded = 0;
+    let totalSkipped = 0;
+    let totalFailed = 0;
+    let processed = 0;
+    const confirmedDomains = new Set<string>();
+
     setRunningApi(true);
     try {
       const eurRate = fxRates?.EUR && fxRates.EUR > 0 ? fxRates.EUR : 0.92;
-      const resp = await fetch('/api/platforms/linkavista/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey,
-          usdToEurRate: eurRate,
-          sites: pendingItems.map((i) => {
-            const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
-            return {
-              id: i.siteId,
-              domain: i.domain,
-              url: i.url,
-              niche: full?.niche || i.niche,
-              country: full?.country || 'United States',
-              linkType: full?.linkType || 'Dofollow',
-              currency: full?.currency || i.currency || 'USD',
-              guestPostPrice: i.guestPostPrice,
-              linkInsertionPrice: i.linkInsertionPrice,
-              language: full?.language || i.language,
-              editorialNotes: full?.editorialNotes || '',
-            };
+      for (let offset = 0; offset < pendingItems.length; offset += CHUNK_SIZE) {
+        const chunk = pendingItems.slice(offset, offset + CHUNK_SIZE);
+        setStatusNotice(
+          `Pushing to Linkavista (${processed}/${pendingItems.length})... ${totalAdded} added, ${totalSkipped} skipped, ${totalFailed} failed.`
+        );
+        const resp = await fetch('/api/platforms/linkavista/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            apiKey,
+            usdToEurRate: eurRate,
+            refreshCache: offset === 0,
+            sites: chunk.map((i) => {
+              const full = sites.find((s) => s.id === i.siteId || s.domain === i.domain);
+              return {
+                id: i.siteId,
+                domain: i.domain,
+                url: i.url,
+                niche: full?.niche || i.niche,
+                country: full?.country || 'United States',
+                linkType: full?.linkType || 'Dofollow',
+                currency: full?.currency || i.currency || 'USD',
+                guestPostPrice: i.guestPostPrice,
+                linkInsertionPrice: i.linkInsertionPrice,
+                language: full?.language || i.language,
+                editorialNotes: full?.editorialNotes || '',
+              };
+            }),
           }),
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) throw new Error(data.error || 'Linkavista API push failed');
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || data.message || `Linkavista API stopped at batch ${Math.floor(offset / CHUNK_SIZE) + 1}`);
+        }
 
-      if (Array.isArray(data.existingDomains) && data.existingDomains.length > 0) {
-        await onRecordKnownDomains(plat.id, data.existingDomains, 'api_sync');
-      }
+        if (Array.isArray(data.existingDomains)) {
+          for (const d of data.existingDomains) confirmedDomains.add(d);
+        }
 
-      const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
-      for (const r of data.results || []) {
-        const match = pendingItems.find((i) => i.siteId === r.siteId || i.domain === r.domain);
-        if (match) {
-          updates.push({
-            itemId: match.id,
-            status: r.status as QueueItemStatus,
-            message: r.message,
-          });
+        const updates: Array<{ itemId: string; status: QueueItemStatus; message: string }> = [];
+        for (const r of data.results || []) {
+          const match = chunk.find((i) => i.siteId === r.siteId || i.domain === r.domain);
+          if (match) {
+            updates.push({
+              itemId: match.id,
+              status: r.status as QueueItemStatus,
+              message: r.message,
+            });
+            if (r.status === 'added') totalAdded += 1;
+            else if (r.status === 'already_listed' || r.status === 'skipped') totalSkipped += 1;
+            else if (r.status === 'failed') totalFailed += 1;
+          }
+        }
+        processed += chunk.length;
+
+        if (updates.length > 0) {
+          await onApplyItemUpdates(camp.id, updates);
+          const refreshed = await onLoadCampaignItems(camp.id);
+          setActiveItems(refreshed);
         }
       }
-      if (updates.length > 0) {
-        await onApplyItemUpdates(camp.id, updates);
-        const refreshed = await onLoadCampaignItems(camp.id);
-        setActiveItems(refreshed);
+
+      if (confirmedDomains.size > 0) {
+        await onRecordKnownDomains(plat.id, Array.from(confirmedDomains), 'api_sync');
       }
-      setStatusNotice(data.message || `Linkavista API finished (${updates.length} processed).`);
+
+      setStatusNotice(
+        `Linkavista LIVE finished (${processed}/${pendingItems.length}): ${totalAdded} saved, ${totalSkipped} skipped/already listed, ${totalFailed} failed. Refresh Linkavista → My sites to view & verify ownership.`
+      );
     } catch (err) {
-      setStatusNotice(err instanceof Error ? err.message : 'Linkavista API upload failed');
+      if (confirmedDomains.size > 0) {
+        await onRecordKnownDomains(plat.id, Array.from(confirmedDomains), 'api_sync').catch(() => {});
+      }
+      setStatusNotice(
+        `${err instanceof Error ? err.message : 'Linkavista API upload failed'}${
+          processed > 0 ? ` (Progress saved: ${totalAdded} added, ${totalSkipped} skipped, ${totalFailed} failed.)` : ''
+        }`
+      );
     } finally {
       setRunningApi(false);
     }

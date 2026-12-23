@@ -73,6 +73,7 @@ import {
   removeCampaign,
   removeKnownDomainRecords,
   removeKnownPlatformSite,
+  removeKnownPlatformSitesBatch,
   removePlatform,
   removeSite,
   removeSitesBatch,
@@ -696,6 +697,21 @@ export default function App() {
     setKnownSites(updatedKnown);
     setPlatforms(updatedPlatforms);
     return remaining;
+  }
+
+  async function handleDeleteKnownSitesBatch(
+    platformId: string,
+    recordIds: string[]
+  ): Promise<{ deletedCount: number; remainingCount: number }> {
+    if (!user || recordIds.length === 0) return { deletedCount: 0, remainingCount: 0 };
+    const result = await removeKnownPlatformSitesBatch(user.uid, platformId, recordIds);
+    const [updatedKnown, updatedPlatforms] = await Promise.all([
+      fetchKnownPlatformSites(user.uid),
+      fetchPlatforms(user.uid),
+    ]);
+    setKnownSites(updatedKnown);
+    setPlatforms(updatedPlatforms);
+    return result;
   }
 
   async function handleDeduplicateKnownSites(
@@ -1524,6 +1540,7 @@ export default function App() {
               onDeletePlatform={handleDeletePlatform}
               onRecordKnownDomains={handleRecordKnownDomains}
               onDeleteKnownSite={handleDeleteKnownSite}
+              onDeleteKnownSitesBatch={handleDeleteKnownSitesBatch}
               onDeduplicateKnownSites={handleDeduplicateKnownSites}
               onSaveSecrets={handleSaveSecrets}
             />

@@ -3139,7 +3139,7 @@ async function createApp() {
 
   app.post('/api/platforms/linkavista/sync', async (req, res) => {
     try {
-      const { apiKey, sites, usdToEurRate } = req.body || {};
+      const { apiKey, sites, usdToEurRate, refreshCache, allowSandbox } = req.body || {};
       if (typeof apiKey !== 'string' || apiKey.trim().length < 10) {
         res.status(400).json({ ok: false, error: 'Linkavista Publisher API key (X-API-Key) is required.' });
         return;
@@ -3151,10 +3151,12 @@ async function createApp() {
       const eurRate = Number(usdToEurRate);
       const result = await pushSitesToLinkavista({
         apiKey: apiKey.trim(),
-        sites: sites.slice(0, 100),
+        sites: sites.slice(0, 25),
         usdToEurRate: Number.isFinite(eurRate) && eurRate > 0 ? eurRate : 0.92,
+        refreshCache: Boolean(refreshCache),
+        allowSandbox: Boolean(allowSandbox),
       });
-      res.json(result);
+      res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Linkavista API sync failed';
       res.status(502).json({ ok: false, error: msg });

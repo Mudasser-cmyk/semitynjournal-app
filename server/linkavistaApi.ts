@@ -165,12 +165,12 @@ export async function buildRealSiteDescription(site: {
   let pageTitle = '';
 
   let currentUrl = targetUrl;
-  for (let hop = 0; hop < 3 && isSafePublicHttpUrl(currentUrl); hop++) {
+  for (let hop = 0; hop < 2 && isSafePublicHttpUrl(currentUrl); hop++) {
     try {
       const resp = await fetch(currentUrl, {
         method: 'GET',
         redirect: 'manual',
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(2500),
         headers: {
           'User-Agent': 'Mozilla/5.0 (compatible; SemitynJournalBot/1.0)',
           Accept: 'text/html,application/xhtml+xml',
@@ -455,50 +455,110 @@ export async function fetchLinkavistaExistingSites(apiKey: string): Promise<{
   return { ok: true, sandbox, domains, priceByDomain };
 }
 
+interface LvBatchCacheEntry {
+  sandbox: boolean;
+  existingDomains: Set<string>;
+  priceByDomain: Record<string, number>;
+  categories: Array<{ id: number; name?: string; slug?: string }>;
+  langCodes: Set<string>;
+  expiresAt: number;
+}
+
+const lvBatchCache = new Map<string, LvBatchCacheEntry>();
+
+function hashKeyForCache(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 24);
+}
+
 export async function pushSitesToLinkavista(params: {
   apiKey: string;
   sites: LinkavistaSiteInput[];
   usdToEurRate?: number;
-}): Promise<LinkavistaSyncResult> {
+  allowSandbox?: boolean;
+  refreshCache?: boolean;
+}): Promise<LinkavistaSyncResult & { error?: string }> {
   const cleanKey = String(params.apiKey || '').trim();
   const eurRate = params.usdToEurRate && params.usdToEurRate > 0 ? params.usdToEurRate : 0.92;
+  const cacheId = hashKeyForCache(cleanKey);
 
-  const ping = await testLinkavistaApiKey(cleanKey);
-  if (!ping.ok) {
-    throw new Error(ping.error || 'Linkavista API key validation failed.');
+  let cache = !params.refreshCache ? lvBatchCache.get(cacheId) : undefined;
+  if (!cache || cache.expiresAt < Date.now()) {
+    const ping = await testLinkavistaApiKey(cleanKey);
+    if (!ping.ok) {
+      throw new Error(ping.error || 'Linkavista API key validation failed.');
+    }
+
+    if (ping.sandbox && !params.allowSandbox) {
+      return {
+        ok: false,
+        sandbox: true,
+        existingDomains: [],
+        priceByDomain: {},
+        results: [],
+        error:
+          'Linkavista is currently in SANDBOX mode — calls are simulated and ZERO sites are saved on Linkavista! Open Linkavista → Publisher API → click "Switch to real mode", then click Push again.',
+        message:
+          'Blocked: Linkavista is in SANDBOX mode. Click "Switch to real mode" on Linkavista first.',
+      };
+    }
+
+    const existingRes = await fetchLinkavistaExistingSites(cleanKey);
+    const [catsRes, langsRes] = await Promise.all([
+      lvFetchJson(`${LINKAVISTA_API_BASE}/categories`, cleanKey).catch(() => null),
+      lvFetchJson(`${LINKAVISTA_API_BASE}/languages`, cleanKey).catch(() => null),
+    ]);
+
+    const categories: Array<{ id: number; name?: string; slug?: string }> = Array.isArray(
+      catsRes?.data?.data
+    )
+      ? catsRes!.data.data
+      : Array.isArray(catsRes?.data)
+        ? catsRes!.data
+        : [];
+
+    const langRows: any[] = Array.isArray(langsRes?.data?.data)
+      ? langsRes!.data.data
+      : Array.isArray(langsRes?.data)
+        ? langsRes!.data
+        : [];
+    const langCodes = new Set<string>(
+      langRows
+        .map((l) => String(typeof l === 'string' ? l : l?.code || l?.slug || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    cache = {
+      sandbox: ping.sandbox,
+      existingDomains: new Set(existingRes.domains),
+      priceByDomain: existingRes.priceByDomain,
+      categories,
+      langCodes,
+      expiresAt: Date.now() + 90_000,
+    };
+    lvBatchCache.set(cacheId, cache);
+  } else if (cache.sandbox && !params.allowSandbox) {
+    return {
+      ok: false,
+      sandbox: true,
+      existingDomains: [],
+      priceByDomain: {},
+      results: [],
+      error:
+        'Linkavista is currently in SANDBOX mode — calls are simulated and ZERO sites are saved on Linkavista! Open Linkavista → Publisher API → click "Switch to real mode", then click Push again.',
+      message:
+        'Blocked: Linkavista is in SANDBOX mode. Click "Switch to real mode" on Linkavista first.',
+    };
   }
 
-  const existingRes = await fetchLinkavistaExistingSites(cleanKey);
-  const existingSet = new Set(existingRes.domains);
+  const existingSet = cache.existingDomains;
+  const categories = cache.categories;
+  const langCodes = cache.langCodes;
+  const isSandbox = cache.sandbox;
 
-  // Fetch live categories & enabled language codes once per batch
-  const [catsRes, langsRes] = await Promise.all([
-    lvFetchJson(`${LINKAVISTA_API_BASE}/categories`, cleanKey).catch(() => null),
-    lvFetchJson(`${LINKAVISTA_API_BASE}/languages`, cleanKey).catch(() => null),
-  ]);
-
-  const categories: Array<{ id: number; name?: string; slug?: string }> = Array.isArray(
-    catsRes?.data?.data
-  )
-    ? catsRes!.data.data
-    : Array.isArray(catsRes?.data)
-      ? catsRes!.data
-      : [];
-
-  const langRows: any[] = Array.isArray(langsRes?.data?.data)
-    ? langsRes!.data.data
-    : Array.isArray(langsRes?.data)
-      ? langsRes!.data
-      : [];
-  const langCodes = new Set<string>(
-    langRows
-      .map((l) => String(typeof l === 'string' ? l : l?.code || l?.slug || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-
+  const newlyConfirmedDomains: string[] = [];
   const results: LinkavistaSyncResult['results'] = [];
 
-  for (const s of params.sites.slice(0, 100)) {
+  for (const s of params.sites.slice(0, 25)) {
     const dom = normalizeHost(s.domain || s.url);
     if (!dom || !dom.includes('.')) {
       results.push({
@@ -595,27 +655,56 @@ export async function pushSitesToLinkavista(params: {
       .digest('hex')
       .slice(0, 32);
 
-    const createRes = await lvFetchJson(`${LINKAVISTA_API_BASE}/publisher/sites`, cleanKey, {
-      method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey },
-      body: JSON.stringify(payload),
-    });
-
-    if (createRes.ok) {
-      existingSet.add(dom);
+    let createRes: { status: number; ok: boolean; data: any; rawText: string };
+    try {
+      createRes = await lvFetchJson(`${LINKAVISTA_API_BASE}/publisher/sites`, cleanKey, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: JSON.stringify(payload),
+      });
+      if (createRes.status === 429 || createRes.status === 503) {
+        await new Promise((r) => setTimeout(r, 1500));
+        createRes = await lvFetchJson(`${LINKAVISTA_API_BASE}/publisher/sites`, cleanKey, {
+          method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
+          body: JSON.stringify(payload),
+        });
+      }
+    } catch (err) {
       results.push({
         siteId: s.id,
         domain: dom,
-        status: 'added',
-        message: ping.sandbox
-          ? `Simulated draft created in Sandbox (€${Math.round(gpCents / 100)} EUR). Switch Linkavista to Real Mode to save permanently.`
-          : `Added draft on Linkavista (€${Math.round(gpCents / 100)} EUR). Verify ownership in Linkavista within 48h.`,
+        status: 'failed',
+        message: `Timeout/network error: ${err instanceof Error ? err.message : 'request failed'}`.slice(0, 180),
+      });
+      continue;
+    }
+
+    if (createRes.ok) {
+      const createdObj = createRes.data?.data || createRes.data || {};
+      const remoteId = createdObj?.id ? ` #${createdObj.id}` : '';
+      const remoteStatus = createdObj?.status ? String(createdObj.status) : 'draft';
+      const respSandbox = Boolean(isSandbox || createRes.data?.sandbox || createdObj?.sandbox);
+      if (!respSandbox) {
+        existingSet.add(dom);
+        newlyConfirmedDomains.push(dom);
+      }
+      results.push({
+        siteId: s.id,
+        domain: dom,
+        status: respSandbox ? 'failed' : 'added',
+        message: respSandbox
+          ? 'Linkavista returned Sandbox simulation (NOT saved). Switch to Real Mode on Linkavista.'
+          : `Saved on Linkavista${remoteId} (${remoteStatus}, €${Math.round(gpCents / 100)} EUR). Verify ownership in Linkavista within 48h.`,
       });
     } else if (
       createRes.status === 409 ||
       /already_registered|already exists/i.test(JSON.stringify(createRes.data || createRes.rawText))
     ) {
-      existingSet.add(dom);
+      if (!isSandbox) {
+        existingSet.add(dom);
+        newlyConfirmedDomains.push(dom);
+      }
       results.push({
         siteId: s.id,
         domain: dom,
@@ -645,10 +734,10 @@ export async function pushSitesToLinkavista(params: {
 
   return {
     ok: true,
-    sandbox: ping.sandbox,
-    existingDomains: Array.from(existingSet),
-    priceByDomain: existingRes.priceByDomain,
+    sandbox: isSandbox,
+    existingDomains: isSandbox ? [] : newlyConfirmedDomains,
+    priceByDomain: cache.priceByDomain,
     results,
-    message: `Linkavista (${ping.sandbox ? 'SANDBOX' : 'LIVE'}): ${addedCount} added, ${skippedCount} skipped, ${failedCount} failed.`,
+    message: `Linkavista (${isSandbox ? 'SANDBOX' : 'LIVE'}): ${addedCount} added, ${skippedCount} skipped, ${failedCount} failed.`,
   };
 }

@@ -32,6 +32,11 @@ import {
   testCollaboratorToken,
 } from './server/platformChecker.ts';
 import { inspectPortalUrl } from './server/portalInspector.ts';
+import {
+  isExcludedDirectoryOrGiant,
+  normalizeProspectHost,
+  verifySingleSiteProspect,
+} from './server/siteProspects.ts';
 import { lookupBulkGlobalRanks } from './server/rankChecker.ts';
 import {
   buildDeterministicOpportunities,
@@ -3926,6 +3931,268 @@ async function createApp() {
           ? `Gemini API returned 429: ${msg.slice(0, 220)} — Note: free-tier Gemini keys share per-project limits and have 0 quota for live Google Search grounding. Wait 1 min, use a key from a billing-enabled project, or use Live URL Inspector & 5-Engine Footprints tabs.`
           : msg,
       });
+    }
+  });
+
+  // 18. SaaS & Keyword Sites Finder (No Ahrefs required — Gemini Search Grounding + live SaaS verification)
+  app.post('/api/prospects/discover', async (req, res) => {
+    try {
+      const keyword = String(req.body?.keyword || '').trim().slice(0, 120);
+      if (!keyword) {
+        res.status(400).json({ ok: false, error: 'Enter a target keyword (for example: SOC 2).' });
+        return;
+      }
+      const country = String(req.body?.country || 'Global').trim().slice(0, 80);
+      const niche = String(req.body?.niche || 'SaaS').trim().slice(0, 120);
+      const linkTypeRaw = String(req.body?.linkType || 'both').trim();
+      const linkType: 'guest_post' | 'link_insertion' | 'both' =
+        linkTypeRaw === 'guest_post' || linkTypeRaw === 'link_insertion' ? linkTypeRaw : 'both';
+      const saasOnly = req.body?.saasOnly !== false;
+      const batchSize = Math.min(12, Math.max(4, Number(req.body?.batchSize) || 8));
+      const excludeDomains: string[] = Array.isArray(req.body?.excludeDomains)
+        ? req.body.excludeDomains
+            .map((d: unknown) => normalizeProspectHost(String(d || '')))
+            .filter(Boolean)
+            .slice(0, 300)
+        : [];
+
+      const { syncToken, inlineKeys } = getGeminiCallContext(req);
+      const linkInstruction =
+        linkType === 'guest_post'
+          ? 'Focus on real SaaS blogs and software companies that accept guest posts, contributed articles, editorial submissions, or have a write-for-us/contribute/partnerships page.'
+          : linkType === 'link_insertion'
+            ? 'Focus on real SaaS blogs that already publish active editorial guides, checklists, or comparison articles directly mentioning the target keyword (strong targets for link insertion / niche edit outreach).'
+            : 'Include a strong mix of real SaaS blogs accepting guest posts AND SaaS blogs with existing keyword-relevant editorial articles ideal for link insertions.';
+
+      const promptLines = [
+        `Search the web RIGHT NOW for REAL, independent ${saasOnly ? 'B2B SaaS / software product' : 'relevant editorial'} websites related to the keyword "${keyword}".`,
+        `Target Country/Region: ${country}.`,
+        `Target Niche: ${niche}.`,
+        linkInstruction,
+        saasOnly
+          ? 'STRICT RULE: Only return actual SaaS/software product companies with their own product, pricing/demo, and blog. DO NOT return Reddit, Quora, Medium, LinkedIn, YouTube, Wikipedia, G2, Capterra, Clutch, GitHub, Forbes, TechCrunch, news portals, SEO marketplaces, or government/edu sites.'
+          : 'Avoid social networks, forums, Wikipedia, and government/edu domains.',
+        excludeDomains.length > 0
+          ? `DO NOT include any of these already-found domains: ${excludeDomains.slice(0, 120).join(', ')}.`
+          : '',
+        `Return ONLY valid JSON (no markdown fences or extra text) matching this exact shape:`,
+        `{`,
+        `  "prospects": [`,
+        `    {`,
+        `      "name": "Company Name",`,
+        `      "domain": "example.com",`,
+        `      "url": "https://example.com",`,
+        `      "targetPageUrl": "https://example.com/blog/exact-article-about-keyword (or empty string)",`,
+        `      "writeForUsUrl": "https://example.com/write-for-us (or empty string)",`,
+        `      "contactUrl": "https://example.com/contact (or empty string)",`,
+        `      "linkType": "guest_post | link_insertion | both",`,
+        `      "niche": "B2B SaaS / Security Compliance / etc."`,
+        `    }`,
+        `  ],`,
+        `  "searchNotes": "Short 1-sentence note on how these sites were found"`,
+        `}`,
+        `Return ${batchSize} to ${batchSize + 4} real websites. Never invent or guess domains or URLs.`,
+      ].filter(Boolean);
+
+      let interaction: {
+        output_text?: string;
+        steps?: Array<{
+          type?: string;
+          content?: Array<{
+            type?: string;
+            annotations?: Array<{ type?: string; url?: string; title?: string }>;
+          }>;
+        }>;
+      };
+      let keyUsedLabel = '';
+      let usedGrounding = true;
+      let groundingNotice = '';
+
+      try {
+        const grounded = await runGeminiWithFailover(
+          {
+            endpoint: 'discover-prospects',
+            syncToken,
+            inlineKeys,
+            skipExhaustOnQuota: true,
+          },
+          (ai) =>
+            ai.interactions.create({
+              model: 'gemini-helium',
+              system_instruction:
+                'You are a B2B SaaS link-building researcher. Always use Google Search to find real, active SaaS companies and real blog article URLs matching the keyword. Never invent URLs. Output strictly valid JSON.',
+              input: promptLines.join('\n'),
+              tools: [{ type: 'google_search' }],
+              store: false,
+            })
+        );
+        interaction = grounded.result;
+        keyUsedLabel = grounded.keyUsedLabel;
+      } catch (groundingErr) {
+        const gMsg = groundingErr instanceof Error ? groundingErr.message : String(groundingErr);
+        const isGroundQuota = /429|quota|resource_exhausted|rate.?limit|billing/i.test(gMsg);
+        if (!isGroundQuota) throw groundingErr;
+
+        usedGrounding = false;
+        groundingNotice =
+          'Free-tier Gemini keys do not include Google Search grounding quota (429). Returned real candidate SaaS sites verified live for reachability, SaaS signals, and keyword match — enable billing on a Gemini key for live Google Search results.';
+
+        const fallback = await runGeminiWithFailover(
+          { endpoint: 'discover-prospects', syncToken, inlineKeys },
+          (ai) =>
+            ai.interactions.create({
+              model: 'gemini-helium',
+              system_instruction:
+                'You are a B2B SaaS link-building researcher. Suggest ONLY real, established SaaS companies with real public blogs relevant to the keyword. Never invent domains. Output strictly valid JSON.',
+              input: promptLines.join('\n'),
+              store: false,
+            })
+        );
+        interaction = fallback.result;
+        keyUsedLabel = fallback.keyUsedLabel;
+      }
+
+      const rawText = String(interaction.output_text || '').trim();
+      let parsed: { prospects?: unknown[]; searchNotes?: string } = {};
+      try {
+        const cleaned = rawText
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        const slice =
+          firstBrace !== -1 && lastBrace > firstBrace
+            ? cleaned.slice(firstBrace, lastBrace + 1)
+            : cleaned;
+        parsed = JSON.parse(slice);
+      } catch {
+        parsed = { prospects: [], searchNotes: rawText.slice(0, 220) };
+      }
+
+      const excludeSet = new Set(excludeDomains);
+      const seen = new Set<string>();
+      const candidates = (Array.isArray(parsed.prospects) ? parsed.prospects : [])
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map((x) => {
+          const dom = normalizeProspectHost(String(x.domain || x.url || ''));
+          return {
+            name: String(x.name || dom).trim().slice(0, 120),
+            domain: dom,
+            url: /^https?:\/\//i.test(String(x.url || '')) ? String(x.url).trim() : `https://${dom}`,
+            targetPageUrl: /^https?:\/\//i.test(String(x.targetPageUrl || ''))
+              ? String(x.targetPageUrl).trim()
+              : '',
+            writeForUsUrl: /^https?:\/\//i.test(String(x.writeForUsUrl || ''))
+              ? String(x.writeForUsUrl).trim()
+              : '',
+            contactUrl: /^https?:\/\//i.test(String(x.contactUrl || ''))
+              ? String(x.contactUrl).trim()
+              : '',
+            linkType:
+              x.linkType === 'guest_post' || x.linkType === 'link_insertion' || x.linkType === 'both'
+                ? (x.linkType as 'guest_post' | 'link_insertion' | 'both')
+                : linkType,
+            niche: String(x.niche || niche).trim().slice(0, 120),
+          };
+        })
+        .filter((c) => {
+          if (!c.domain || !c.domain.includes('.') || excludeSet.has(c.domain) || seen.has(c.domain)) {
+            return false;
+          }
+          if (saasOnly && isExcludedDirectoryOrGiant(c.domain)) return false;
+          seen.add(c.domain);
+          return true;
+        })
+        .slice(0, 14);
+
+      const verifiedList = await Promise.all(
+        candidates.map((c) =>
+          verifySingleSiteProspect({
+            url: c.url,
+            domain: c.domain,
+            name: c.name,
+            targetPageUrl: c.targetPageUrl,
+            writeForUsUrl: c.writeForUsUrl,
+            contactUrl: c.contactUrl,
+            keyword,
+            country,
+            niche: c.niche,
+            linkType: c.linkType,
+            saasOnly,
+          })
+        )
+      );
+
+      let filteredOutCount = 0;
+      const prospects = verifiedList.filter((p) => {
+        if (p.excludedReason) {
+          filteredOutCount += 1;
+          return false;
+        }
+        if (p.liveStatus === 'unreachable') {
+          filteredOutCount += 1;
+          return false;
+        }
+        if (saasOnly && !p.isSaasVerified && p.liveStatus === 'verified') {
+          filteredOutCount += 1;
+          return false;
+        }
+        return true;
+      });
+
+      res.json({
+        ok: true,
+        prospects,
+        filteredOutCount,
+        searchMode: usedGrounding ? 'google_search_grounded' : 'ai_live_verified',
+        groundingNotice,
+        searchNotes: String(parsed.searchNotes || '').slice(0, 320),
+        keyUsedLabel,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Site discovery failed';
+      const isQuota = /429|quota|rate.?limit|resource_exhausted/i.test(msg);
+      res.status(isQuota ? 429 : 500).json({
+        ok: false,
+        error: isQuota
+          ? `Gemini API returned 429: ${msg.slice(0, 220)} — Wait 1 min, add another key in API & Quotas, or use the free 5-Engine Footprints tab.`
+          : msg,
+      });
+    }
+  });
+
+  app.post('/api/prospects/verify', async (req, res) => {
+    try {
+      const rawUrl = String(req.body?.url || '').trim().slice(0, 600);
+      const keyword = String(req.body?.keyword || '').trim().slice(0, 120);
+      const country = String(req.body?.country || 'Global').trim().slice(0, 80);
+      const niche = String(req.body?.niche || 'SaaS').trim().slice(0, 120);
+      const linkTypeRaw = String(req.body?.linkType || 'both').trim();
+      const linkType: 'guest_post' | 'link_insertion' | 'both' =
+        linkTypeRaw === 'guest_post' || linkTypeRaw === 'link_insertion' ? linkTypeRaw : 'both';
+      if (!rawUrl) {
+        res.status(400).json({ ok: false, error: 'Website URL or domain is required.' });
+        return;
+      }
+      const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${normalizeProspectHost(rawUrl)}`;
+      if (!isSafePublicHttpUrl(normalized)) {
+        res.status(400).json({ ok: false, error: 'Enter a valid public http(s) website URL.' });
+        return;
+      }
+      const result = await verifySingleSiteProspect({
+        url: normalized,
+        keyword,
+        country,
+        niche,
+        linkType,
+        saasOnly: Boolean(req.body?.saasOnly),
+      });
+      res.json({ ok: true, prospect: result });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Website verification failed';
+      res.status(500).json({ ok: false, error: msg });
     }
   });
 

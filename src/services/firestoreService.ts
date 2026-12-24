@@ -33,6 +33,9 @@ import type {
   PlatformSelectors,
   PublisherSite,
   QueueItemStatus,
+  SiteProspect,
+  SiteProspectLinkType,
+  SiteProspectStatus,
   TeamMember,
   TeamRole,
   UserIntegrationSecrets,
@@ -1999,5 +2002,297 @@ export async function removeCustomFootprint(uid: string, fpId: string): Promise<
   }
 }
 
+const VALID_PROSPECT_STATUSES = new Set<SiteProspectStatus>([
+  'new',
+  'shortlisted',
+  'contacted',
+  'saved',
+  'rejected',
+]);
 
+const VALID_PROSPECT_LINK_TYPES = new Set<SiteProspectLinkType>([
+  'guest_post',
+  'link_insertion',
+  'both',
+]);
 
+const VALID_PROSPECT_LIVE_STATUSES = new Set<SiteProspect['liveStatus']>([
+  'verified',
+  'blocked',
+  'unreachable',
+  'unverified',
+]);
+
+function sanitizeSiteProspectPayload(
+  uid: string,
+  item: Omit<SiteProspect, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Record<string, unknown> {
+  const dom = normalizeDomain(item.domain || item.url || '');
+  const rawUrl = String(item.url || '').trim();
+  const safeUrl = /^https?:\/\//i.test(rawUrl)
+    ? clampStr(rawUrl, 600)
+    : clampStr(`https://${dom}`, 600);
+  const linkType: SiteProspectLinkType = VALID_PROSPECT_LINK_TYPES.has(item.linkType)
+    ? item.linkType
+    : 'both';
+  const status: SiteProspectStatus = VALID_PROSPECT_STATUSES.has(item.status)
+    ? item.status
+    : 'new';
+  const liveStatus: SiteProspect['liveStatus'] = VALID_PROSPECT_LIVE_STATUSES.has(item.liveStatus)
+    ? item.liveStatus
+    : 'unverified';
+  const source: SiteProspect['source'] =
+    item.source === 'manual_check' ? 'manual_check' : 'ai_search';
+  const signals = Array.isArray(item.saasSignals)
+    ? item.saasSignals
+        .map((s) => clampStr(s, 40))
+        .filter(Boolean)
+        .slice(0, 12)
+    : [];
+
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    domain: clampStr(dom, 200),
+    name: clampStr(item.name || dom || 'SaaS Site', 120) || 'SaaS Site',
+    url: safeUrl,
+    keyword: clampStr(item.keyword || '', 120),
+    country: clampStr(item.country || 'Global', 80),
+    niche: clampStr(item.niche || 'SaaS', 120),
+    linkType,
+    isSaasVerified: Boolean(item.isSaasVerified),
+    saasScore: Math.round(clampNum(item.saasScore ?? 0, 0, 100)),
+    saasSignals: signals,
+    keywordMatched: Boolean(item.keywordMatched),
+    liveStatus,
+    status,
+    source,
+    discoveredAt: clampStr(item.discoveredAt || new Date().toISOString().slice(0, 10), 32),
+  };
+
+  if (item.targetPageUrl && /^https?:\/\//i.test(item.targetPageUrl.trim())) {
+    payload.targetPageUrl = clampStr(item.targetPageUrl, 600);
+  }
+  if (item.writeForUsUrl && /^https?:\/\//i.test(item.writeForUsUrl.trim())) {
+    payload.writeForUsUrl = clampStr(item.writeForUsUrl, 600);
+  }
+  if (item.contactUrl && /^https?:\/\//i.test(item.contactUrl.trim())) {
+    payload.contactUrl = clampStr(item.contactUrl, 600);
+  }
+  if (typeof item.dr === 'number' && Number.isFinite(item.dr) && item.dr >= 0) {
+    payload.dr = Math.round(clampNum(item.dr, 0, 100));
+  }
+  if (
+    typeof item.estimatedTraffic === 'number' &&
+    Number.isFinite(item.estimatedTraffic) &&
+    item.estimatedTraffic >= 0
+  ) {
+    payload.estimatedTraffic = Math.round(clampNum(item.estimatedTraffic, 0, 1000000000));
+  }
+  if (typeof item.notes === 'string') {
+    payload.notes = clampStr(item.notes, 1000);
+  }
+
+  return payload;
+}
+
+export async function fetchSiteProspects(uid: string): Promise<SiteProspect[]> {
+  const path = `users/${uid}/siteProspects`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'siteProspects'),
+      where('ownerId', '==', uid),
+      limit(400)
+    );
+    const snap = await getDocs(q);
+    trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<SiteProspect, 'id'>) }))
+      .sort((a, b) => {
+        const ta = (a.updatedAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        const tb = (b.updatedAt as { seconds?: number } | undefined)?.seconds ?? 0;
+        if (tb !== ta) return tb - ta;
+        return (b.saasScore || 0) - (a.saasScore || 0);
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveSiteProspectsBatch(
+  uid: string,
+  items: Array<Omit<SiteProspect, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>,
+  existingDomains?: Set<string>
+): Promise<SiteProspect[]> {
+  if (items.length === 0) return [];
+  const path = `users/${uid}/siteProspects`;
+  const saved: SiteProspect[] = [];
+  const known = new Set<string>(existingDomains ? Array.from(existingDomains) : []);
+  try {
+    if (!existingDomains) {
+      const snap = await getDocs(
+        query(
+          collection(db, 'users', uid, 'siteProspects'),
+          where('ownerId', '==', uid),
+          limit(400)
+        )
+      );
+      trackFirestoreUsage('read', Math.max(1, snap.size), 'other');
+      for (const d of snap.docs) {
+        known.add(d.id);
+      }
+    }
+    const batch = writeBatch(db);
+    let writeCount = 0;
+
+    for (const raw of items.slice(0, 40)) {
+      const payload = sanitizeSiteProspectPayload(uid, raw);
+      const dom = String(payload.domain || '');
+      if (dom.length < 3) continue;
+      const id = makeDomainDocId(dom);
+      if (known.has(id) || known.has(dom)) continue;
+      known.add(id);
+      known.add(dom);
+      const ref = doc(db, 'users', uid, 'siteProspects', id);
+      batch.set(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      saved.push({
+        id,
+        ...(payload as Omit<SiteProspect, 'id'>),
+        updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+      });
+      writeCount += 1;
+    }
+
+    if (writeCount > 0) {
+      await batch.commit();
+      trackFirestoreUsage('write', writeCount, 'other');
+    }
+    return saved;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveSingleSiteProspect(
+  uid: string,
+  item: Omit<SiteProspect, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<SiteProspect> {
+  const payload = sanitizeSiteProspectPayload(uid, item);
+  const dom = String(payload.domain || '');
+  if (dom.length < 3) throw new Error('Valid domain is required.');
+  const id = makeDomainDocId(dom);
+  const path = `users/${uid}/siteProspects/${id}`;
+  const ref = doc(db, 'users', uid, 'siteProspects', id);
+  try {
+    const snap = await getDoc(ref);
+    trackFirestoreUsage('read', 1, 'other');
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    trackFirestoreUsage('write', 1, 'other');
+    return {
+      id,
+      ...(payload as Omit<SiteProspect, 'id'>),
+      updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateSiteProspect(
+  uid: string,
+  item: SiteProspect,
+  patch: Partial<Pick<SiteProspect, 'status' | 'notes' | 'dr' | 'estimatedTraffic' | 'linkType'>>
+): Promise<SiteProspect> {
+  const path = `users/${uid}/siteProspects/${item.id}`;
+  const ref = doc(db, 'users', uid, 'siteProspects', item.id);
+  const nextStatus: SiteProspectStatus =
+    patch.status && VALID_PROSPECT_STATUSES.has(patch.status) ? patch.status : item.status;
+  const updateFields: Record<string, unknown> = {
+    status: nextStatus,
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.linkType && VALID_PROSPECT_LINK_TYPES.has(patch.linkType)) {
+    updateFields.linkType = patch.linkType;
+  }
+  if (typeof patch.notes === 'string') {
+    updateFields.notes = clampStr(patch.notes, 1000);
+  }
+  if (typeof patch.dr === 'number' && Number.isFinite(patch.dr) && patch.dr >= 0) {
+    updateFields.dr = Math.round(clampNum(patch.dr, 0, 100));
+  }
+  if (
+    typeof patch.estimatedTraffic === 'number' &&
+    Number.isFinite(patch.estimatedTraffic) &&
+    patch.estimatedTraffic >= 0
+  ) {
+    updateFields.estimatedTraffic = Math.round(clampNum(patch.estimatedTraffic, 0, 1000000000));
+  }
+
+  try {
+    await updateDoc(ref, updateFields);
+    trackFirestoreUsage('write', 1, 'other');
+    return {
+      ...item,
+      status: nextStatus,
+      linkType: (updateFields.linkType as SiteProspectLinkType) || item.linkType,
+      notes: typeof patch.notes === 'string' ? clampStr(patch.notes, 1000) : item.notes,
+      dr: typeof updateFields.dr === 'number' ? updateFields.dr : item.dr,
+      estimatedTraffic:
+        typeof updateFields.estimatedTraffic === 'number'
+          ? updateFields.estimatedTraffic
+          : item.estimatedTraffic,
+      updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeSiteProspect(uid: string, prospectId: string): Promise<void> {
+  const path = `users/${uid}/siteProspects/${prospectId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'siteProspects', prospectId));
+    trackFirestoreUsage('delete', 1, 'other');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function removeSiteProspectsBatch(
+  uid: string,
+  prospectIds: string[]
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(prospectIds.filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id))));
+  if (uniqueIds.length === 0) return 0;
+  const path = `users/${uid}/siteProspects`;
+  let deleted = 0;
+  try {
+    for (let i = 0; i < uniqueIds.length; i += 250) {
+      const slice = uniqueIds.slice(i, i + 250);
+      const batch = writeBatch(db);
+      for (const id of slice) {
+        batch.delete(doc(db, 'users', uid, 'siteProspects', id));
+      }
+      await batch.commit();
+      deleted += slice.length;
+      trackFirestoreUsage('delete', slice.length, 'other');
+    }
+    return deleted;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}

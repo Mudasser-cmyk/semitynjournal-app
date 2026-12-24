@@ -27,6 +27,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -43,6 +44,7 @@ import { OrdersView } from './components/OrdersView';
 import { PlatformFinderView } from './components/PlatformFinderView';
 import { PlatformsView } from './components/PlatformsView';
 import { PricingRulesView } from './components/PricingRulesView';
+import { SitesFinderView } from './components/SitesFinderView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { BUILTIN_PLATFORM_PRESETS, normalizeDomain } from './data/platformPresets';
 import { isGuestPostNowPlatform } from './utils/guestPostNowExport';
@@ -122,6 +124,7 @@ type NavSection =
   | 'orders'
   | 'platforms'
   | 'discover'
+  | 'sitesFinder'
   | 'campaigns'
   | 'health'
   | 'portal'
@@ -1193,6 +1196,7 @@ export default function App() {
     },
     { id: 'platforms', label: 'Platforms & Rules', icon: Globe },
     { id: 'discover', label: 'Platform Finder', icon: Compass },
+    { id: 'sitesFinder', label: 'Sites Finder (SaaS)', icon: Sparkles },
     { id: 'campaigns', label: 'Campaign Runner', icon: Play },
     { id: 'health', label: 'Rank & Health', icon: ShieldCheck },
     { id: 'portal', label: 'Client Portal', icon: Share2 },
@@ -1213,6 +1217,7 @@ export default function App() {
     orders: 'Multi-Platform Orders & Checkout',
     platforms: 'Platforms & Duplicate Rules',
     discover: 'Platform Finder & Daily Discovery',
+    sitesFinder: 'SaaS & Keyword Sites Finder',
     campaigns: 'Campaign Runner',
     health: 'Bulk Global Rank (Top 1M) & Domain Health',
     portal: 'Client Portal & Pitch Lists',
@@ -1553,6 +1558,15 @@ export default function App() {
               platforms={platforms}
               secrets={secrets}
               onSavePlatform={handleSavePlatform}
+            />
+          )}
+
+          {section === 'sitesFinder' && (
+            <SitesFinderView
+              uid={user.uid}
+              syncToken={syncToken}
+              sites={sites}
+              secrets={secrets}
             />
           )}
 

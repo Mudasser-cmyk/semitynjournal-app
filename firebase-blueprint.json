@@ -722,6 +722,57 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "label", "query", "country", "createdAt", "updatedAt"]
+    },
+    "SiteProspect": {
+      "title": "SiteProspect",
+      "description": "Discovered SaaS and keyword-matched target websites for guest post or link insertion outreach.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "domain": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 120 },
+        "url": { "type": "string", "maxLength": 600 },
+        "targetPageUrl": { "type": "string", "maxLength": 600 },
+        "writeForUsUrl": { "type": "string", "maxLength": 600 },
+        "contactUrl": { "type": "string", "maxLength": 600 },
+        "keyword": { "type": "string", "maxLength": 120 },
+        "country": { "type": "string", "maxLength": 80 },
+        "niche": { "type": "string", "maxLength": 120 },
+        "linkType": { "type": "string", "enum": ["guest_post", "link_insertion", "both"] },
+        "isSaasVerified": { "type": "boolean" },
+        "saasScore": { "type": "number" },
+        "saasSignals": { "type": "array" },
+        "keywordMatched": { "type": "boolean" },
+        "liveStatus": { "type": "string", "enum": ["verified", "blocked", "unreachable", "unverified"] },
+        "dr": { "type": "number" },
+        "estimatedTraffic": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["new", "shortlisted", "contacted", "saved", "rejected"] },
+        "source": { "type": "string", "enum": ["ai_search", "manual_check"] },
+        "discoveredAt": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "domain",
+        "name",
+        "url",
+        "keyword",
+        "country",
+        "niche",
+        "linkType",
+        "isSaasVerified",
+        "saasScore",
+        "saasSignals",
+        "keywordMatched",
+        "liveStatus",
+        "status",
+        "source",
+        "discoveredAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -780,6 +831,10 @@
     "/users/{userId}/customFootprints/{fpId}": {
       "schema": { "$ref": "#/entities/CustomFootprint" },
       "description": "User-saved custom search footprints for daily hidden platform hunting."
+    },
+    "/users/{userId}/siteProspects/{prospectId}": {
+      "schema": { "$ref": "#/entities/SiteProspect" },
+      "description": "Cross-device synced SaaS and keyword-matched prospect websites for guest posts and link insertions."
     }
   }
 }

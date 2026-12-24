@@ -564,3 +564,34 @@ export interface PortalInspectionResult {
   error?: string;
 }
 
+export type SiteProspectStatus = 'new' | 'shortlisted' | 'contacted' | 'saved' | 'rejected';
+
+export type SiteProspectLinkType = 'guest_post' | 'link_insertion' | 'both';
+
+export interface SiteProspect {
+  id: string;
+  ownerId: string;
+  domain: string;
+  name: string;
+  url: string;
+  targetPageUrl?: string;
+  writeForUsUrl?: string;
+  contactUrl?: string;
+  keyword: string;
+  country: string;
+  niche: string;
+  linkType: SiteProspectLinkType;
+  isSaasVerified: boolean;
+  saasScore: number;
+  saasSignals: string[];
+  keywordMatched: boolean;
+  liveStatus: 'verified' | 'blocked' | 'unreachable' | 'unverified';
+  dr?: number;
+  estimatedTraffic?: number;
+  notes?: string;
+  status: SiteProspectStatus;
+  source: 'ai_search' | 'manual_check';
+  discoveredAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}

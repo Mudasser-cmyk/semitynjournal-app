@@ -431,6 +431,47 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSiteProspect(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'domain', 'name', 'url', 'keyword', 'country', 'niche',
+          'linkType', 'isSaasVerified', 'saasScore', 'saasSignals', 'keywordMatched',
+          'liveStatus', 'status', 'source', 'discoveredAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'domain', 'name', 'url', 'targetPageUrl', 'writeForUsUrl',
+          'contactUrl', 'keyword', 'country', 'niche', 'linkType', 'isSaasVerified',
+          'saasScore', 'saasSignals', 'keywordMatched', 'liveStatus', 'dr',
+          'estimatedTraffic', 'notes', 'status', 'source', 'discoveredAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 200
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.url is string && data.url.size() >= 4 && data.url.size() <= 600
+        && (!('targetPageUrl' in data) || (data.targetPageUrl is string && data.targetPageUrl.size() <= 600))
+        && (!('writeForUsUrl' in data) || (data.writeForUsUrl is string && data.writeForUsUrl.size() <= 600))
+        && (!('contactUrl' in data) || (data.contactUrl is string && data.contactUrl.size() <= 600))
+        && data.keyword is string && data.keyword.size() <= 120
+        && data.country is string && data.country.size() <= 80
+        && data.niche is string && data.niche.size() <= 120
+        && data.linkType in ['guest_post', 'link_insertion', 'both']
+        && data.isSaasVerified is bool
+        && (data.saasScore is int || data.saasScore is float) && data.saasScore >= 0 && data.saasScore <= 100
+        && data.saasSignals is list && data.saasSignals.size() <= 12 && (data.saasSignals.size() == 0 || data.saasSignals[0] is string)
+        && data.keywordMatched is bool
+        && data.liveStatus in ['verified', 'blocked', 'unreachable', 'unverified']
+        && (!('dr' in data) || ((data.dr is int || data.dr is float) && data.dr >= 0 && data.dr <= 100))
+        && (!('estimatedTraffic' in data) || ((data.estimatedTraffic is int || data.estimatedTraffic is float) && data.estimatedTraffic >= 0 && data.estimatedTraffic <= 1000000000))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.status in ['new', 'shortlisted', 'contacted', 'saved', 'rejected']
+        && data.source in ['ai_search', 'manual_check']
+        && data.discoveredAt is string && data.discoveredAt.size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // User profile workspace
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -731,6 +772,34 @@ service cloud.firestore {
             'label', 'query', 'country', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(fpId);
+      }
+
+      // Discovered SaaS & Keyword Site Prospects
+      match /siteProspects/{prospectId} {
+        allow get: if isOwner(userId) && isValidId(prospectId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(prospectId)
+          && userDocExists(userId)
+          && isValidSiteProspect(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(prospectId)
+          && userDocExists(userId)
+          && isValidSiteProspect(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().domain == existing().domain
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'url', 'targetPageUrl', 'writeForUsUrl', 'contactUrl',
+            'keyword', 'country', 'niche', 'linkType', 'isSaasVerified',
+            'saasScore', 'saasSignals', 'keywordMatched', 'liveStatus',
+            'dr', 'estimatedTraffic', 'notes', 'status', 'source',
+            'discoveredAt', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(prospectId);
       }
     }
 
